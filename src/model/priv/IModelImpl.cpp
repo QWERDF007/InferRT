@@ -302,13 +302,13 @@ irt::util::ManifestEntries engineManifestEntries(const IModelImpl &impl, const s
 
 void writeEngineManifest(const IModelImpl &impl, const std::string &source_file, const std::string &engine_file)
 {
-    irt::util::writeYamlManifest(irt::util::manifestPathForDataFile(engine_file),
+    irt::util::writeJsonManifest(irt::util::manifestPathForDataFile(engine_file),
                                  engineManifestEntries(impl, source_file, engine_file));
 }
 
 bool engineManifestMatches(const IModelImpl &impl, const std::string &source_file, const std::string &engine_file)
 {
-    const auto manifest = irt::util::loadYamlManifest(irt::util::manifestPathForDataFile(engine_file));
+    const auto manifest = irt::util::loadJsonManifest(irt::util::manifestPathForDataFile(engine_file));
     if (manifest.empty())
     {
         return false;

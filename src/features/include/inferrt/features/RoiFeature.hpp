@@ -5,7 +5,7 @@
  * @brief ROI 特征提取共用的数据结构与配置。
  */
 
-#include <inferrt/features/ImageSearch.hpp>
+#include <inferrt/features/FeatureConfig.hpp>
 
 #include <cstdint>
 #include <filesystem>
@@ -63,10 +63,8 @@ struct RoiFeatureWorkStats {
 /**
  * @brief ROIAlign 与模型特征提取共用配置。
  *
- * Faiss 字段由 ``ImageSearchConfig`` 继承而来，供 ROI 搜索和其他特征库流程复用；
- * ROI 聚类不会使用 Faiss 字段。
  */
-struct RoiFeatureConfig : public ImageSearchConfig
+struct RoiFeatureConfig : public FeatureExtractionConfig
 {
     RoiFeatureConfig()
     {

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -230,13 +231,9 @@ def test_rfdetr_native_tensorrt_matches_pytorch_export(
         resolution=resolution,
     )
 
-    manifest_path = weights_path.with_suffix(".manifest.yaml")
+    manifest_path = weights_path.with_suffix(".manifest.json")
     assert manifest_path.is_file(), f"RF-DETR engine manifest missing: {manifest_path}"
-    manifest_version = next(
-        (line.split(":", 1)[1].strip() for line in manifest_path.read_text(encoding="utf-8").splitlines()
-         if line.startswith("version:")),
-        "",
-    )
+    manifest_version = json.loads(manifest_path.read_text(encoding="utf-8"))["version"]
     assert manifest_version == RFDETR_CACHE_VERSION, (
         f"RF-DETR engine cache contract is stale for {model_name}: "
         f"expected {RFDETR_CACHE_VERSION}, got {manifest_version or '<missing>'}"

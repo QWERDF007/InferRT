@@ -5,7 +5,7 @@
 
 #include "DinoIndexStore.hpp"
 #include "DinoBackboneMetadata.hpp"
-#include <yaml-cpp/yaml.h>
+#include "JsonFields.hpp"
 
 #include <inferrt/core/Exception.hpp>
 
@@ -19,10 +19,11 @@
 namespace fs = std::filesystem;
 
 namespace irt::features::priv {
+namespace json = irt::internal::json;
 
 namespace {
 
-constexpr const char *kIndexFile = "index.yaml";
+constexpr const char *kIndexFile = "index.json";
 constexpr const char *kViewsFile      = "views.npy";
 constexpr const char *kOffsetsFile    = "offsets.npy";
 constexpr const char *kRegionVectors  = "region_vectors.i8";
@@ -156,8 +157,6 @@ fs::path resolveIndexRoot(const fs::path &index_root)
 DinoIndexContract DinoIndexContract::fromConfig(const DinoRegionSearchConfig &config)
 {
     DinoIndexContract contract;
-    contract.schema_version = "1.0";
-    contract.feature_version = "v4_hadamard_sparse_fine";
     contract.model_name = config.model.model_name;
     contract.weights_id = config.model.weights_id;
     const auto backbone = dinoDescribeBackbone(config);
@@ -179,136 +178,61 @@ DinoIndexContract DinoIndexContract::fromConfig(const DinoRegionSearchConfig &co
     return contract;
 }
 
-YAML::Node DinoIndexContract::toYamlNode() const
+namespace {
+
+template<class Contract, class Visit>
+void indexFields(Contract &c, Visit visit)
 {
-    YAML::Node node;
-    node["schema_version"] = schema_version;
-    node["feature_version"] = feature_version;
-    node["model_name"] = model_name;
-    node["weights_id"] = weights_id;
-    node["encoder_edge"] = encoder_edge;
-    node["patch_size"] = patch_size;
-    node["token_dimension"] = token_dimension;
-    node["gallery_tile_edges"] = gallery_tile_edges;
-    node["view_overlap"] = view_overlap;
-    node["region_window_ratios"] = region_window_ratios;
-    node["region_window_stride_ratio"] = region_window_stride_ratio;
-    node["region_min_valid_fraction"] = region_min_valid_fraction;
-    node["coarse_dimension"] = coarse_dimension;
-    node["local_representatives"] = local_representatives;
-    node["merge_enabled"] = merge_enabled;
-    node["merge_epsilon"] = merge_epsilon;
-    node["max_leaf_side_patches"] = max_leaf_side_patches;
-    node["quantize_int8"] = quantize_int8;
-    node["preprocess_description"] = preprocess_description;
-    return node;
+    visit("model_name", c.model_name);
+    visit("weights_id", c.weights_id);
+    visit("encoder_edge", c.encoder_edge);
+    visit("patch_size", c.patch_size);
+    visit("token_dimension", c.token_dimension);
+    visit("gallery_tile_edges", c.gallery_tile_edges);
+    visit("view_overlap", c.view_overlap);
+    visit("region_window_ratios", c.region_window_ratios);
+    visit("region_window_stride_ratio", c.region_window_stride_ratio);
+    visit("region_min_valid_fraction", c.region_min_valid_fraction);
+    visit("coarse_dimension", c.coarse_dimension);
+    visit("local_representatives", c.local_representatives);
+    visit("merge_enabled", c.merge_enabled);
+    visit("merge_epsilon", c.merge_epsilon);
+    visit("max_leaf_side_patches", c.max_leaf_side_patches);
+    visit("quantize_int8", c.quantize_int8);
+    visit("preprocess_description", c.preprocess_description);
 }
 
-DinoIndexContract DinoIndexContract::fromYamlNode(const YAML::Node &node)
+DinoIndexContract readContract(const json::Value &manifest)
 {
-    if (!node || !node.IsMap())
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Index manifest must be a mapping");
-    }
-    DinoIndexContract c;
-    c.schema_version = node["schema_version"].as<std::string>();
-    c.feature_version = node["feature_version"].as<std::string>();
-    c.model_name = node["model_name"].as<std::string>();
-    c.weights_id = node["weights_id"].as<std::string>();
-    c.encoder_edge = node["encoder_edge"].as<int>();
-    c.patch_size = node["patch_size"].as<int>();
-    c.token_dimension = node["token_dimension"].as<int>();
-    c.gallery_tile_edges = node["gallery_tile_edges"].as<std::vector<int>>();
-    c.view_overlap = node["view_overlap"].as<double>();
-    c.region_window_ratios = node["region_window_ratios"].as<std::vector<double>>();
-    c.region_window_stride_ratio = node["region_window_stride_ratio"].as<double>();
-    c.region_min_valid_fraction = node["region_min_valid_fraction"].as<double>();
-    c.coarse_dimension = node["coarse_dimension"].as<int>();
-    c.local_representatives = node["local_representatives"].as<int>();
-    c.merge_enabled = node["merge_enabled"].as<bool>();
-    c.merge_epsilon = node["merge_epsilon"].as<double>();
-    c.max_leaf_side_patches = node["max_leaf_side_patches"].as<int>();
-    c.quantize_int8 = node["quantize_int8"].as<bool>();
-    c.preprocess_description = node["preprocess_description"].as<std::string>();
-    return c;
+    DinoIndexContract contract;
+    indexFields(contract, [&](const char *name, auto &field) { json::decode(json::member(manifest, name), field); });
+    return contract;
 }
 
-std::string DinoIndexContract::checkCompatibility(const DinoRegionSearchConfig &config) const
+} // namespace
+
+DinoIndexSummary dinoReadIndexSummary(const fs::path &index_root)
 {
-    const auto expected = fromConfig(config);
-    if (*this == expected)
+    const auto file = resolveIndexRoot(index_root) / kIndexFile;
+    if (!fs::exists(file)) return {};
+    try
     {
-        return {};
+        const auto metadata = json::parseJsonFile(file);
+        const auto &m = json::member(metadata, "manifest");
+        return {true, true, json::array(json::member(metadata, "images")).Size(),
+                json::get<std::string>(m, "model_name"), json::get<std::string>(m, "weights_id"),
+                json::get<int>(m, "encoder_edge"), json::get<double>(m, "view_overlap"), json::get<bool>(m, "quantize_int8")};
     }
-    const auto actual_fields = toYamlNode();
-    const auto expected_fields = expected.toYamlNode();
-    for (const auto &field : expected_fields)
-    {
-        const auto name = field.first.as<std::string>();
-        const auto actual_value = YAML::Dump(actual_fields[name]);
-        const auto expected_value = YAML::Dump(field.second);
-        if (actual_value != expected_value)
-        {
-            return "Index contract mismatch for field '" + name + "': index has " + actual_value
-                 + ", request has " + expected_value + "; rebuild the index";
-        }
-    }
-    return "Index contract differs from requested configuration; rebuild the index";
+    catch (const irt::Exception &) { return {true, false}; }
 }
 
 bool dinoIndexNeedsRebuild(const fs::path &index_root, const DinoRegionSearchConfig &config)
 {
     config.validate();
-    const auto root = resolveIndexRoot(index_root);
-    const auto index_file = root / kIndexFile;
-    if (!fs::exists(index_file))
-    {
-        return true;
-    }
-    try
-    {
-        const auto text = dinoReadTextFile(index_file);
-        const auto node = YAML::Load(text);
-        if (!node || !node.IsMap())
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Index metadata must be a mapping");
-        }
-        if (!node["manifest"])
-        {
-            return true;
-        }
-        const auto contract = DinoIndexContract::fromYamlNode(node["manifest"]);
-        const auto mismatch = contract.checkCompatibility(config);
-        if (!mismatch.empty())
-        {
-            return true;
-        }
-        const auto require_file = [&](const char *name)
-        {
-            if (!fs::is_regular_file(root / name))
-            {
-                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                     "Index payload is missing or not a file: %s", (root / name).string().c_str());
-            }
-        };
-        for (const auto *name : {kViewsFile, kOffsetsFile, kRegionMeta, kLocalMeta, kRegionScales, kLocalScales})
-        {
-            require_file(name);
-        }
-        const bool quantized = contract.quantize_int8;
-        require_file(quantized ? kRegionVectors : "region_vectors.f32");
-        require_file(quantized ? kLocalVectors : "local_vectors.f32");
-        return false;
-    }
-    catch (const irt::Exception &)
-    {
-        throw;
-    }
-    catch (const std::exception &e)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to read index at %s: %s",
-                             root.string().c_str(), e.what());
-    }
+    const auto file = resolveIndexRoot(index_root) / kIndexFile;
+    if (!fs::exists(file)) return true;
+    const auto metadata = json::parseJsonFile(file);
+    return readContract(json::member(metadata, "manifest")) != DinoIndexContract::fromConfig(config);
 }
 
 DinoIndexWriter::DinoIndexWriter(const fs::path &index_root, const DinoIndexContract &contract)
@@ -619,29 +543,24 @@ DinoBuildReport DinoIndexWriter::finish()
     const char *region_vector_name = quantize_ ? kRegionVectors : "region_vectors.f32";
     const char *local_vector_name  = quantize_ ? kLocalVectors : "local_vectors.f32";
 
-    YAML::Node metadata;
-    metadata["manifest"] = contract_.toYamlNode();
-    metadata["dimension"] = descriptor_dim_;
-    metadata["quantized"] = quantize_;
-    YAML::Node images(YAML::NodeType::Sequence);
+    rapidjson::Document metadata(rapidjson::kObjectType);
+    auto &a = metadata.GetAllocator();
+    json::Value manifest(rapidjson::kObjectType);
+    indexFields(contract_, [&](const auto &key, const auto &value) { json::add(manifest, key, value, a); });
+    metadata.AddMember("manifest", manifest, a);
+    json::Value images(rapidjson::kArrayType);
     for (const auto &record : images_)
     {
-        YAML::Node image;
-        image["image_id"] = record.image_id;
-        image["width"] = record.width;
-        image["height"] = record.height;
-        image["file_size"] = record.file_size;
-        image["mtime_ns"] = record.mtime_ns;
-        images.push_back(image);
+        json::Value image(rapidjson::kObjectType);
+        json::add(image, "image_id", record.image_id, a);
+        json::add(image, "width", record.width, a);
+        json::add(image, "height", record.height, a);
+        json::add(image, "file_size", record.file_size, a);
+        json::add(image, "mtime_ns", record.mtime_ns, a);
+        images.PushBack(image, a);
     }
-    metadata["images"] = images;
-    std::ofstream metadata_stream(index_root_ / kIndexFile, std::ios::binary | std::ios::trunc);
-    metadata_stream << metadata;
-    metadata_stream.close();
-    if (!metadata_stream)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to write index.yaml");
-    }
+    metadata.AddMember("images", images, a);
+    json::writeJsonFile(index_root_ / kIndexFile, metadata);
     uint64_t index_bytes = 0U;
     for (const auto *file : {kIndexFile, kViewsFile, kOffsetsFile, kRegionMeta, kLocalMeta,
                              region_vector_name, local_vector_name, kRegionScales, kLocalScales})
@@ -679,16 +598,10 @@ DinoIndexReader::DinoIndexReader(const fs::path &index_root)
         throw irt::Exception(irt::Status::NOT_READY, "DINO index metadata is missing: %s",
                              (index_root_ / kIndexFile).string().c_str());
     }
-    const auto metadata = YAML::Load(dinoReadTextFile(index_root_ / kIndexFile));
-    if (!metadata["manifest"])
-    {
-        throw irt::Exception(irt::Status::NOT_READY,
-                             "DINO index at '%s' is missing manifest contract; rebuild the index / 请重建索引",
-                             index_root_.string().c_str());
-    }
-    contract_ = DinoIndexContract::fromYamlNode(metadata["manifest"]);
-    descriptor_dim_ = metadata["dimension"] ? metadata["dimension"].as<size_t>() : static_cast<size_t>(contract_.coarse_dimension);
-    quantized_ = metadata["quantized"] ? metadata["quantized"].as<bool>() : contract_.quantize_int8;
+    const auto metadata = json::parseJsonFile(index_root_ / kIndexFile);
+    contract_ = readContract(json::member(metadata, "manifest"));
+    descriptor_dim_ = static_cast<size_t>(contract_.coarse_dimension);
+    quantized_ = contract_.quantize_int8;
     const auto require_file = [&](const char *name)
     {
         if (!fs::exists(index_root_ / name))
@@ -709,14 +622,14 @@ DinoIndexReader::DinoIndexReader(const fs::path &index_root)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Index descriptor dimension must be positive");
     }
-    for (const auto &image : metadata["images"])
+    for (const auto &image : json::array(json::member(metadata, "images")))
     {
         DinoImageIdentity record;
-        record.image_id = image["image_id"].as<int64_t>();
-        record.width = image["width"].as<int>();
-        record.height = image["height"].as<int>();
-        record.file_size = image["file_size"].as<int64_t>();
-        record.mtime_ns = image["mtime_ns"].as<int64_t>();
+        record.image_id = json::get<int64_t>(image, "image_id");
+        record.width = json::get<int>(image, "width");
+        record.height = json::get<int>(image, "height");
+        record.file_size = json::get<int64_t>(image, "file_size");
+        record.mtime_ns = json::get<int64_t>(image, "mtime_ns");
         images_.push_back(std::move(record));
     }
     loadViews();
@@ -768,13 +681,9 @@ DinoIndexReader::DinoIndexReader(const fs::path &index_root)
 void DinoIndexReader::validateContract(const DinoRegionSearchConfig &config) const
 {
     config.validate();
-    const auto mismatch = contract_.checkCompatibility(config);
-    if (!mismatch.empty())
-    {
-        throw irt::Exception(irt::Status::NOT_READY, "%s", mismatch.c_str());
-    }
+    if (contract_ != DinoIndexContract::fromConfig(config))
+        throw irt::Exception(irt::Status::NOT_READY, "Index parameters differ from this configuration; rebuild the index");
 }
-
 
 void DinoIndexReader::loadViews()
 {

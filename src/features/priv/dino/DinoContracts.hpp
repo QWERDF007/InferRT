@@ -2,7 +2,7 @@
 
 /**
  * @file DinoContracts.hpp
- * @brief YAML contracts for profile, request, response, and reports.
+ * @brief Names for DINO response states and decisions.
  */
 
 #include <inferrt/features/DinoRegionSearch.hpp>

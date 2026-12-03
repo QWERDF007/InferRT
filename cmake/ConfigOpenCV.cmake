@@ -58,10 +58,7 @@ if(DEFINED OpenCV_DIR AND NOT OpenCV_DIR STREQUAL "")
     set(OpenCV_LIBRARY_DIR "${OpenCV_DIR}")
 endif()
 
-find_package(OpenCV QUIET)
-if(NOT OpenCV_FOUND AND (${PROJECT_NAME_UPPER}_ENABLE_CUDA OR ${PROJECT_NAME_UPPER}_BUILD_SAMPLES OR ${PROJECT_NAME_UPPER}_BUILD_BENCHMARK))
-    find_package(OpenCV REQUIRED)
-endif()
+find_package(OpenCV REQUIRED)
 
 if(OpenCV_FOUND)
     if(_inferrt_opencv_home_from_default

@@ -13,7 +13,7 @@
 #include <inferrt/model/Buffers.hpp>
 #include <inferrt/model/ModelFactory.hpp>
 #include <inferrt/model/Utils.hpp>
-#include <inferrt/util/CheckError.hpp>
+#include <inferrt/util/CudaCheckError.hpp>
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>

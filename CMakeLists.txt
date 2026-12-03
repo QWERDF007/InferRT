@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project("InferRT"
         LANGUAGES C CXX
-        VERSION 0.0.3
+        VERSION 0.4.0
         DESCRIPTION "推理相关工具"
 )
 
@@ -24,6 +24,8 @@ string(TOUPPER ${PROJECT_NAME} PROJECT_NAME_UPPER)
 string(TOLOWER ${PROJECT_NAME} PROJECT_NAME_LOWER)
 
 # 配置构建树的选项
+option(${PROJECT_NAME_UPPER}_ENABLE_OPENCV "Build OpenCV vision algorithms" ON)
+option(${PROJECT_NAME_UPPER}_BUILD_SEARCH "Build Faiss vector search" ON)
 option(${PROJECT_NAME_UPPER}_ENABLE_CUDA "Enable CUDA and GPU features" ON)
 option(${PROJECT_NAME_UPPER}_BUILD_TENSORRT "Build TensorRT model/engine/features modules" ON)
 option(${PROJECT_NAME_UPPER}_BUILD_TESTS "Enable testsuite" ON)
@@ -35,6 +37,12 @@ option(${PROJECT_NAME_UPPER}_BUILD_PYTHON "Build Python bindings" ON)
 option(${PROJECT_NAME_UPPER}_BUILD_ONNX "Build the ONNX Runtime backend" OFF)
 option(${PROJECT_NAME_UPPER}_BUILD_OPENVINO "Build the OpenVINO backend" OFF)
 
+if(${PROJECT_NAME_UPPER}_ENABLE_CUDA AND NOT ${PROJECT_NAME_UPPER}_ENABLE_OPENCV)
+    message(FATAL_ERROR "CUDA operators require INFERRT_ENABLE_OPENCV=ON")
+endif()
+if(${PROJECT_NAME_UPPER}_BUILD_SEARCH AND NOT ${PROJECT_NAME_UPPER}_BUILD_TENSORRT)
+    message(FATAL_ERROR "Vector search requires INFERRT_BUILD_TENSORRT=ON")
+endif()
 if(${PROJECT_NAME_UPPER}_BUILD_TENSORRT AND NOT ${PROJECT_NAME_UPPER}_ENABLE_CUDA)
     message(FATAL_ERROR "INFERRT_BUILD_TENSORRT requires INFERRT_ENABLE_CUDA=ON")
 endif()
@@ -60,12 +68,16 @@ include(ConfigVersion)
 include(ConfigInstallPrefix)
 include(ConfigBuildTree)
 include(ConfigCompiler)
+if(${PROJECT_NAME_UPPER}_ENABLE_OPENCV)
+    include(ConfigOpenCV)
+endif()
 if(${PROJECT_NAME_UPPER}_ENABLE_CUDA)
     include(ConfigCUDA)
-    include(ConfigOpenCV)
     if(${PROJECT_NAME_UPPER}_BUILD_TENSORRT)
         include(ConfigTensorRT)
-        include(ConfigFaiss)
+        if(INFERRT_BUILD_SEARCH)
+            include(ConfigFaiss)
+        endif()
     endif()
 endif()
 if(${PROJECT_NAME_UPPER}_BUILD_PYTHON AND ${PROJECT_NAME_UPPER}_ENABLE_CUDA

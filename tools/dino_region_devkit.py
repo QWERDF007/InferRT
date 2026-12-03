@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """DINO 区域检索的开发集夹具与阈值标定工具。
 
-工具独立于检索实现，所有文本输入输出使用 YAML（需要 PyYAML、NumPy、OpenCV）：
+工具独立于检索实现，所有文本输入输出使用 JSON（需要 NumPy、OpenCV）：
 
 - ``generate``：用真实照片与确定性几何变换构造开发图库、标签与基准清单。
   每个图库图片都是某个已标注目标的**上下文裁剪**经缩放/旋转后的结果，
@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 import argparse
-import yaml
+import json
 import math
 import shutil
 import subprocess
@@ -136,7 +136,7 @@ def transform_rect(matrix: np.ndarray, rect: Rect) -> Rect:
 def load_object_specs(path: Path | None) -> list[dict]:
     if path is None:
         return [dict(item) for item in DEFAULT_OBJECTS]
-    payload = yaml.safe_load(path.read_text(encoding="utf-8"))
+    payload = json.loads(path.read_text(encoding="utf-8"))
     objects = payload["objects"] if isinstance(payload, dict) else payload
     return [dict(item) for item in objects]
 
@@ -251,6 +251,7 @@ def generate(args: argparse.Namespace) -> int:
         )
 
     manifest = {
+        "gallery_root": str(gallery_dir.resolve()),
         "mode": "partial_annotation",
         "note": (
             "Geometric same-instance positives only; object names are fixture identifiers, not "
@@ -259,55 +260,58 @@ def generate(args: argparse.Namespace) -> int:
         ),
         "queries": queries,
     }
-    manifest_path = out_dir / "benchmark_dev.yaml"
-    manifest_path.write_text(yaml.safe_dump(manifest, allow_unicode=True, sort_keys=False) + "\n", encoding="utf-8")
+    manifest_path = out_dir / "benchmark_dev.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
-    labels_path = out_dir / "labels_dev.yaml"
+    labels_path = out_dir / "labels_dev.json"
     labels_path.write_text(
-        yaml.safe_dump({
+        json.dumps({
             "objects": objects,
             "context_expand": CONTEXT_EXPAND,
             "transform_grid": TRANSFORM_GRID,
             "gallery": gallery_entries,
             "positive_count": {name: len(boxes) for name, boxes in positive_boxes.items()},
             "unlabelled_queries": [query["query_id"] for query in queries if not query["positives"]],
-        }, allow_unicode=True, sort_keys=False)
+        }, ensure_ascii=False, indent=2, allow_nan=False)
         + "\n",
         encoding="utf-8",
     )
 
-    print(yaml.safe_dump({
+    print(json.dumps({
         "gallery_images": len(gallery_entries),
         "positive_boxes": {name: len(boxes) for name, boxes in positive_boxes.items()},
         "positive_queries": len(queries) - len(DEFAULT_HOLDOUT_BOXES),
         "unlabelled_queries": len(DEFAULT_HOLDOUT_BOXES),
         "manifest": str(manifest_path),
         "labels": str(labels_path),
-    }, allow_unicode=True, sort_keys=False))
+    }, ensure_ascii=False, indent=2, allow_nan=False))
     return 0
 
 
 def run_search(cli: Path, index: Path, profile: Path, request: dict, cache_dir: Path,
-               extra_args: tuple = ()) -> dict:
-    """把一条查询转换成 YAML 请求并调用 CLI；保留未完成状态供报告使用。"""
+               gallery_root: Path, gallery: list[Path], extra_args: tuple = ()) -> dict:
+    """把一条查询转换成 JSON 请求并调用 CLI；保留未完成状态供报告使用。"""
     cache_dir.mkdir(parents=True, exist_ok=True)
-    request_path = cache_dir / f"{request['query_id']}.request.yaml"
+    request_path = cache_dir / f"{request['query_id']}.request.json"
     body = {
         "request_id": request["query_id"],
         "query_path": request["query_path"],
         **request["roi"],
         "include_self": request.get("include_self", False),
     }
-    request_path.write_text(yaml.safe_dump(body, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    query_path = Path(request["query_path"]).resolve()
+    if query_path in gallery:
+        body["query_image_id"] = gallery.index(query_path)
+    request_path.write_text(json.dumps(body, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     completed = subprocess.run(
-        [str(cli), "search", "--index", str(index), "--profile", str(profile), "--request", str(request_path),
+        [str(cli), "search", "--gallery", str(gallery_root), "--index", str(index), "--profile", str(profile), "--request", str(request_path),
          *extra_args],
         capture_output=True, text=True, encoding="utf-8", check=False,
     )
-    # 退出码 5 表示查询未完成，此时仍然有部分结果的 YAML 响应。
+    # 退出码 5 表示查询未完成，此时仍然有部分结果的 JSON 响应。
     if completed.returncode not in (0, 5):
         raise SystemExit(f"search failed for {request['query_id']}: exit {completed.returncode}\n{completed.stderr}")
-    return yaml.safe_load(completed.stdout)
+    return json.loads(completed.stdout)
 
 
 def iou(a: list[float], b: list[float]) -> float:
@@ -320,7 +324,7 @@ def iou(a: list[float], b: list[float]) -> float:
     return inter / union if union > 0 else 0.0
 
 
-def coarse_coverage(positives: list[tuple[Path, list[float]]], candidates: list[dict]) -> int:
+def coarse_coverage(positives: list[tuple[Path, list[float]]], candidates: list[dict], gallery: list[Path]) -> int:
     """独立统计每个 GT 的候选覆盖；同一候选可以覆盖多个 GT。"""
     matched = 0
     for positive_path, gt in positives:
@@ -328,7 +332,7 @@ def coarse_coverage(positives: list[tuple[Path, list[float]]], candidates: list[
         if gt_area <= 0:
             raise ValueError("positive bbox must have nonzero area")
         for candidate in candidates:
-            if Path(candidate["source_path"]).resolve() != positive_path:
+            if gallery[candidate["image_id"]] != positive_path:
                 continue
             box = candidate["bbox"]
             intersection = max(0.0, min(gt[2], box[2]) - max(gt[0], box[0])) * max(0.0, min(gt[3], box[3]) - max(gt[1], box[1]))
@@ -342,18 +346,20 @@ def coarse_coverage(positives: list[tuple[Path, list[float]]], candidates: list[
 def evaluate_weights(cli: Path, index: Path, profile: Path, manifest: dict, cache_dir: Path,
                      iou_threshold: float) -> list[dict]:
     """按分数降序一对一匹配标注；重复命中为 FP，未标注背景不作负例。"""
+    gallery_root = Path(manifest["gallery_root"])
+    gallery = gallery_paths(gallery_root)
     rows: list[dict] = []
     for query in manifest["queries"]:
-        response = run_search(cli, index, profile, query, cache_dir)
+        response = run_search(cli, index, profile, query, cache_dir, gallery_root, gallery)
         positives = [(Path(item["image_path"]).resolve(), item["bbox"]) for item in query.get("positives", [])]
-        coarse = {channel: coarse_coverage(positives, response[field]) if field in response else None
+        coarse = {channel: coarse_coverage(positives, response[field], gallery) if field in response else None
                   for channel, field in (("region", "region_candidates"), ("local", "local_candidates"), ("fused", "coarse_candidates"))}
         no_match = query.get("no_match", False)
         exhaustive = query.get("full_annotation", manifest.get("mode") == "full_annotation")
         matched: set[int] = set()
         records = []
         for item in sorted(response["results"], key=lambda result: result["score"], reverse=True):
-            path = Path(item["source_path"]).resolve()
+            path = gallery[item["image_id"]]
             overlaps = [(index_positive, iou(item["bbox"], box))
                         for index_positive, (positive_path, box) in enumerate(positives) if positive_path == path]
             eligible = [(index_positive, overlap) for index_positive, overlap in overlaps
@@ -388,8 +394,8 @@ def sweep_thresholds(rows: list[dict], thresholds: list[float]) -> list[dict]:
                 no_match_queries += 1
                 if kept:
                     no_match_false_positive += 1
-        precision = tp / (tp + fp) if tp + fp else float("nan")
-        recall = tp / (tp + fn) if tp + fn else float("nan")
+        precision = tp / (tp + fp) if tp + fp else None
+        recall = tp / (tp + fn) if tp + fn else None
         evaluations.append(
             {
                 "threshold": threshold,
@@ -398,7 +404,7 @@ def sweep_thresholds(rows: list[dict], thresholds: list[float]) -> list[dict]:
                 "tp": tp,
                 "fp": fp,
                 "fn": fn,
-                "no_match_fpr": no_match_false_positive / no_match_queries if no_match_queries else float("nan"),
+                "no_match_fpr": no_match_false_positive / no_match_queries if no_match_queries else None,
                 "no_match_queries": no_match_queries,
                 "unknown_results": sum(1 for row in rows for record in row["results"]
                                        if record["score"] >= threshold and not record["tp"] and not record["fp"]),
@@ -415,40 +421,40 @@ def threshold_candidates(rows: list[dict]) -> list[float]:
 
 
 def write_weight_profile(profile_path: Path, weights: tuple[float, float, float], out_path: Path) -> Path:
-    profile = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
+    profile = json.loads(profile_path.read_text(encoding="utf-8"))
     fine_match = profile.setdefault("fine_match", {})
     fine_match["score_weight_template"], fine_match["score_weight_coverage"], fine_match["score_weight_consistency"] = weights
     profile.setdefault("decision", {})["enable_decision_threshold"] = False
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(yaml.safe_dump(profile, allow_unicode=True, sort_keys=False) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(profile, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     return out_path
 
 
 def calibrate(args: argparse.Namespace) -> int:
-    manifest = yaml.safe_load(Path(args.manifest).read_text(encoding="utf-8"))
+    manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
     cli = Path(args.cli)
     index = Path(args.index)
     profile = Path(args.profile)
     cache_dir = Path(args.out).parent / "calibration_requests"
     report_path = Path(args.out)
 
-    weight_grid = [tuple(item) for item in yaml.safe_load(Path(args.weights).read_text(encoding="utf-8"))] \
+    weight_grid = [tuple(item) for item in json.loads(Path(args.weights).read_text(encoding="utf-8"))] \
         if args.weights else [(0.60, 0.25, 0.15)]
 
     grid: list[dict] = []
     for weights in weight_grid:
-        profile_variant = write_weight_profile(profile, weights, cache_dir / f"profile_{'_'.join(f'{w:g}' for w in weights)}.yaml")
+        profile_variant = write_weight_profile(profile, weights, cache_dir / f"profile_{'_'.join(f'{w:g}' for w in weights)}.json")
         rows = evaluate_weights(cli, index, profile_variant, manifest, cache_dir, args.iou_threshold)
         evaluations = sweep_thresholds(rows, threshold_candidates(rows))
         feasible = [
             item for item in evaluations
-            if item["micro_precision"] >= args.min_precision
-            and item["micro_recall"] >= args.min_recall
+            if item["micro_precision"] is not None and item["micro_precision"] >= args.min_precision
+            and item["micro_recall"] is not None and item["micro_recall"] >= args.min_recall
             and (item["no_match_queries"] == 0 or item["no_match_fpr"] <= args.max_no_match_fpr)
             and all(row["status"] == "completed" for row in rows)
         ]
-        best = max(evaluations, key=lambda item: (min(item["micro_precision"], item["micro_recall"]),
-                                                  item["micro_recall"]))
+        best = max(evaluations, key=lambda item: (min(item["micro_precision"] or 0, item["micro_recall"] or 0),
+                                                  item["micro_recall"] or 0))
         grid.append(
             {
                 "score_weights": list(weights),
@@ -487,7 +493,7 @@ def calibrate(args: argparse.Namespace) -> int:
         "grid": grid,
         "selected": None if chosen is None else {"score_weights": chosen["score_weights"], **chosen["selected"]},
     }
-    report_path.write_text(yaml.safe_dump(report, allow_unicode=True, sort_keys=False) + "\n", encoding="utf-8")
+    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
     summary = {
         "selected": report["selected"],
@@ -502,13 +508,18 @@ def calibrate(args: argparse.Namespace) -> int:
         ],
         "report": str(report_path),
     }
-    print(yaml.safe_dump(summary, allow_unicode=True, sort_keys=False))
+    print(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
     return 0 if chosen is not None else 1
 
 
 # ---------------------------------------------------------------- 真实数据探测
 
-IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff")
+IMAGE_SUFFIXES = (".jpg", ".jpeg", ".png", ".bmp", ".webp")
+
+
+def gallery_paths(root: Path) -> list[Path]:
+    return sorted((p.resolve() for p in root.rglob("*") if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES),
+                  key=lambda p: p.parts)
 
 
 def decode_image(path: Path):
@@ -544,16 +555,16 @@ def evenly_spaced(paths: list[Path], count: int) -> list[Path]:
     return [paths[int(index * step)] for index in range(count)]
 
 
-def percentile(values: list[float], fraction: float) -> float:
+def percentile(values: list[float], fraction: float) -> float | None:
     if not values:
-        return float("nan")
+        return None
     ordered = sorted(values)
     index = int(math.ceil(fraction * len(ordered))) - 1
     return ordered[min(max(index, 0), len(ordered) - 1)]
 
 
-def median(values: list[float]) -> float:
-    return percentile(values, 0.5) if values else float("nan")
+def median(values: list[float]) -> float | None:
+    return percentile(values, 0.5)
 
 
 def probe(args: argparse.Namespace) -> int:
@@ -561,8 +572,8 @@ def probe(args: argparse.Namespace) -> int:
     cli, index, profile = Path(args.cli), Path(args.index), Path(args.profile)
     cache_dir = Path(args.out).parent / "probe_requests"
 
-    gallery_images = sorted(path for path in Path(args.gallery_root).rglob("*")
-                            if path.suffix.lower() in IMAGE_SUFFIXES)
+    gallery_root = Path(args.gallery_root)
+    gallery_images = gallery_paths(gallery_root)
     holdout_images: list[Path] = []
     for root in [item for item in args.holdout.split(",") if item]:
         holdout_images.extend(sorted(path for path in Path(root).rglob("*")
@@ -570,13 +581,13 @@ def probe(args: argparse.Namespace) -> int:
 
     extra = []
     if args.threshold is not None:
-        probe_profile = yaml.safe_load(profile.read_text(encoding="utf-8"))
+        probe_profile = json.loads(profile.read_text(encoding="utf-8"))
         decision = probe_profile.setdefault("decision", {})
         decision["enable_decision_threshold"] = True
         decision["decision_threshold"] = args.threshold
         cache_dir.mkdir(parents=True, exist_ok=True)
-        profile = cache_dir / "profile.yaml"
-        profile.write_text(yaml.safe_dump(probe_profile, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        profile = cache_dir / "profile.json"
+        profile.write_text(json.dumps(probe_profile, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8")
     if args.deadline_ms is not None:
         # 只为取得完整的阶段耗时；冻结 profile 的截止时间本身不修改。
         extra += ["--deadline-ms", str(args.deadline_ms)]
@@ -593,7 +604,7 @@ def probe(args: argparse.Namespace) -> int:
                    "include_self": case["expect"] == "self",
                    "roi": {"bbox": roi},
                    "positives": []}
-        response = run_search(cli, index, profile, request, cache_dir, extra)
+        response = run_search(cli, index, profile, request, cache_dir, gallery_root, gallery_images, extra)
         results = response.get("results", []) or []
         counters = response.get("diagnostics", {}) or {}
         rows.append(
@@ -605,7 +616,7 @@ def probe(args: argparse.Namespace) -> int:
                 "returned": len(results),
                 "top_score": max((item["score"] for item in results), default=0.0),
                 "best_iou": max((iou(item["bbox"], roi) for item in results
-                                 if Path(item["source_path"]).resolve() == Path(case["image"]).resolve()), default=0.0),
+                                 if gallery_images[item["image_id"]] == case["image"]), default=0.0),
                 "status": response["status"],
                 "decision": response["decision"],
                 "timings": response["timings"],
@@ -634,21 +645,21 @@ def probe(args: argparse.Namespace) -> int:
             "queries": len(self_rows),
             "hit_at_iou_0_5": sum(1 for row in self_rows if row["best_iou"] >= 0.5),
             "median_best_iou": median([row["best_iou"] for row in self_rows]),
-            "min_best_iou": min((row["best_iou"] for row in self_rows), default=float("nan")),
+            "min_best_iou": min((row["best_iou"] for row in self_rows), default=None),
             "median_top_score": median([row["top_score"] for row in self_rows]),
         },
         "unlabelled_holdout": {
             "queries": len(holdout_rows),
             "returned_queries": sum(1 for row in holdout_rows if row["returned"] > 0),
             "return_rate": (sum(1 for row in holdout_rows if row["returned"] > 0)
-                            / len(holdout_rows)) if holdout_rows else float("nan"),
-            "max_top_score": max((row["top_score"] for row in holdout_rows), default=float("nan")),
+                            / len(holdout_rows)) if holdout_rows else None,
+            "max_top_score": max((row["top_score"] for row in holdout_rows), default=None),
             "evidence": "Not annotated: no true negatives or false-positive rate can be inferred.",
         },
         "timings_ms": {
             "p50_wall": median(walls),
             "p95_wall": percentile(walls, 0.95),
-            "max_wall": max(walls) if walls else float("nan"),
+            "max_wall": max(walls) if walls else None,
             "median_stage": {name: median([row["timings"][name] for row in rows]) for name in stage_names},
         },
         "scanned": {
@@ -658,10 +669,10 @@ def probe(args: argparse.Namespace) -> int:
         },
         "queries": rows,
     }
-    Path(args.out).write_text(yaml.safe_dump(report, allow_unicode=True, sort_keys=False) + "\n", encoding="utf-8")
-    print(yaml.safe_dump({key: report[key] for key in
+    Path(args.out).write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(json.dumps({key: report[key] for key in
                       ["threshold", "deadline_ms_override", "incomplete_queries", "index_view_count",
-                       "self_localisation", "unlabelled_holdout", "timings_ms", "scanned"]}, allow_unicode=True, sort_keys=False))
+                       "self_localisation", "unlabelled_holdout", "timings_ms", "scanned"]}, ensure_ascii=False, indent=2, allow_nan=False))
     return 0
 
 
@@ -672,7 +683,7 @@ def build_parser() -> argparse.ArgumentParser:
     generate_parser = sub.add_parser("generate", help="build the development gallery and benchmark manifest")
     generate_parser.add_argument("--root", default=".", help="repository root used to resolve source photos")
     generate_parser.add_argument("--out", required=True, help="output directory for gallery, labels and manifest")
-    generate_parser.add_argument("--objects", default=None, help="optional YAML file overriding the object list")
+    generate_parser.add_argument("--objects", default=None, help="optional JSON file overriding the object list")
     generate_parser.add_argument("--holdout-source", default=DEFAULT_HOLDOUT_SOURCE,
                                  help="unannotated photo excluded from the gallery; not presumed negative")
     generate_parser.add_argument("--clean", action="store_true", help="remove the output directory first")
@@ -685,7 +696,7 @@ def build_parser() -> argparse.ArgumentParser:
     calibrate_parser.add_argument("--cli", required=True)
     calibrate_parser.add_argument("--out", required=True)
     calibrate_parser.add_argument("--weights", default=None,
-                                  help="YAML list of [template, coverage, consistency] triples to sweep")
+                                  help="JSON list of [template, coverage, consistency] triples to sweep")
     calibrate_parser.add_argument("--iou-threshold", type=float, default=0.5)
     calibrate_parser.add_argument("--min-precision", type=float, default=0.90)
     calibrate_parser.add_argument("--min-recall", type=float, default=0.90)
@@ -704,7 +715,7 @@ def build_parser() -> argparse.ArgumentParser:
     probe_parser.add_argument("--count", type=int, default=8, help="queries sampled per group")
     probe_parser.add_argument("--roi", type=int, default=512, help="square ROI edge in canonical pixels")
     probe_parser.add_argument("--threshold", type=float, default=None,
-                              help="override the decision threshold in a temporary YAML profile")
+                              help="override the decision threshold in a temporary JSON profile")
     probe_parser.add_argument("--deadline-ms", type=int, default=None,
                               help="override the profile query deadline to obtain complete stage timings")
     probe_parser.set_defaults(func=probe)

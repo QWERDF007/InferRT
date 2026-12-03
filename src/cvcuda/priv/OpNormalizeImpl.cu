@@ -1,7 +1,7 @@
 #include "OpNormalizeImpl.hpp"
 
 #include <inferrt/core/Exception.hpp>
-#include <inferrt/util/CheckError.hpp>
+#include <inferrt/util/CudaCheckError.hpp>
 
 #include <cstdint>
 

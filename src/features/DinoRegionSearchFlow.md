@@ -71,7 +71,7 @@ DINO 区域检索面向工业缺陷、高分辨率大图及复杂外观形态下
                           │
                           ▼
               [写入磁盘紧凑索引 (IndexStore)]
-            - index.yaml, views.npy, offsets.npy, region_vectors.i8, local_vectors.i8
+            - index.json, views.npy, offsets.npy, region_vectors.i8, local_vectors.i8
 ```
 
 ### 3.1 区域描述子生成
@@ -177,7 +177,7 @@ $$\text{Score}_{\text{pose}} = 0.60 \times \text{Appearance} + 0.25 \times \text
 
 | 流程环节 | 核心类 / 函数 | 源码文件 | 职责与关键逻辑 |
 | :--- | :--- | :--- | :--- |
-| **对外接口** | [`DinoRegionSearch`](include/inferrt/features/DinoRegionSearch.hpp) | [`include/inferrt/features/DinoRegionSearch.hpp`](include/inferrt/features/DinoRegionSearch.hpp) | `needsRebuild`、`build`、`search`、`releaseRuntime` 顶层公共门面 |
+| **对外接口** | [`DinoRegionSearch`](include/inferrt/features/DinoRegionSearch.hpp) | [`include/inferrt/features/DinoRegionSearch.hpp`](include/inferrt/features/DinoRegionSearch.hpp) | `readIndexSummary`、`needsRebuild`、`build`、`search`、`releaseRuntime` 顶层公共门面 |
 | **编排核心** | [`DinoEngine`](priv/dino/DinoEngine.cpp) | [`priv/dino/DinoEngine.cpp`](priv/dino/DinoEngine.cpp) | 串联查询提取、扫描、融合、定位与复核全生命周期 |
 | **算法内核** | [`Projection`](priv/dino/DinoRetrievalCore.hpp#L36), [`select`](priv/dino/DinoRetrievalCore.hpp#L91), [`vote`](priv/dino/DinoRetrievalCore.hpp#L159), [`SparseMatcher`](priv/dino/DinoRetrievalCore.hpp#L224) | [`priv/dino/DinoRetrievalCore.hpp`](priv/dino/DinoRetrievalCore.hpp) | 纯算法实现（阿达马投影、代表采样、姿态投票、连续定位） |
 | **CUDA 加速**| `dinoSimilarityReduceViewGroupCuda` | [`priv/dino/DinoSimilarityCuda.cu`](priv/dino/DinoSimilarityCuda.cu) | GPU 视图分组 Top-2 相似度归约核函数 |
@@ -185,8 +185,8 @@ $$\text{Score}_{\text{pose}} = 0.60 \times \text{Appearance} + 0.25 \times \text
 | **扫描调度** | [`dinoScan`](priv/dino/DinoScan.cpp) | [`priv/dino/DinoScan.cpp`](priv/dino/DinoScan.cpp) | 区域扫描、局部块级读取与全视图多线程姿态投票 |
 | **双路融合** | [`dinoFuseCandidates`](priv/dino/DinoFusion.cpp) | [`priv/dino/DinoFusion.cpp`](priv/dino/DinoFusion.cpp) | 双通道配额分配、去重合并与来源标记 |
 | **定位复核** | [`dinoFineMatch`](priv/dino/DinoFineMatch.cpp), `describeTight` | [`priv/dino/DinoFineMatch.cpp`](priv/dino/DinoFineMatch.cpp) | 原维标量图定位、批量紧裁前向与 4×4 网格复核打分 |
-| **紧凑存储与契约** | [`DinoIndexWriter`](priv/dino/DinoIndexStore.cpp), [`DinoIndexReader`](priv/dino/DinoIndexStore.cpp), [`DinoIndexContract`](priv/dino/DinoIndexStore.hpp) | [`priv/dino/DinoIndexStore.cpp`](priv/dino/DinoIndexStore.cpp) | 流式写入/读取 `.i8` 向量与元数据，`index.yaml` Manifest 契约比对 |
-| **配置契约** | [`DinoRegionSearchConfig`](include/inferrt/features/DinoRegionSearch.hpp) | [`priv/dino/DinoProfile.cpp`](priv/dino/DinoProfile.cpp) | 9 大强类型子结构体 YAML 解析、合法性校验与双向序列化 |
+| **紧凑存储与契约** | [`DinoIndexWriter`](priv/dino/DinoIndexStore.cpp), [`DinoIndexReader`](priv/dino/DinoIndexStore.cpp), [`DinoIndexContract`](priv/dino/DinoIndexStore.hpp) | [`priv/dino/DinoIndexStore.cpp`](priv/dino/DinoIndexStore.cpp) | 流式写入/读取 `.i8` 向量与元数据，`index.json` Manifest 契约比对 |
+| **配置契约** | [`DinoRegionSearchConfig`](include/inferrt/features/DinoRegionSearch.hpp) | [`priv/dino/DinoProfile.cpp`](priv/dino/DinoProfile.cpp) | 9 大强类型子结构体 JSON 解析、合法性校验与双向序列化 |
 | **CLI 入口**  | `SampleDinoRegionSearch` | [`samples/features/dino_region_search/SampleDinoRegionSearch.cpp`](../../samples/features/dino_region_search/SampleDinoRegionSearch.cpp) | `build`、`search`、`search-batch` 命令行入口 |
 
 ---

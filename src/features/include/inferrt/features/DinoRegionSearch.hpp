@@ -80,7 +80,7 @@ enum class DinoBuildStage
     ExtractingViews,     ///< 提取视图特征并生成描述。
     Quantizing,          ///< INT8 量化与误差统计。
     WritingIndex,        ///< 写入本地索引数组。
-    Finalizing,          ///< 完成 index.yaml 与数组写入。
+    Finalizing,          ///< 完成 index.json 与数组写入。
 };
 
 /** @brief 建库进度事件（对齐 ImageSearch / RoiSearch 批次规范）。 */
@@ -412,23 +412,35 @@ struct DinoBuildReport
     std::vector<std::string>     messages{};
 };
 
-/** @brief Parse documented YAML profile/config text. */
-INFERRT_FEATURES_API DinoRegionSearchConfig dinoConfigFromYaml(const std::string &text);
+/** @brief Parse documented JSON profile/config text. */
+INFERRT_FEATURES_API DinoRegionSearchConfig dinoConfigFromJson(const std::string &text);
 
-/** @brief Serialize configuration to YAML text. */
-INFERRT_FEATURES_API std::string dinoConfigToYaml(const DinoRegionSearchConfig &config);
+/** @brief Serialize configuration to JSON text. */
+INFERRT_FEATURES_API std::string dinoConfigToJson(const DinoRegionSearchConfig &config);
 
-/** @brief Parse YAML search request text. */
-INFERRT_FEATURES_API DinoSearchRequest dinoSearchRequestFromYaml(const std::string &text);
+/** @brief Parse JSON search request text. */
+INFERRT_FEATURES_API DinoSearchRequest dinoSearchRequestFromJson(const std::string &text);
 
-/** @brief Parse a YAML sequence of requests for a persistent-process batch. */
-INFERRT_FEATURES_API std::vector<DinoSearchRequest> dinoSearchRequestsFromYaml(const std::string &text);
+/** @brief Parse a JSON array of requests for a persistent-process batch. */
+INFERRT_FEATURES_API std::vector<DinoSearchRequest> dinoSearchRequestsFromJson(const std::string &text);
 
-/** @brief Serialize search response as YAML. */
-INFERRT_FEATURES_API std::string dinoSearchResponseToYaml(const DinoSearchResponse &response);
+/** @brief Serialize search response as JSON. */
+INFERRT_FEATURES_API std::string dinoSearchResponseToJson(const DinoSearchResponse &response);
 
-/** @brief Serialize build report as YAML. */
-INFERRT_FEATURES_API std::string dinoBuildReportToYaml(const DinoBuildReport &report);
+/** @brief Serialize build report as JSON. */
+INFERRT_FEATURES_API std::string dinoBuildReportToJson(const DinoBuildReport &report);
+
+struct DinoIndexSummary
+{
+    bool        exists{false};
+    bool        valid{false};
+    size_t      total_images{0};
+    std::string model_name{};
+    std::string weights_id{};
+    int         encoder_edge{0};
+    double      view_overlap{0.0};
+    bool        quantize_int8{false};
+};
 
 /**
  * @brief 冻结 DINO 骨干的区域检索引擎（无请求状态，进程级共享模型与缓存）。
@@ -438,6 +450,9 @@ INFERRT_FEATURES_API std::string dinoBuildReportToYaml(const DinoBuildReport &re
 class INFERRT_FEATURES_API DinoRegionSearch
 {
 public:
+    /** @brief 只读 index.json；valid 表示元数据可读，不要求模型或描述数组存在。 */
+    static DinoIndexSummary readIndexSummary(const std::filesystem::path &index_root);
+
     /**
      * @brief 预先检查索引是否存在、格式是否有效且与当前配置硬参数兼容。
      *

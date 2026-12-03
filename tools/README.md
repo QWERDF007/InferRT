@@ -5,11 +5,11 @@
 
 `D:\Software\anaconda3\envs\py312\python.exe`
 
-脚本依赖 `pyyaml` 读取 `tools/dependencies.yaml`。
+链接和打包脚本使用 Python 标准库读取[依赖清单](dependencies.json)。项目源码的 JSON 约束见[发布检查](quality_gates.py)；各组件的 DLL 依赖由 [PE 导入表测试](../tests/tools/test_dll_dependency_closure.py)核对。Windows 发布时用 `INFERRT_PE_BIN_DIR` 指定待发布 SDK 的 `bin` 目录。
 
 ## 1. 链接依赖
 
-开发阶段使用，把第三方运行时文件链接到 `build/bin`。
+开发阶段使用，把第三方运行时文件链接到所选构建目录的 `bin/`。
 - `CMakePresets.json` 中的 `core-only`、`cuda`、`full` 共享同一个 `build` 构建树；可执行文件和 DLL 输出到 `build/bin`，库输出到 `build/lib`，不再使用 `build/presets/<name>`。
 
 ```powershell
@@ -65,7 +65,7 @@ cmake --install build --config Release
 第三方开发根；运行时 DLL 仍由上面的打包脚本部署。
 
 ONNX Runtime 和 OpenVINO 是可选后端。是否构建由 CMake preset 决定；只有实际启用
-对应后端的包才按 `tools/dependencies.yaml` 的 `requires` 条件部署运行库。只需
+对应后端的包才按 `tools/dependencies.json` 的 `requires` 条件部署运行库。只需
 core-only 或 cuda 能力时，不需要部署这两个后端的运行库；后端验收以可行性验证为准，入口见
 [`tests/python/test_backend_runtime.py`](../tests/python/test_backend_runtime.py)。
 
@@ -96,7 +96,7 @@ CTest 运行前也要显式把同一套第三方运行库部署到构建输出�
 - 实际复制目标是安装目录下的 `bin`
 - 只复制 `build/bin` 下的 `inferrt*.dll` 和 `inferrt*_py*.pyd`
 - 如果构建缓存包含 `PYTHON_MODULE_EXTENSION`，Python 扩展只部署与该 ABI 匹配的 `.pyd`
-- 其余第三方运行时依赖从 `tools/dependencies.yaml` 读取
+- 其余第三方运行时依赖从 `tools/dependencies.json` 读取
 - `--strict` 会在已启用依赖的根目录或清单模式缺失时失败，发布验收必须使用该选项
 - `--strict` 还会在构建输出目录或项目运行库为空时失败；普通模式只报告警告
 
@@ -124,7 +124,7 @@ CI 对可选后端和可选资源只通过明确的 `--allow-skip-regex` 规则�
 
 ## 4. 依赖清单
 
-`tools/dependencies.yaml` 同时给链接脚本和打包脚本使用。
+`tools/dependencies.json` 同时给链接脚本和打包脚本使用。
 
 字段说明：
 
@@ -137,7 +137,7 @@ CI 对可选后端和可选资源只通过明确的 `--allow-skip-regex` 规则�
 | `root` | 依赖根目录，可写直接路径、环境变量名或 CMake 变量名 |
 | `<platform>_root` | 可选，覆盖指定平台的 `root`，例如 `windows_root` |
 | `default` | `root` 解析失败时的回退路径 |
-| `destinations` | 链接目标目录列表 |
+| `destinations` | 相对 `--build-dir` 的链接目标目录列表 |
 | `windows` / `linux` / `macos` | 当前平台的文件模式列表 |
 | `all` | 所有平台都使用的文件模式列表 |
 
@@ -149,7 +149,4 @@ CI 对可选后端和可选资源只通过明确的 `--allow-skip-regex` 规则�
 
 ```powershell
 & 'D:\Software\anaconda3\envs\py312\python.exe' --version
-& 'D:\Software\anaconda3\envs\py312\python.exe' -c "import yaml; print(yaml.__version__)"
 ```
-
-如果当前环境没有 `pyyaml`，脚本会直接报错。

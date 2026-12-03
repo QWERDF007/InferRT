@@ -1,0 +1,60 @@
+#pragma once
+
+/**
+ * @file IShapeTemplateMatcher.hpp
+ * @brief 可扩展的形状模板匹配公共接口。
+ */
+
+#include <inferrt/vision/ShapeTemplateMatcherTypes.hpp>
+
+namespace irt::vision {
+
+/**
+ * @brief 形状模板匹配器的实现无关接口。
+ *
+ * 不同内部实现均实现该接口；模板文件格式和结果数据结构在实现间保持兼容。
+ */
+class INFERRT_VISION_API IShapeTemplateMatcher
+{
+public:
+    virtual ~IShapeTemplateMatcher() = default;
+
+    IShapeTemplateMatcher(const IShapeTemplateMatcher &)                   = delete;
+    IShapeTemplateMatcher &operator=(const IShapeTemplateMatcher &)        = delete;
+    IShapeTemplateMatcher(IShapeTemplateMatcher &&) noexcept               = default;
+    IShapeTemplateMatcher &operator=(IShapeTemplateMatcher &&) noexcept = default;
+
+    virtual int addTemplate(const cv::Mat &image, const cv::Mat &object_mask = cv::Mat(),
+                            ShapeTemplateVariant variant = {}) = 0;
+    virtual int addTemplateFile(const std::filesystem::path &image_file,
+                                const std::filesystem::path &mask_file = {}, ShapeTemplateVariant variant = {}) = 0;
+    virtual std::vector<int> addTemplateVariants(const cv::Mat &image, const cv::Mat &object_mask,
+                                                 const std::vector<ShapeTemplateVariant> &variants) = 0;
+    /**
+     * @brief 对多个训练输入应用同一组角度/尺度变体。
+     *
+     * @return 与 ``inputs`` 一一对应的模板 ID 列表；每个内层列表的顺序与 ``variants`` 一致。
+     */
+    virtual std::vector<std::vector<int>>
+    addTemplateVariantsBatch(const std::vector<ShapeTemplateTrainingInput> &inputs,
+                             const std::vector<ShapeTemplateVariant> &variants) = 0;
+    virtual std::vector<ShapeTemplateMatch> match(const cv::Mat &image, float threshold = -1.0f,
+                                                  const cv::Mat &search_mask = cv::Mat(),
+                                                  ShapeTemplateMatchOptions options = {}) const = 0;
+    virtual std::vector<ShapeTemplateMatch> matchFile(const std::filesystem::path &image_file,
+                                                      float threshold = -1.0f,
+                                                      const std::filesystem::path &mask_file = {},
+                                                      ShapeTemplateMatchOptions options = {}) const = 0;
+    virtual void clear() = 0;
+    virtual bool empty() const noexcept = 0;
+    virtual int numTemplates() const noexcept = 0;
+    virtual const ShapeTemplateInfo &getTemplate(int template_id) const = 0;
+    virtual const ShapeTemplateMatcherConfig &config() const noexcept = 0;
+    virtual void save(const std::filesystem::path &template_file) const = 0;
+    virtual void load(const std::filesystem::path &template_file) = 0;
+
+protected:
+    IShapeTemplateMatcher() = default;
+};
+
+} // namespace irt::vision

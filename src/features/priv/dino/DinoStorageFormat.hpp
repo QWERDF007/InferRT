@@ -42,9 +42,6 @@ void dinoEncodeMeta(const DinoPackedMeta &meta, uint8_t *out);
 /** @brief 解码 32 字节小端记录。 */
 DinoPackedMeta dinoDecodeMeta(const uint8_t *in);
 
-/** @brief 读取整个文本文件。 */
-std::string dinoReadTextFile(const std::filesystem::path &path);
-
 /** @brief 文件字节长度。 */
 uint64_t dinoFileSize(const std::filesystem::path &path);
 

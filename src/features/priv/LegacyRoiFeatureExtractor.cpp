@@ -5,7 +5,7 @@
 
 #include "LegacyRoiFeatureExtractor.hpp"
 
-#include "FeatureSearchCommon.hpp"
+#include "FeatureBatches.hpp"
 #include "ImageFeatureExtractor.hpp"
 
 #include <inferrt/core/Exception.hpp>
@@ -37,11 +37,6 @@ struct PatchTokenGrid
     int width{0};
 };
 
-inline ImageSearchConfig featureSearchConfig(const RoiFeatureConfig &config)
-{
-    const ImageSearchConfig &base = config;
-    return base;
-}
 
 inline bool isPatchTokenFeature(const RoiFeatureConfig &config)
 {
@@ -301,7 +296,7 @@ class LegacyRoiFeatureExtractorImpl
 public:
     LegacyRoiFeatureExtractorImpl(const RoiFeatureConfig &config, const std::filesystem::path &weights_file)
         : config_(config)
-        , image_extractor_(config.model_name, config.feature_name, weights_file, featureSearchConfig(config))
+        , image_extractor_(config, weights_file)
     {
         const auto dims = image_extractor_.featureTensorShape();
         if (dims.nbDims == 4 && dims.d[0] > 0 && dims.d[1] > 0 && dims.d[2] > 0 && dims.d[3] > 0)
@@ -397,7 +392,7 @@ public:
         for (const auto &item : items)
         {
             if (!item.polygon.empty()) throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Legacy ROIAlign supports rectangles only");
-            validateRoi(item.roi);
+            internal::validateRoi(item.roi);
             const auto [it, inserted] = path_to_index.emplace(item.image_path, paths.size());
             if (inserted)
             {
@@ -842,7 +837,7 @@ private:
         std::vector<float> mapped_rois(irt::checkedSizeMul(rois.size(), 5U, "ROI coordinate elements"));
         for (size_t i = 0; i < rois.size(); ++i)
         {
-            validateRoi(rois[i]);
+            internal::validateRoi(rois[i]);
             const auto offset = i * 5;
             const auto image_index = image_indices.empty() ? i : image_indices[i];
             if (image_index >= image_sizes.size())

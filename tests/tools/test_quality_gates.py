@@ -35,7 +35,7 @@ def test_public_header_gate_rejects_private_namespace_leak(tmp_path: Path) -> No
 
 
 def test_public_header_gate_rejects_isa_specific_shape_matcher_headers(tmp_path: Path) -> None:
-    header = tmp_path / "src/features/include/inferrt/features/v1/ShapeTemplateMatcherFast.hpp"
+    header = tmp_path / "src/vision/include/inferrt/vision/v1/ShapeTemplateMatcherFast.hpp"
     header.parent.mkdir(parents=True)
     header.write_text("#pragma once\n", encoding="utf-8")
 

@@ -7,6 +7,24 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 class EvaluationTests(unittest.TestCase):
+    def test_cli_reads_object_array_and_jsonl(self):
+        import json
+        import subprocess
+        import sys
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            annotation, report = root / 'gt.json', root / 'report.json'
+            rows = [{'request_id': str(i), 'status': 'completed', 'results': []} for i in range(4)]
+            annotation.write_text(json.dumps({'queries': [{'request_id': r['request_id'], 'targets': []} for r in rows]}))
+            files = [root / n for n in ('a.json', 'b.json', 'c.jsonl')]
+            files[0].write_text(json.dumps(rows[0], indent=2))
+            files[1].write_text(json.dumps(rows[1:2]))
+            files[2].write_text('\n'.join(map(json.dumps, rows[2:])))
+            subprocess.run([sys.executable, str(path), '--annotations', str(annotation), '--responses',
+                            *map(str, files), '--output', str(report)], capture_output=True, check=True)
+            self.assertEqual(json.loads(report.read_text(encoding='utf-8'))['overall']['incomplete_or_missing'], 0)
+
     def p(self, box, score=1, image_id=1):
         return {'image_id': image_id, 'bbox': box, 'score': score}
     def test_raw_rank_no_backfill(self):

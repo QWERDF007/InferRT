@@ -2,10 +2,8 @@
 
 /**
  * @file DinoProfile.hpp
- * @brief YAML profile validation and serialization.
+ * @brief DINO profile validation and serialization.
  */
-
-#include <yaml-cpp/yaml.h>
 
 #include <inferrt/features/DinoRegionSearch.hpp>
 
@@ -24,12 +22,6 @@ constexpr int kDinoMaxPeaksPerCandidate = 8;
 
 /** @brief Validate semantic configuration; throws irt::Exception on invalid values. */
 void dinoValidateConfig(const DinoRegionSearchConfig &config);
-
-/** @brief Serialize configuration to a single canonical YAML node. */
-YAML::Node dinoConfigToYamlNode(const DinoRegionSearchConfig &config);
-
-/** @brief Parse configuration from a YAML node. */
-DinoRegionSearchConfig dinoConfigFromYamlNode(const YAML::Node &node);
 
 /** @brief Resolve encoder raster edge from patch size. */
 int dinoResolveEncoderEdge(const DinoRegionSearchConfig &config, int patch_size);

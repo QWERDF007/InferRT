@@ -1,312 +1,152 @@
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/engine/EngineConfig.hpp>
 #include <inferrt/model/ModelRuntime.hpp>
-#include <yaml-cpp/yaml.h>
+#include <inferrt/util/String.hpp>
+
+#include "JsonHelpers.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <initializer_list>
-#include <limits>
-#include <string>
-#include <vector>
+#include <string_view>
+#include <type_traits>
+#include <utility>
 
 namespace irt::engine {
 namespace {
 
-bool isPresent(const YAML::Node &node)
+using Json = rapidjson::Value;
+
+const Json *field(const Json &object, const char *key)
 {
-    if (!node.IsDefined())
+    const auto it = object.FindMember(key);
+    return it == object.MemberEnd() ? nullptr : &it->value;
+}
+
+const Json &section(const Json &object, const char *key)
+{
+    static const Json empty(rapidjson::kObjectType);
+    if (const auto *value = field(object, key))
     {
-        return false;
+        if (!value->IsObject())
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "%s must be an object", key);
+        return *value;
     }
-    return node.Type() != YAML::NodeType::Null && node.Type() != YAML::NodeType::Undefined;
+    return empty;
 }
 
-std::string lower(std::string value)
+const Json *first(std::initializer_list<const Json *> values)
 {
-    std::transform(value.begin(), value.end(), value.begin(), [](const unsigned char character) {
-        return static_cast<char>(std::tolower(character));
-    });
-    return value;
+    for (const auto *value : values)
+        if (value) return value;
+    return nullptr;
 }
 
-YAML::Node firstPresent(std::initializer_list<YAML::Node> nodes)
+template<class T>
+T scalar(const Json &value)
 {
-    for (const auto &node : nodes)
+    if constexpr (std::is_same_v<T, std::string>)
     {
-        if (isPresent(node))
+        if (value.IsString()) return {value.GetString(), value.GetStringLength()};
+    }
+    else if constexpr (std::is_same_v<T, float>)
+    {
+        if (value.IsNumber()) return value.GetFloat();
+    }
+    else if (value.Is<T>())
+    {
+        return value.Get<T>();
+    }
+    throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid engine configuration value");
+}
+
+template<class T>
+void read(const Json *value, T &target)
+{
+    if (value) target = scalar<T>(*value);
+}
+
+template<class T>
+void read(const Json *value, std::vector<T> &target)
+{
+    if (!value) return;
+    if (!value->IsArray()) throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected an array in engine configuration");
+    target.clear();
+    target.reserve(value->Size());
+    for (const auto &item : value->GetArray()) target.push_back(scalar<T>(item));
+}
+
+template<class E>
+void read(const Json *value, E &target, std::initializer_list<std::pair<std::string_view, E>> names)
+{
+    if (!value) return;
+    const auto text = util::toLower(scalar<std::string>(*value));
+    for (const auto &[name, option] : names)
+    {
+        if (text == name)
         {
-            return node;
+            target = option;
+            return;
         }
     }
-    return {};
+    throw Exception(Status::ERROR_INVALID_ARGUMENT, "Unknown engine configuration option: %s", text.c_str());
 }
 
-YAML::Node optionalMap(const YAML::Node &node)
+void readPreprocess(const Json &input, const Json &p, PreprocessSpec &spec)
 {
-    if (isPresent(node) && node.IsMap())
-    {
-        return node;
-    }
-    return YAML::Node(YAML::NodeType::Map);
-}
+    const auto &normalize = section(p, "normalize");
+    const auto &output = section(p, "output");
+    read(field(input, "width"), spec.input_width);
+    read(field(input, "height"), spec.input_height);
+    read(first({field(p, "input_channels"), field(p, "channels"), field(input, "channels")}), spec.input_channels);
+    read(first({field(p, "source_channels"), field(input, "source_channels")}), spec.source_channels);
 
-std::vector<float> readFloatVector(const YAML::Node &node, const char *name, const std::vector<float> &fallback)
-{
-    if (!isPresent(node))
+    const auto *src = first({field(p, "src_color"), field(p, "source_color"), field(input, "src_color"), field(input, "source_color")});
+    const auto *dst = first({field(p, "dst_color"), field(p, "destination_color"), field(input, "dst_color"), field(input, "destination_color")});
+    if (!src && !dst && spec.input_channels == 1) spec.src_color = spec.dst_color = ColorFormat::GRAY;
+    if (!src && !dst && spec.input_channels == 4)
     {
-        return fallback;
+        spec.src_color = ColorFormat::BGRA;
+        spec.dst_color = ColorFormat::RGBA;
     }
-    if (!node.IsSequence() || node.size() != fallback.size())
+    const std::initializer_list<std::pair<std::string_view, ColorFormat>> colors = {
+        {"bgr", ColorFormat::BGR}, {"rgb", ColorFormat::RGB}, {"gray", ColorFormat::GRAY}, {"grey", ColorFormat::GRAY},
+        {"gray8", ColorFormat::GRAY}, {"grey8", ColorFormat::GRAY}, {"bgra", ColorFormat::BGRA}, {"rgba", ColorFormat::RGBA}};
+    read(src, spec.src_color, colors);
+    read(dst, spec.dst_color, colors);
+    if (spec.input_channels == 1 || spec.input_channels == 4)
     {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "%s must contain exactly %zu values", name,
-                             fallback.size());
+        spec.mean.assign(spec.input_channels, 0.0f);
+        spec.stddev.assign(spec.input_channels, 1.0f);
     }
-
-    std::vector<float> values(fallback.size());
-    for (size_t index = 0; index < values.size(); ++index)
+    read(first({field(p, "mean"), field(normalize, "mean"), field(input, "mean")}), spec.mean);
+    read(first({field(p, "stddev"), field(p, "std"), field(normalize, "stddev"), field(normalize, "std"), field(input, "stddev"), field(input, "std")}), spec.stddev);
+    read(field(p, "backend"), spec.backend, {{"cpu", PreprocessBackend::CPU}, {"cuda", PreprocessBackend::CUDA}, {"gpu", PreprocessBackend::CUDA}});
+    read(field(p, "interpolation"), spec.interpolation, {{"nearest", Interpolation::Nearest}, {"nearest_neighbor", Interpolation::Nearest},
+         {"linear", Interpolation::Linear}, {"bilinear", Interpolation::Linear}, {"cubic", Interpolation::Cubic},
+         {"bicubic", Interpolation::Cubic}, {"area", Interpolation::Area}});
+    const auto *padding = first({field(p, "padding_mode"), field(p, "padding")});
+    read(padding, spec.padding_mode, {{"direct_resize", PaddingMode::DirectResize}, {"resize", PaddingMode::DirectResize}, {"direct", PaddingMode::DirectResize},
+         {"letterbox", PaddingMode::Letterbox}, {"letter_box", PaddingMode::Letterbox}, {"center_crop", PaddingMode::CenterCrop},
+         {"centercrop", PaddingMode::CenterCrop}, {"crop", PaddingMode::CenterCrop}});
+    if (const auto *letterbox = field(p, "letterbox"))
     {
-        values[index] = node[index].as<float>();
+        const auto mode = scalar<bool>(*letterbox) ? PaddingMode::Letterbox : PaddingMode::DirectResize;
+        if (padding && spec.padding_mode != mode)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "preprocess.letterbox conflicts with preprocess.padding_mode");
+        spec.padding_mode = mode;
     }
-    return values;
-}
-
-const YAML::Node requireMap(const YAML::Node &root, const char *name)
-{
-    const auto node = root[name];
-    if (!isPresent(node) || !node.IsMap())
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Missing mapping: %s", name);
-    }
-    return node;
-}
-
-PreprocessBackend readPreprocessBackend(const YAML::Node &node)
-{
-    if (!isPresent(node))
-    {
-        return PreprocessBackend::CPU;
-    }
-
-    const auto backend = lower(node.as<std::string>());
-    if (backend == "cpu")
-    {
-        return PreprocessBackend::CPU;
-    }
-    if (backend == "cuda" || backend == "gpu")
-    {
-        return PreprocessBackend::CUDA;
-    }
-    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "preprocess.backend must be cpu or cuda, got: %s",
-                         backend.c_str());
-}
-
-QueuePolicy readQueuePolicy(const YAML::Node &node)
-{
-    if (!isPresent(node))
-    {
-        return QueuePolicy::Reject;
-    }
-
-    const auto policy = node.as<std::string>();
-    if (policy == "reject")
-    {
-        return QueuePolicy::Reject;
-    }
-    if (policy == "block")
-    {
-        return QueuePolicy::Block;
-    }
-    if (policy == "drop_oldest")
-    {
-        return QueuePolicy::DropOldest;
-    }
-    if (policy == "drop_newest")
-    {
-        return QueuePolicy::DropNewest;
-    }
-    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                         "runtime.queue_policy must be reject, block, drop_oldest, or drop_newest, got: %s",
-                         policy.c_str());
-}
-
-StaticBatchPolicy readStaticBatchPolicy(const YAML::Node &node)
-{
-    if (!isPresent(node))
-    {
-        return StaticBatchPolicy::Pad;
-    }
-
-    const auto policy = node.as<std::string>();
-    if (policy == "reject")
-    {
-        return StaticBatchPolicy::Reject;
-    }
-    if (policy == "pad")
-    {
-        return StaticBatchPolicy::Pad;
-    }
-    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                         "runtime.static_batch_policy must be reject or pad, got: %s", policy.c_str());
-}
-
-irt::ColorFormat readColorFormat(const YAML::Node &node, const char *name, const irt::ColorFormat fallback)
-{
-    if (!isPresent(node))
-    {
-        return fallback;
-    }
-
-    const auto value = lower(node.as<std::string>());
-    if (value == "bgr")
-    {
-        return irt::ColorFormat::BGR;
-    }
-    if (value == "rgb")
-    {
-        return irt::ColorFormat::RGB;
-    }
-    if (value == "gray" || value == "grey" || value == "gray8" || value == "grey8")
-    {
-        return irt::ColorFormat::GRAY;
-    }
-    if (value == "bgra")
-    {
-        return irt::ColorFormat::BGRA;
-    }
-    if (value == "rgba")
-    {
-        return irt::ColorFormat::RGBA;
-    }
-    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                         "%s must be bgr, rgb, gray, bgra, or rgba, got: %s", name, value.c_str());
-}
-
-irt::Interpolation readInterpolation(const YAML::Node &node, const irt::Interpolation fallback)
-{
-    if (!isPresent(node))
-    {
-        return fallback;
-    }
-
-    const auto value = lower(node.as<std::string>());
-    if (value == "nearest" || value == "nearest_neighbor")
-    {
-        return irt::Interpolation::Nearest;
-    }
-    if (value == "linear" || value == "bilinear")
-    {
-        return irt::Interpolation::Linear;
-    }
-    if (value == "cubic" || value == "bicubic")
-    {
-        return irt::Interpolation::Cubic;
-    }
-    if (value == "area")
-    {
-        return irt::Interpolation::Area;
-    }
-    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                         "preprocess.interpolation must be nearest, linear, cubic, or area, got: %s",
-                         value.c_str());
-}
-
-irt::PaddingMode readPaddingMode(const YAML::Node &node, const irt::PaddingMode fallback)
-{
-    if (!isPresent(node))
-    {
-        return fallback;
-    }
-
-    const auto value = lower(node.as<std::string>());
-    if (value == "resize" || value == "direct" || value == "direct_resize")
-    {
-        return irt::PaddingMode::DirectResize;
-    }
-    if (value == "letterbox" || value == "letter_box")
-    {
-        return irt::PaddingMode::Letterbox;
-    }
-    if (value == "center_crop" || value == "centercrop" || value == "crop")
-    {
-        return irt::PaddingMode::CenterCrop;
-    }
-    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                         "preprocess.padding_mode must be direct_resize, letterbox, or center_crop, got: %s",
-                         value.c_str());
-}
-
-irt::PaddingAlignment readPaddingAlignment(const YAML::Node &node, const irt::PaddingAlignment fallback)
-{
-    if (!isPresent(node))
-    {
-        return fallback;
-    }
-
-    const auto value = lower(node.as<std::string>());
-    if (value == "center" || value == "centre")
-    {
-        return irt::PaddingAlignment::Center;
-    }
-    if (value == "top_left" || value == "topleft" || value == "top-left")
-    {
-        return irt::PaddingAlignment::TopLeft;
-    }
-    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                         "preprocess.padding_alignment must be center or top_left, got: %s", value.c_str());
-}
-
-irt::TensorLayout readOutputLayout(const YAML::Node &node, const irt::TensorLayout fallback)
-{
-    if (!isPresent(node))
-    {
-        return fallback;
-    }
-
-    const auto value = lower(node.as<std::string>());
-    if (value == "nchw")
-    {
-        return irt::TensorLayout::NCHW;
-    }
-    if (value == "chw")
-    {
-        return irt::TensorLayout::CHW;
-    }
-    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                         "preprocess.output_layout must be nchw or chw, got: %s", value.c_str());
-}
-
-irt::TensorDataType readOutputDtype(const YAML::Node &node, const irt::TensorDataType fallback)
-{
-    if (!isPresent(node))
-    {
-        return fallback;
-    }
-
-    const auto value = lower(node.as<std::string>());
-    if (value == "float32" || value == "f32" || value == "fp32")
-    {
-        return irt::TensorDataType::F32;
-    }
-    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                         "preprocess.output_dtype must be float32/f32, got: %s", value.c_str());
-}
-
-template<typename T>
-void readScalarIfPresent(const YAML::Node &node, const char *name, T &target)
-{
-    if (isPresent(node))
-    {
-        try
-        {
-            target = node.as<T>();
-        }
-        catch (const YAML::Exception &error)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "%s has an invalid value: %s", name,
-                                 error.what());
-        }
-    }
+    read(first({field(p, "padding_alignment"), field(p, "alignment")}), spec.padding_alignment,
+         {{"center", PaddingAlignment::Center}, {"centre", PaddingAlignment::Center}, {"top_left", PaddingAlignment::TopLeft},
+          {"topleft", PaddingAlignment::TopLeft}, {"top-left", PaddingAlignment::TopLeft}});
+    read(first({field(p, "source_width"), field(input, "source_width")}), spec.source_width);
+    read(first({field(p, "source_height"), field(input, "source_height")}), spec.source_height);
+    read(first({field(p, "pad_value"), field(input, "pad_value")}), spec.pad_value);
+    read(first({field(p, "pad_after_normalize"), field(p, "padding_after_normalize")}), spec.pad_after_normalize);
+    read(first({field(p, "scale"), field(normalize, "scale"), field(input, "scale")}), spec.scale);
+    read(first({field(p, "output_layout"), field(output, "layout"), field(input, "output_layout")}), spec.output_layout,
+         {{"nchw", TensorLayout::NCHW}, {"chw", TensorLayout::CHW}});
+    read(first({field(p, "output_dtype"), field(output, "dtype"), field(input, "output_dtype")}), spec.output_dtype,
+         {{"float32", TensorDataType::F32}, {"f32", TensorDataType::F32}, {"fp32", TensorDataType::F32}});
 }
 
 } // namespace
@@ -318,231 +158,50 @@ const irt::PreprocessSpec &EngineConfig::preprocessSpec() const noexcept
 
 EngineConfig EngineConfig::load(const std::filesystem::path &path)
 {
-    if (path.empty())
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Engine config path is empty");
-    }
-
-    const YAML::Node root = YAML::LoadFile(path.string());
-    if (!root.IsMap())
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Engine config root must be a mapping");
-    }
-
+    const auto root = internal::json::parseJsonFile(path);
+    if (!root.IsObject()) throw Exception(Status::ERROR_INVALID_ARGUMENT, "Engine configuration must be an object");
+    const auto &model = section(root, "model");
     EngineConfig config;
-    const auto   model = requireMap(root, "model");
-    const auto   input = requireMap(root, "input");
-
-    if (!model["name"] || !model["engine"])
+    read(field(model, "name"), config.model_name);
+    std::string engine;
+    read(field(model, "engine"), engine);
+    if (!engine.empty()) config.engine_file = path.parent_path() / std::filesystem::u8path(engine);
+    read(field(model, "output_tensors"), config.output_tensor_names);
+    read(field(model, "feature_tensors"), config.feature_tensor_names);
+    read(field(model, "feature_only"), config.feature_only);
+    if (const auto *value = field(model, "runtime"))
     {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "model.name and model.engine are required");
-    }
-    config.model_name  = model["name"].as<std::string>();
-    config.engine_file = model["engine"].as<std::string>();
-    if (model["output_tensors"])
-    {
-        if (!model["output_tensors"].IsSequence())
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "model.output_tensors must be a sequence");
-        }
-        config.output_tensor_names = model["output_tensors"].as<std::vector<std::string>>();
-    }
-    if (model["feature_tensors"])
-    {
-        if (!model["feature_tensors"].IsSequence())
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "model.feature_tensors must be a sequence");
-        }
-        config.feature_tensor_names = model["feature_tensors"].as<std::vector<std::string>>();
-    }
-    config.feature_only = model["feature_only"].as<bool>(config.feature_only);
-
-    if (model["runtime"])
-    {
-        const auto runtime = irt::model::ModelRuntime::parse(model["runtime"].as<std::string>());
+        const auto runtime = irt::model::ModelRuntime::parse(scalar<std::string>(*value));
         if (!runtime.isGpu() || runtime.backend() != irt::model::ModelRuntime::Backend::TensorRT)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "engine supports only a TensorRT GPU runtime");
-        }
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "engine supports only a TensorRT GPU runtime");
         config.device_id = runtime.deviceId();
     }
 
-    try
-    {
-        config.preprocess.input_width  = input["width"].as<int>();
-        config.preprocess.input_height = input["height"].as<int>();
-    }
-    catch (const YAML::Exception &error)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "input.width and input.height are required: %s",
-                             error.what());
-    }
+    readPreprocess(section(root, "input"), section(root, "preprocess"), config.preprocess);
+    if (!field(root, "batch")) throw Exception(Status::ERROR_INVALID_ARGUMENT, "Missing batch configuration");
+    const auto &batch = section(root, "batch");
+    read(field(batch, "min"), config.min_batch_size);
+    config.opt_batch_size = config.min_batch_size;
+    read(field(batch, "opt"), config.opt_batch_size);
+    config.max_batch_size = config.opt_batch_size;
+    read(field(batch, "max"), config.max_batch_size);
+    if (const auto *wait = field(batch, "max_wait_us")) config.max_wait = std::chrono::microseconds(scalar<int64_t>(*wait));
 
-    const auto preprocess_node = root["preprocess"];
-    if (isPresent(preprocess_node) && !preprocess_node.IsMap())
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "preprocess must be a mapping");
-    }
-    if (isPresent(preprocess_node) && isPresent(preprocess_node["normalize"])
-        && !preprocess_node["normalize"].IsMap())
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "preprocess.normalize must be a mapping");
-    }
-    if (isPresent(preprocess_node) && isPresent(preprocess_node["output"])
-        && !preprocess_node["output"].IsMap())
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "preprocess.output must be a mapping");
-    }
-    const auto preprocess_map = optionalMap(preprocess_node);
-    const auto normalize_candidate = preprocess_map["normalize"];
-    const auto output_candidate = preprocess_map["output"];
-    const auto normalize_node = optionalMap(normalize_candidate);
-    const auto output_node = optionalMap(output_candidate);
-
-    const auto channels_node = firstPresent({preprocess_map["input_channels"], preprocess_map["channels"],
-                                              input["channels"]});
-    readScalarIfPresent(channels_node, "input.channels", config.preprocess.input_channels);
-
-    const auto source_channels_node
-        = firstPresent({preprocess_map["source_channels"], input["source_channels"]});
-    readScalarIfPresent(source_channels_node, "preprocess.source_channels", config.preprocess.source_channels);
-
-    const auto src_color_node = firstPresent({preprocess_map["src_color"], preprocess_map["source_color"],
-                                               input["src_color"], input["source_color"]});
-    const auto dst_color_node = firstPresent({preprocess_map["dst_color"], preprocess_map["destination_color"],
-                                               input["dst_color"], input["destination_color"]});
-    const bool has_explicit_colors = static_cast<bool>(src_color_node) || static_cast<bool>(dst_color_node);
-    config.preprocess.src_color = readColorFormat(src_color_node, "preprocess.src_color", config.preprocess.src_color);
-    config.preprocess.dst_color = readColorFormat(dst_color_node, "preprocess.dst_color", config.preprocess.dst_color);
-    if (!has_explicit_colors)
-    {
-        if (config.preprocess.input_channels == 1)
-        {
-            config.preprocess.src_color = irt::ColorFormat::GRAY;
-            config.preprocess.dst_color = irt::ColorFormat::GRAY;
-        }
-        else if (config.preprocess.input_channels == 4)
-        {
-            config.preprocess.src_color = irt::ColorFormat::BGRA;
-            config.preprocess.dst_color = irt::ColorFormat::RGBA;
-        }
-    }
-
-    const auto mean_node = firstPresent({preprocess_map["mean"], normalize_node["mean"], input["mean"]});
-    const auto stddev_node = firstPresent({preprocess_map["stddev"], preprocess_map["std"],
-                                           normalize_node["stddev"], normalize_node["std"], input["stddev"],
-                                           input["std"]});
-    if (config.preprocess.mean.size() != static_cast<size_t>(config.preprocess.input_channels))
-    {
-        config.preprocess.mean.assign(static_cast<size_t>(config.preprocess.input_channels), 0.0F);
-    }
-    if (config.preprocess.stddev.size() != static_cast<size_t>(config.preprocess.input_channels))
-    {
-        config.preprocess.stddev.assign(static_cast<size_t>(config.preprocess.input_channels), 1.0F);
-    }
-    if (!mean_node)
-    {
-        if (config.preprocess.input_channels == 3 && config.preprocess.dst_color == irt::ColorFormat::RGB)
-        {
-            config.preprocess.mean = {0.485F, 0.456F, 0.406F};
-        }
-    }
-    if (!stddev_node)
-    {
-        if (config.preprocess.input_channels == 3 && config.preprocess.dst_color == irt::ColorFormat::RGB)
-        {
-            config.preprocess.stddev = {0.229F, 0.224F, 0.225F};
-        }
-    }
-    config.preprocess.mean = readFloatVector(mean_node, "preprocess.mean", config.preprocess.mean);
-    config.preprocess.stddev = readFloatVector(stddev_node, "preprocess.stddev", config.preprocess.stddev);
-
-    config.preprocess.backend = readPreprocessBackend(preprocess_map["backend"]);
-    config.preprocess.interpolation = readInterpolation(preprocess_map["interpolation"],
-                                                        config.preprocess.interpolation);
-    const auto padding_node = firstPresent({preprocess_map["padding_mode"], preprocess_map["padding"]});
-    const bool has_padding_mode = static_cast<bool>(padding_node);
-    if (has_padding_mode)
-    {
-        config.preprocess.padding_mode = readPaddingMode(padding_node, config.preprocess.padding_mode);
-    }
-    if (preprocess_map["letterbox"])
-    {
-        const bool letterbox = preprocess_map["letterbox"].as<bool>();
-        const auto requested = letterbox ? irt::PaddingMode::Letterbox : irt::PaddingMode::DirectResize;
-        if (has_padding_mode && config.preprocess.padding_mode != requested)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "preprocess.letterbox conflicts with preprocess.padding_mode");
-        }
-        config.preprocess.padding_mode = requested;
-    }
-    config.preprocess.padding_alignment = readPaddingAlignment(
-        firstPresent({preprocess_map["padding_alignment"], preprocess_map["alignment"]}),
-        config.preprocess.padding_alignment);
-    readScalarIfPresent(firstPresent({preprocess_map["source_width"], input["source_width"]}),
-                        "preprocess.source_width", config.preprocess.source_width);
-    readScalarIfPresent(firstPresent({preprocess_map["source_height"], input["source_height"]}),
-                        "preprocess.source_height", config.preprocess.source_height);
-    readScalarIfPresent(firstPresent({preprocess_map["pad_value"], input["pad_value"]}),
-                        "preprocess.pad_value", config.preprocess.pad_value);
-    readScalarIfPresent(firstPresent({preprocess_map["pad_after_normalize"],
-                                      preprocess_map["padding_after_normalize"]}),
-                        "preprocess.pad_after_normalize", config.preprocess.pad_after_normalize);
-    readScalarIfPresent(firstPresent({preprocess_map["scale"], normalize_node["scale"], input["scale"]}),
-                        "preprocess.scale", config.preprocess.scale);
-    config.preprocess.output_layout = readOutputLayout(
-        firstPresent({preprocess_map["output_layout"], output_node["layout"], input["output_layout"]}),
-        config.preprocess.output_layout);
-    config.preprocess.output_dtype = readOutputDtype(
-        firstPresent({preprocess_map["output_dtype"], output_node["dtype"], input["output_dtype"]}),
-        config.preprocess.output_dtype);
-
-    const auto batch      = requireMap(root, "batch");
-    config.min_batch_size = batch["min"].as<int>(1);
-    config.opt_batch_size = batch["opt"].as<int>(config.min_batch_size);
-    config.max_batch_size = batch["max"].as<int>(config.opt_batch_size);
-    config.max_wait       = std::chrono::microseconds(batch["max_wait_us"].as<int64_t>(0));
-
-    if (root["runtime"])
-    {
-        const auto runtime             = root["runtime"];
-        config.execution_slots         = runtime["execution_slots"].as<size_t>(config.execution_slots);
-        config.queue_capacity          = runtime["queue_capacity"].as<size_t>(config.queue_capacity);
-        config.queue_policy            = readQueuePolicy(runtime["queue_policy"]);
-        config.cpu_preprocess_workers  = runtime["cpu_preprocess_workers"].as<size_t>(config.cpu_preprocess_workers);
-        config.cpu_postprocess_workers = runtime["cpu_postprocess_workers"].as<size_t>(config.cpu_postprocess_workers);
-        config.pinned_input_tickets    = runtime["pinned_input_tickets"].as<size_t>(config.pinned_input_tickets);
-        config.pinned_output_tickets   = runtime["pinned_output_tickets"].as<size_t>(config.pinned_output_tickets);
-        config.pinned_memory_limit_bytes
-            = runtime["pinned_memory_limit_bytes"].as<size_t>(config.pinned_memory_limit_bytes);
-        config.device_memory_limit_bytes
-            = runtime["device_memory_limit_bytes"].as<size_t>(config.device_memory_limit_bytes);
-        config.fault_history_capacity = runtime["fault_history_capacity"].as<size_t>(config.fault_history_capacity);
-        if (runtime["device_ids"])
-        {
-            if (!runtime["device_ids"].IsSequence())
-            {
-                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "runtime.device_ids must be a sequence");
-            }
-            config.device_ids = runtime["device_ids"].as<std::vector<int>>();
-        }
-        config.static_batch_policy = readStaticBatchPolicy(runtime["static_batch_policy"]);
-        if (runtime["preferred_batch_sizes"])
-        {
-            if (!runtime["preferred_batch_sizes"].IsSequence())
-            {
-                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                     "runtime.preferred_batch_sizes must be a sequence");
-            }
-            config.preferred_batch_sizes = runtime["preferred_batch_sizes"].as<std::vector<int>>();
-        }
-    }
-
-    if (config.engine_file.is_relative())
-    {
-        config.engine_file = path.parent_path() / config.engine_file;
-    }
+    const auto &r = section(root, "runtime");
+    read(field(r, "execution_slots"), config.execution_slots);
+    read(field(r, "queue_capacity"), config.queue_capacity);
+    read(field(r, "queue_policy"), config.queue_policy, {{"reject", QueuePolicy::Reject}, {"block", QueuePolicy::Block},
+         {"drop_oldest", QueuePolicy::DropOldest}, {"drop_newest", QueuePolicy::DropNewest}});
+    read(field(r, "cpu_preprocess_workers"), config.cpu_preprocess_workers);
+    read(field(r, "cpu_postprocess_workers"), config.cpu_postprocess_workers);
+    read(field(r, "pinned_input_tickets"), config.pinned_input_tickets);
+    read(field(r, "pinned_output_tickets"), config.pinned_output_tickets);
+    read(field(r, "pinned_memory_limit_bytes"), config.pinned_memory_limit_bytes);
+    read(field(r, "device_memory_limit_bytes"), config.device_memory_limit_bytes);
+    read(field(r, "fault_history_capacity"), config.fault_history_capacity);
+    read(field(r, "device_ids"), config.device_ids);
+    read(field(r, "preferred_batch_sizes"), config.preferred_batch_sizes);
+    read(field(r, "static_batch_policy"), config.static_batch_policy, {{"reject", StaticBatchPolicy::Reject}, {"pad", StaticBatchPolicy::Pad}});
     config.validate();
     return config;
 }

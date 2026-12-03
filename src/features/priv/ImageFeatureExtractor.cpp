@@ -170,19 +170,17 @@ void requireCvcudaStatus(const IRTStatus status, const char *operation)
 
 } // namespace
 
-ImageFeatureExtractor::ImageFeatureExtractor(std::string model_name, std::string feature_name,
-                                             const fs::path &weights_file, ImageSearchConfig config, bool use_preprocess_input_shape)
-    : model_name_(std::move(model_name))
-    , feature_name_(std::move(feature_name))
-    , config_(config)
+ImageFeatureExtractor::ImageFeatureExtractor(FeatureExtractionConfig config, const fs::path &weights_file,
+                                             bool use_preprocess_input_shape)
+    : config_(std::move(config))
 {
-    validateFeatureSearchConfig(config_, "ImageFeatureExtractor");
+    validateFeatureExtractionConfig(config_, "ImageFeatureExtractor");
 
     auto model_config = std::make_unique<irt::model::IModelConfig>();
     if (use_preprocess_input_shape && config_.preprocess.input_width > 0 && config_.preprocess.input_height > 0)
         model_config->setInputShape(irt::Shape{1, 3, config_.preprocess.input_height, config_.preprocess.input_width});
-    model_config->setFeatureTensorNames({feature_name_});
-    model_config->setOutputTensorNames({feature_name_});
+    model_config->setFeatureTensorNames({config_.feature_name});
+    model_config->setOutputTensorNames({config_.feature_name});
     model_config->setFeatureOnly(true);
     model_config->setRuntime(config_.model_runtime);
     model_config->setPrecision(config_.model_precision);
@@ -192,7 +190,7 @@ ImageFeatureExtractor::ImageFeatureExtractor(std::string model_name, std::string
         model_config->setDynamicBatchRange(1, batch, batch);
     }
 
-    const std::string runtime_model_name = usesTensorRtModelBackend(config_) ? model_name_ : "onnx";
+    const std::string runtime_model_name = usesTensorRtModelBackend(config_) ? config_.model_name : "onnx";
     model_                               = irt::model::CreateModel(runtime_model_name, std::move(model_config));
     if (!model_)
     {
@@ -251,7 +249,7 @@ ImageFeatureExtractor::ImageFeatureExtractor(std::string model_name, std::string
                                                        "Feature input width");
     input_elements_per_sample_ = tensorElementCount(input_shape_) / max_batch_size_;
     feature_dim_               = tensorElementCount(output_dims_) / max_batch_size_;
-    if (usesTensorRtModelBackend(config_) || config_.preprocess_backend == ImageSearchPreprocessBackend::GPU)
+    if (usesTensorRtModelBackend(config_) || config_.preprocess_backend == PreprocessBackend::GPU)
     {
         irt::model::setCudaDevice(config_.model_runtime.deviceId());
         device_input_.resize(irt::checkedSizeMul(max_batch_size_, input_elements_per_sample_,
@@ -385,7 +383,7 @@ FeatureTensorBatch ImageFeatureExtractor::extractFeatureTensorBatch(const std::v
     }
 
     auto input_batch = preprocessBatch(image_paths, begin, count);
-    return forwardPrepared(input_batch, count, config_.preprocess_backend != ImageSearchPreprocessBackend::GPU);
+    return forwardPrepared(input_batch, count, config_.preprocess_backend != PreprocessBackend::GPU);
 }
 
 FeatureTensorBatch ImageFeatureExtractor::extractPreparedTensorBatch(std::vector<float> &input, size_t count)
@@ -569,7 +567,7 @@ ImageFeatureExtractor::PreprocessedBatch ImageFeatureExtractor::preprocessBatch(
     const std::vector<fs::path> &image_paths, size_t begin, size_t count)
 {
     PreprocessedBatch batch;
-    const bool gpu_preprocess = config_.preprocess_backend == ImageSearchPreprocessBackend::GPU;
+    const bool gpu_preprocess = config_.preprocess_backend == PreprocessBackend::GPU;
     if (!gpu_preprocess || !usesTensorRtModelBackend(config_))
     {
         batch.input_data.resize(irt::checkedSizeMul(count, input_elements_per_sample_, "Feature preprocess elements"));

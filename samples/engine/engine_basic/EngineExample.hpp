@@ -2,7 +2,7 @@
  * @file EngineExample.hpp
  * @brief Engine sample and benchmark 的代码定义模型配置与 DAG。
  *
- * 这里刻意不读取 YAML：示例的模型输入、动态 batch 和预处理图都由 C++ API
+ * 这里不读取配置文件：示例的模型输入、动态 batch 和预处理图都由 C++ API
  * 显式声明。应用接入时可直接以这些函数中的 PipelineBuilder 调用为起点，按需
  * 重定义自己的不可变 PipelinePlan。
  */

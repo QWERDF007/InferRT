@@ -15,13 +15,6 @@ set(CXXOPTS_ENABLE_INSTALL OFF)
 set(CXXOPTS_ENABLE_WARNINGS OFF)
 add_subdirectory(cxxopts)
 
-# yaml-cpp -----------------------------
-set(YAML_CPP_BUILD_CONTRIB OFF)
-set(YAML_CPP_BUILD_TOOLS OFF)
-set(YAML_CPP_BUILD_TESTS OFF)
-set(YAML_CPP_INSTALL OFF)
-add_subdirectory(yaml-cpp)
-
 # vtest -----------------------------
 # 父项目使用了 EXCLUDE_FROM_ALL，会导致该子目录中的所有目标不会被默认构建，
 # 除非它们被其他目标依赖。

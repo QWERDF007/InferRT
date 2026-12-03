@@ -1,14 +1,13 @@
 #include <inferrt/util/FileManifest.hpp>
 
-#include <inferrt/core/Exception.hpp>
+#include "JsonHelpers.hpp"
 
 #include <chrono>
 #include <ctime>
 #include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <sstream>
-#include <yaml-cpp/yaml.h>
+
 
 namespace fs = std::filesystem;
 
@@ -54,7 +53,7 @@ std::string timestampFileStem()
 fs::path manifestPathForDataFile(const fs::path &data_path)
 {
     auto manifest_path = data_path;
-    manifest_path.replace_extension(".manifest.yaml");
+    manifest_path.replace_extension(".manifest.json");
     return manifest_path;
 }
 
@@ -104,69 +103,27 @@ fs::path deriveOutputFilePathFromSource(const fs::path &source_path, std::string
     return output_path;
 }
 
-void writeYamlManifest(const fs::path &manifest_path, const ManifestEntries &entries)
+void writeJsonManifest(const fs::path &path, const ManifestEntries &entries)
 {
-    if (!manifest_path.parent_path().empty())
-    {
-        fs::create_directories(manifest_path.parent_path());
-    }
-
-    std::ofstream output(manifest_path);
-    if (!output)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to open manifest file: %s",
-                             manifest_path.string().c_str());
-    }
-
-    YAML::Emitter emitter;
-    emitter << YAML::BeginMap;
+    rapidjson::Document doc(rapidjson::kObjectType);
+    auto &allocator = doc.GetAllocator();
     for (const auto &[key, value] : entries)
     {
-        emitter << YAML::Key << key << YAML::Value << value;
+        doc.AddMember(rapidjson::Value(key.data(), static_cast<rapidjson::SizeType>(key.size()), allocator),
+                      rapidjson::Value(value.data(), static_cast<rapidjson::SizeType>(value.size()), allocator), allocator);
     }
-    emitter << YAML::EndMap;
-
-    if (!emitter.good())
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to serialize YAML manifest: %s",
-                             manifest_path.string().c_str());
-    }
-    output << emitter.c_str() << '\n';
+    internal::json::writeJsonFile(path, doc);
 }
 
-ManifestMap loadYamlManifest(const fs::path &manifest_path)
+ManifestMap loadJsonManifest(const fs::path &path)
 {
-    std::error_code ec;
-    if (!fs::exists(manifest_path, ec))
-    {
-        return {};
-    }
-
+    if (!fs::exists(path)) return {};
+    const auto doc = internal::json::parseJsonFile(path);
     ManifestMap manifest;
-    try
+    for (const auto &member : doc.GetObject())
     {
-        const YAML::Node root = YAML::LoadFile(manifest_path.string());
-        if (!root || root.IsNull())
-        {
-            return {};
-        }
-        if (!root.IsMap())
-        {
-            return {};
-        }
-
-        for (const auto &entry : root)
-        {
-            if (!entry.first.IsScalar() || !entry.second.IsScalar())
-            {
-                continue;
-            }
-            manifest[entry.first.as<std::string>()] = entry.second.as<std::string>();
-        }
-    }
-    catch (const YAML::Exception &)
-    {
-        return {};
+        manifest.emplace(std::string(member.name.GetString(), member.name.GetStringLength()),
+                         std::string(member.value.GetString(), member.value.GetStringLength()));
     }
     return manifest;
 }

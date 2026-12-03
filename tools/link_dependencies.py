@@ -1,6 +1,6 @@
 """InferRT 运行时依赖链接脚本。
 
-开发阶段用它把 dependencies.yaml 中声明的第三方运行库和项目静态资源
+开发阶段用它把 dependencies.json 中声明的第三方运行库和项目静态资源
 链接到 build/bin，方便直接从构建目录启动程序或运行测试。
 """
 
@@ -51,8 +51,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--dependencies",
-        default="tools/dependencies.yaml",
-        help="Path to dependency manifest YAML.",
+        default="tools/dependencies.json",
+        help="Path to the JSON dependency manifest.",
     )
     parser.add_argument(
         "--mode",
@@ -63,7 +63,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--skip-external",
         action="store_true",
-        help="Skip linking external dependencies from dependencies.yaml.",
+        help="Skip linking external dependencies from dependencies.json.",
     )
     return parser.parse_args()
 
@@ -107,7 +107,7 @@ def _matched_files(dep: dict, root: Path, platform: str, config: str) -> list[Pa
 def link_external_dependencies(
     build_dir: Path, dependency_file: Path, config: str, mode: str = "symlink"
 ) -> int:
-    """按 YAML 清单把第三方运行时依赖链接到目标目录。
+    """按 JSON 清单把第三方运行时依赖链接到目标目录。
 
     Args:
         build_dir: CMake 构建目录。
@@ -128,7 +128,7 @@ def link_external_dependencies(
         if not dependency_matches_config(dep, config):
             continue
 
-        destinations = [resolve_project_path(dest) for dest in dependency_destinations(dep)]
+        destinations = [build_dir / dest for dest in dependency_destinations(dep)]
         if not destinations:
             warn(f"skip dependency {dep.get('name', '<unnamed>')}, no destinations configured")
             continue

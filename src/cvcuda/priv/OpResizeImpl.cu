@@ -5,7 +5,7 @@
 
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/cvcuda/OpResize.h>
-#include <inferrt/util/CheckError.hpp>
+#include <inferrt/util/CudaCheckError.hpp>
 #include <opencv2/opencv.hpp>
 
 namespace irt::cvcuda::priv {

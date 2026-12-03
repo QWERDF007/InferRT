@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Stage recall, ranking, localization and resources. Uses PyYAML; no trained component."""
+"""Stage recall, ranking, localization and resources. Uses JSON; no trained component."""
 import argparse
 import math
 from pathlib import Path
 import statistics
-import yaml
+import json
 
 
 def path_key(value):
@@ -138,17 +138,22 @@ def evaluate(annotations, responses, k=20, threshold=0.5):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--annotations', type=Path, required=True)
-    parser.add_argument('--responses', nargs='+', type=Path, required=True, help='single or multi-document response YAML files')
+    parser.add_argument('--responses', nargs='+', type=Path, required=True, help='JSON object, JSON array, or one response per line in .jsonl')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--k', type=int, default=20)
     parser.add_argument('--iou', type=float, default=.5)
     args = parser.parse_args()
     responses = []
     for path in args.responses:
-        responses.extend(x for x in yaml.safe_load_all(path.read_text(encoding='utf-8')) if x)
-    report = evaluate(yaml.safe_load(args.annotations.read_text(encoding='utf-8')), responses, args.k, args.iou)
-    args.output.write_text(yaml.safe_dump(report, allow_unicode=True, sort_keys=False), encoding='utf-8')
-    print(yaml.safe_dump(report['overall'], sort_keys=False))
+        text = path.read_text(encoding='utf-8')
+        if path.suffix.lower() == '.jsonl':
+            responses.extend(json.loads(line) for line in text.splitlines() if line.strip())
+        else:
+            value = json.loads(text)
+            responses.extend(value if isinstance(value, list) else [value])
+    report = evaluate(json.loads(args.annotations.read_text(encoding='utf-8')), responses, args.k, args.iou)
+    args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
+    print(json.dumps(report['overall'], allow_nan=False))
 
 
 if __name__ == '__main__':

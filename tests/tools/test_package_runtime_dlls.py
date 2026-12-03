@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -25,11 +26,11 @@ def test_disabled_dependency_is_not_required(tmp_path):
     root.mkdir()
     (root / "optional.dll").write_bytes(b"optional")
     write_cache(build_dir, INFERRT_BUILD_ONNX="OFF")
-    manifest = tmp_path / "dependencies.yaml"
+    manifest = tmp_path / "dependencies.json"
     manifest.write_text(
-        "dependencies:\n"
-        f"  - name: optional\n    requires: [INFERRT_BUILD_ONNX]\n    root: {root.as_posix()}\n"
-        "    windows: [optional.dll]\n",
+        json.dumps({"dependencies": [
+            {"name": "optional", "requires": ["INFERRT_BUILD_ONNX"], "root": root.as_posix(), "windows": ["optional.dll"]},
+        ]}),
         encoding="utf-8",
     )
 
@@ -41,10 +42,11 @@ def test_strict_mode_rejects_missing_wildcard(tmp_path):
     root = tmp_path / "runtime"
     root.mkdir()
     write_cache(build_dir, INFERRT_ENABLE_CUDA="ON")
-    manifest = tmp_path / "dependencies.yaml"
+    manifest = tmp_path / "dependencies.json"
     manifest.write_text(
-        "dependencies:\n"
-        f"  - name: runtime\n    root: {root.as_posix()}\n    windows: [missing-*.dll]\n",
+        json.dumps({"dependencies": [
+            {"name": "runtime", "root": root.as_posix(), "windows": ["missing-*.dll"]},
+        ]}),
         encoding="utf-8",
     )
 

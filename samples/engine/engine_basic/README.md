@@ -1,7 +1,7 @@
 # Engine 示例
 
 `inferrt_sample_engine` 使用同一张图和同一份 TensorRT engine 对比普通 `IModel` 与 `InferenceEngine`。
-不提供或读取 YAML：模型配置和 Pipeline DAG 都在 [EngineExample.hpp](EngineExample.hpp) 中通过 C++ API 定义。
+本示例不读取配置文件：模型配置和 Pipeline DAG 都在 [EngineExample.hpp](EngineExample.hpp) 中通过 C++ API 定义。
 
 内置示例为：
 
@@ -27,7 +27,7 @@
 
 ## 代码定义 Pipeline
 
-算子 DAG 不从 YAML/JSON 读取。调用方先显式注册算子，再在 C++ 中声明张量、节点依赖和模型输入，最后将冻结后的
+算子 DAG 由 C++ 定义。调用方先显式注册算子，再在 C++ 中声明张量、节点依赖和模型输入，最后将冻结后的
 `PipelinePlan` 传给 `InferenceEngine::create(config, plan)`。`EngineExample.hpp` 中的 `makeConfig()` 和
 `makePipeline()` 是 sample/benchmark 共用的可运行 C++ 定义。
 

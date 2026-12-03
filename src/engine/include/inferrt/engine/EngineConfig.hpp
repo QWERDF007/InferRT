@@ -84,7 +84,7 @@ struct INFERRT_ENGINE_API EngineConfig
     std::vector<int>  preferred_batch_sizes;
     StaticBatchPolicy static_batch_policy{StaticBatchPolicy::Pad};
 
-    /** @brief 从 YAML 文件读取配置。 */
+    /** @brief 从 JSON 文件读取配置；相对模型引擎路径以配置文件所在目录为准。 */
     static EngineConfig load(const std::filesystem::path &path);
 
     /** @brief 生成并校验唯一的图像预处理规格。 */

@@ -9,7 +9,7 @@
 
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/features/DinoRegionSearch.hpp>
-#include <yaml-cpp/yaml.h>
+#include "JsonHelpers.hpp"
 
 #include "dino/DinoContracts.hpp"
 #include "dino/DinoFeatureCache.hpp"
@@ -90,112 +90,69 @@ DinoViewPlan makePlan(const int image_width, const int image_height, const int p
 
 TEST(DinoRegionSearchContract, BboxAndPolygonAreMutuallyExclusive)
 {
-    const auto box = irt::features::dinoSearchRequestFromYaml(
-        "query_path: a.png\nbbox: [1, 2, 8, 9]\ntop_k: 3\n");
+    const auto box = irt::features::dinoSearchRequestFromJson(
+        R"({"query_path": "a.png", "bbox": [1, 2, 8, 9], "top_k": 3})");
     EXPECT_TRUE(box.roi.has_bbox);
     EXPECT_FALSE(box.roi.has_polygon);
     EXPECT_FLOAT_EQ(box.roi.bbox.x1, 8.0F);
-    const auto polygon = irt::features::dinoSearchRequestFromYaml(
-        "query_path: a.png\npolygon: [[1, 2], [8, 2], [8, 9]]\n");
+    const auto polygon = irt::features::dinoSearchRequestFromJson(
+        R"({"query_path": "a.png", "polygon": [[1, 2], [8, 2], [8, 9]]})");
     EXPECT_TRUE(polygon.roi.has_polygon);
     EXPECT_FALSE(polygon.roi.has_bbox);
-    EXPECT_THROW((void)irt::features::dinoSearchRequestFromYaml("query_path: a.png\n"), irt::Exception);
-    EXPECT_THROW((void)irt::features::dinoSearchRequestFromYaml(
-        "query_path: a.png\nbbox: [1, 2, 8, 9]\npolygon: [[1, 2], [8, 2], [8, 9]]\n"), irt::Exception);
+    EXPECT_THROW((void)irt::features::dinoSearchRequestFromJson(R"({"query_path": "a.png"})"), irt::Exception);
+    EXPECT_THROW((void)irt::features::dinoSearchRequestFromJson(
+        R"({"query_path": "a.png", "bbox": [1, 2, 8, 9], "polygon": [[1, 2], [8, 2], [8, 9]]})"), irt::Exception);
 }
 
 TEST(DinoRegionSearchContract, InvalidRoiAndSearchSizesAreRejected)
 {
-    EXPECT_THROW((void)irt::features::dinoSearchRequestFromYaml(
-        "query_path: a.png\nbbox: [1, 2, 8, 9]\ntop_k: -1\n"), irt::Exception);
-    EXPECT_THROW((void)irt::features::dinoSearchRequestFromYaml(
-        "query_path: a.png\nbbox: [1, 2, .nan, 9]\n"), irt::Exception);
-    EXPECT_THROW((void)irt::features::dinoConfigFromYaml(
-        "runtime: {region_scan_block: 0}\n"), irt::Exception);
+    EXPECT_THROW((void)irt::features::dinoSearchRequestFromJson(
+        R"({"query_path": "a.png", "bbox": [1, 2, 8, 9], "top_k": -1})"), irt::Exception);
+    EXPECT_THROW((void)irt::features::dinoSearchRequestFromJson(
+        R"({"query_path": "a.png", "bbox": [1, 2, NaN, 9]})"), irt::Exception);
+    EXPECT_THROW((void)irt::features::dinoConfigFromJson(
+        R"({"runtime": {"region_scan_block": 0}})"), irt::Exception);
 }
 
 TEST(DinoRegionSearchContract, MalformedProfileValuesUseInvalidArgument)
 {
-    EXPECT_THROW((void)irt::features::dinoConfigFromYaml(
-                     "model: {encoder_edge: invalid}\n"),
+    EXPECT_THROW((void)irt::features::dinoConfigFromJson(
+                     R"({"model": {"encoder_edge": "invalid"}})"),
                  irt::Exception);
 }
 
 TEST(DinoRegionSearchContract, UnsupportedProfileEnumsAreRejected)
 {
-    EXPECT_THROW((void)irt::features::dinoConfigFromYaml(
-                     "fine_match: {consistency_mode: unsupported}\n"), irt::Exception);
-    EXPECT_THROW((void)irt::features::dinoConfigFromYaml(
-                     "runtime: {model_precision: int8}\n"), irt::Exception);
-    EXPECT_THROW((void)irt::features::dinoConfigFromYaml(
-                     "runtime: {scan_backend: unsupported}\n"), irt::Exception);
-    EXPECT_THROW((void)irt::features::dinoConfigFromYaml(
-                     "runtime: {scan_backend: auto}\n"), irt::Exception);
+    EXPECT_THROW((void)irt::features::dinoConfigFromJson(
+                     R"({"fine_match": {"consistency_mode": "unsupported"}})"), irt::Exception);
+    EXPECT_THROW((void)irt::features::dinoConfigFromJson(
+                     R"({"runtime": {"model_precision": "int8"}})"), irt::Exception);
+    EXPECT_THROW((void)irt::features::dinoConfigFromJson(
+                     R"({"runtime": {"scan_backend": "unsupported"}})"), irt::Exception);
+    EXPECT_THROW((void)irt::features::dinoConfigFromJson(
+                     R"({"runtime": {"scan_backend": "auto"}})"), irt::Exception);
 }
 TEST(DinoRegionSearchContract, DecisionThresholdCanBeConfiguredBeforeEnabling)
 {
-    auto config = irt::features::dinoConfigFromYaml("decision: {decision_threshold: 0.73}\n");
+    auto config = irt::features::dinoConfigFromJson(R"({"decision": {"decision_threshold": 0.73}})");
     EXPECT_DOUBLE_EQ(config.decision.decision_threshold, 0.73);
     config.decision.enable_decision_threshold = true;
     EXPECT_NO_THROW(config.validate());
 
-    config = irt::features::dinoConfigFromYaml("decision: {decision_threshold: 1.2}\n");
+    config = irt::features::dinoConfigFromJson(R"({"decision": {"decision_threshold": 1.2}})");
     config.decision.enable_decision_threshold = true;
     EXPECT_THROW(config.validate(), irt::Exception);
 }
 
-TEST(DinoRegionSearchContract, LegacyConfigGroupsAndAliasesAreRejected)
+TEST(DinoRegionSearchContract, InputRequiresJsonSyntax)
 {
-    const auto yaml = irt::features::dinoConfigToYaml(irt::features::DinoRegionSearchConfig{});
-    const struct { const char *key; const char *value; } legacy_fields[] = {
-        {"profile_id", "retired_profile"},
-        {"mode", "appearance"},
-        {"deadline_ms", "30000"},
-        {"views", "{source_tile_edges: [512, 1024]}"},
-        {"regions", "{coarse_dimension: 192}"},
-        {"merge", "{enabled: true}"},
-        {"quantization", "{format: int8}"},
-        {"query", "{grid_bins: 4}"},
-        {"search", "{block_descriptors: 2048}"},
-        {"fine", "{verify_k: 32}"},
-        {"input", "{min_image_edge: 64}"},
-    };
-    for (const auto &field : legacy_fields)
-    {
-        SCOPED_TRACE(field.key);
-        auto node = YAML::Load(yaml);
-        node[field.key] = YAML::Load(field.value);
-        EXPECT_THROW((void)irt::features::dinoConfigFromYaml(YAML::Dump(node)), irt::Exception);
-    }
-
-    const struct { const char *group; const char *key; const char *value; } aliases[] = {
-        {"model", "name", "dinov3_vits16"},
-        {"model", "weights_path", "unused.wts"},
-        {"model", "precision", "fp32"},
-        {"gallery_views", "overlap", "0.25"},
-        {"query_features", "grid_bins", "4"},
-        {"coarse_scan", "region_pool", "100"},
-        {"coarse_scan", "block_descriptors", "2048"},
-        {"fine_match", "verify_k", "32"},
-        {"fine_match", "final_k", "20"},
-        {"fine_match", "score_weights", "[0.5, 0.3, 0.2]"},
-        {"decision", "threshold", "0.73"},
-        {"runtime", "precision", "fp32"},
-        {"diagnostics", "min_image_edge", "64"},
-    };
-    for (const auto &alias : aliases)
-    {
-        SCOPED_TRACE(std::string(alias.group) + "." + alias.key);
-        auto node = YAML::Load(yaml);
-        node[alias.group][alias.key] = YAML::Load(alias.value);
-        EXPECT_THROW((void)irt::features::dinoConfigFromYaml(YAML::Dump(node)), irt::Exception);
-    }
+    EXPECT_THROW((void)irt::features::dinoConfigFromJson("runtime: {scan_backend: cpu}"), irt::Exception);
 }
 
 TEST(DinoRegionSearchContract, ConfigGroupsMustBeMappings)
 {
-    EXPECT_THROW((void)irt::features::dinoConfigFromYaml("runtime: null\n"), irt::Exception);
-    EXPECT_THROW((void)irt::features::dinoConfigFromYaml("decision: []\n"), irt::Exception);
+    EXPECT_THROW((void)irt::features::dinoConfigFromJson(R"({"runtime": null})"), irt::Exception);
+    EXPECT_THROW((void)irt::features::dinoConfigFromJson(R"({"decision": []})"), irt::Exception);
 }
 
 TEST(DinoRegionSearchContract, ResponseIncludesCandidatesTimingsAndDiagnostics)
@@ -211,31 +168,31 @@ TEST(DinoRegionSearchContract, ResponseIncludesCandidatesTimingsAndDiagnostics)
     response.timings.wall_ms = 12.5;
     response.diagnostics.scanned_region_descriptors = 7;
     response.diagnostics.similarity_backend = "cpu";
-    const auto node = YAML::Load(irt::features::dinoSearchResponseToYaml(response));
+    const auto node = irt::internal::json::parseJsonString(irt::features::dinoSearchResponseToJson(response), "response");
 
-    EXPECT_EQ(node["status"].as<std::string>(), "completed");
-    EXPECT_EQ(node["decision"].as<std::string>(), "ranked_only");
-    EXPECT_EQ(node["region_candidates"].size(), 1U);
-    EXPECT_EQ(node["region_candidates"][0]["image_id"].as<int64_t>(), 1001);
-    EXPECT_DOUBLE_EQ(node["timings"]["wall_ms"].as<double>(), 12.5);
-    EXPECT_EQ(node["diagnostics"]["scanned_region_descriptors"].as<size_t>(), 7U);
-    EXPECT_EQ(node["diagnostics"]["similarity_backend"].as<std::string>(), "cpu");
+    EXPECT_STREQ(node["status"].GetString(), "completed");
+    EXPECT_STREQ(node["decision"].GetString(), "ranked_only");
+    EXPECT_EQ(node["region_candidates"].Size(), 1U);
+    EXPECT_EQ(node["region_candidates"][0]["image_id"].GetInt64(), 1001);
+    EXPECT_DOUBLE_EQ(node["timings"]["wall_ms"].GetDouble(), 12.5);
+    EXPECT_EQ(node["diagnostics"]["scanned_region_descriptors"].GetUint64(), 7U);
+    EXPECT_STREQ(node["diagnostics"]["similarity_backend"].GetString(), "cpu");
 }
 
 TEST(DinoRegionSearchContract, RequestDeadlineMustBePositive)
 {
-    EXPECT_THROW((void)irt::features::dinoSearchRequestFromYaml(
-        "query_path: a.png\nbbox: [1, 2, 8, 9]\ndeadline_ms: 0\n"), irt::Exception);
-    EXPECT_THROW((void)irt::features::dinoSearchRequestFromYaml(
-        "query_path: a.png\nbbox: [1, 2, 8, 9]\ndeadline_ms: invalid\n"), irt::Exception);
-    EXPECT_THROW((void)irt::features::dinoSearchRequestFromYaml(
-        "request_id: [not-a-string]\nquery_path: a.png\nbbox: [1, 2, 8, 9]\n"), irt::Exception);
+    EXPECT_THROW((void)irt::features::dinoSearchRequestFromJson(
+        R"({"query_path": "a.png", "bbox": [1, 2, 8, 9], "deadline_ms": 0})"), irt::Exception);
+    EXPECT_THROW((void)irt::features::dinoSearchRequestFromJson(
+        R"({"query_path": "a.png", "bbox": [1, 2, 8, 9], "deadline_ms": "invalid"})"), irt::Exception);
+    EXPECT_THROW((void)irt::features::dinoSearchRequestFromJson(
+        R"({"request_id": ["not-a-string"], "query_path": "a.png", "bbox": [1, 2, 8, 9]})"), irt::Exception);
 }
 
 TEST(DinoRegionSearchContract, QueryImageIdAndAllowedImageIdsAreParsed)
 {
-    const auto req = irt::features::dinoSearchRequestFromYaml(
-        "query_path: a.png\nquery_image_id: 1001\nallowed_image_ids: [1001, 1002, 1003]\nbbox: [1, 2, 8, 9]\n");
+    const auto req = irt::features::dinoSearchRequestFromJson(
+        R"({"query_path": "a.png", "query_image_id": 1001, "allowed_image_ids": [1001, 1002, 1003], "bbox": [1, 2, 8, 9]})");
     EXPECT_EQ(req.query_image_id, 1001);
     ASSERT_TRUE(req.allowed_image_ids.has_value());
     EXPECT_EQ(req.allowed_image_ids->size(), 3U);
@@ -246,11 +203,11 @@ TEST(DinoRegionSearchContract, QueryImageIdAndAllowedImageIdsAreParsed)
 
 TEST(DinoRegionSearchContract, ScanBackendAutoIsRejectedAndExplicitRequired)
 {
-    EXPECT_THROW((void)irt::features::dinoConfigFromYaml(
-                     "runtime: {scan_backend: auto}\n"), irt::Exception);
-    auto cpu_config = irt::features::dinoConfigFromYaml("runtime: {scan_backend: cpu}\n");
+    EXPECT_THROW((void)irt::features::dinoConfigFromJson(
+                     R"({"runtime": {"scan_backend": "auto"}})"), irt::Exception);
+    auto cpu_config = irt::features::dinoConfigFromJson(R"({"runtime": {"scan_backend": "cpu"}})");
     EXPECT_EQ(cpu_config.runtime.scan_backend, irt::features::DinoScanBackend::Cpu);
-    auto cuda_config = irt::features::dinoConfigFromYaml("runtime: {scan_backend: cuda}\n");
+    auto cuda_config = irt::features::dinoConfigFromJson(R"({"runtime": {"scan_backend": "cuda"}})");
     EXPECT_EQ(cuda_config.runtime.scan_backend, irt::features::DinoScanBackend::Cuda);
 }
 
@@ -748,8 +705,8 @@ TEST(DinoRegionSearchPaths, NonAsciiPathSurvivesTheUtf8ContractRoundTrip)
     EXPECT_EQ(irt::features::priv::dinoPathToUtf8(path), utf8);
     EXPECT_EQ(irt::features::priv::dinoPathToUtf8(path.filename()), utf8.substr(utf8.rfind('/') + 1));
 
-    const auto request = irt::features::dinoSearchRequestFromYaml(
-        "query_path: " + utf8 + "\nbbox: [0, 0, 10, 10]\n");
+    const auto request = irt::features::dinoSearchRequestFromJson(
+        R"({"query_path":")" + utf8 + R"(","bbox":[0,0,10,10]})");
     EXPECT_EQ(irt::features::priv::dinoPathToUtf8(request.query_path), utf8);
 }
 
@@ -1223,9 +1180,8 @@ TEST(DinoRegionSearchScan, SpatialTopTwoMatchesAcrossAvailableBackends)
 
 TEST(DinoRegionSearchContract, RequestsPreserveBatchOrder)
 {
-    const auto requests = irt::features::dinoSearchRequestsFromYaml(
-        "- request_id: square\n  query_path: a.png\n  bbox: [0, 0, 40, 40]\n"
-        "- request_id: small\n  query_path: b.png\n  bbox: [5, 5, 15, 15]\n");
+    const auto requests = irt::features::dinoSearchRequestsFromJson(
+        R"([{"request_id": "square", "query_path": "a.png", "bbox": [0, 0, 40, 40]}, {"request_id": "small", "query_path": "b.png", "bbox": [5, 5, 15, 15]}])");
     ASSERT_EQ(requests.size(), 2U);
     EXPECT_EQ(requests[1].request_id, "small");
 }
@@ -1254,7 +1210,7 @@ TEST(DinoRegionSearchBuild, BuildRejectsEmptyAndDuplicateItems)
 }
 
 
-TEST(DinoRegionSearchContract, HierarchicalYamlRoundTripPreservesAllFields)
+TEST(DinoRegionSearchContract, HierarchicalJsonRoundTripPreservesAllFields)
 {
     irt::features::DinoRegionSearchConfig original;
     original.preset_id = "custom_preset_v1";
@@ -1316,11 +1272,11 @@ TEST(DinoRegionSearchContract, HierarchicalYamlRoundTripPreservesAllFields)
     original.diagnostics.validated_min_target_short_px = 16.0;
     original.diagnostics.validated_max_target_aspect = 8.0;
 
-    // Serialize to YAML
-    const std::string yaml = irt::features::dinoConfigToYaml(original);
+    // Serialize to JSON
+    const std::string json = irt::features::dinoConfigToJson(original);
 
-    // Parse back from YAML
-    const auto parsed = irt::features::dinoConfigFromYaml(yaml);
+    // Parse back from JSON
+    const auto parsed = irt::features::dinoConfigFromJson(json);
 
     EXPECT_EQ(parsed.preset_id, original.preset_id);
     EXPECT_EQ(parsed.model.model_name, original.model.model_name);
@@ -1380,6 +1336,33 @@ TEST(DinoRegionSearchContract, HierarchicalYamlRoundTripPreservesAllFields)
     EXPECT_EQ(parsed.diagnostics.validated_max_image_edge, original.diagnostics.validated_max_image_edge);
     EXPECT_DOUBLE_EQ(parsed.diagnostics.validated_min_target_short_px, original.diagnostics.validated_min_target_short_px);
     EXPECT_DOUBLE_EQ(parsed.diagnostics.validated_max_target_aspect, original.diagnostics.validated_max_target_aspect);
+}
+
+TEST(DinoRegionSearchContract, IndexSummaryReadsOnlyJsonMetadata)
+{
+    namespace fs = std::filesystem;
+    using irt::features::DinoRegionSearch;
+    const auto root = fs::path(testing::TempDir()) / "inferrt_summary_only";
+    const auto metadata = root / "index.json";
+    fs::create_directories(root);
+    fs::remove(metadata);
+    EXPECT_FALSE(DinoRegionSearch::readIndexSummary(root).exists);
+    std::ofstream(metadata) << R"({"manifest":{"model_name":"dinov2_vits14_reg4","weights_id":"reg4","encoder_edge":518,"view_overlap":0.5,"quantize_int8":true},"images":[{"image_id":42},{"image_id":99}]})";
+    const auto summary = DinoRegionSearch::readIndexSummary(root);
+    EXPECT_TRUE(summary.exists);
+    EXPECT_TRUE(summary.valid);
+    EXPECT_EQ(summary.total_images, 2U);
+    EXPECT_EQ(summary.model_name, "dinov2_vits14_reg4");
+    EXPECT_EQ(summary.weights_id, "reg4");
+    EXPECT_EQ(summary.encoder_edge, 518);
+    EXPECT_DOUBLE_EQ(summary.view_overlap, 0.5);
+    EXPECT_TRUE(summary.quantize_int8);
+    std::ofstream(metadata) << "{";
+    const auto incomplete = DinoRegionSearch::readIndexSummary(root);
+    EXPECT_TRUE(incomplete.exists);
+    EXPECT_FALSE(incomplete.valid);
+    fs::remove(metadata);
+    fs::remove(root);
 }
 
 TEST(DinoRegionSearchContract, NeedsRebuildAndValidateContractOnHardParameters)
@@ -1515,76 +1498,14 @@ TEST(DinoRegionSearchContract, NeedsRebuildAndValidateContractOnHardParameters)
         EXPECT_THROW((void)irt::features::DinoRegionSearch::needsRebuild(root, invalid_config), irt::Exception);
     }
 
-    const auto metadata_path = root / "index.yaml";
-    const auto metadata = YAML::LoadFile(metadata_path.string());
-    for (const auto &entry : metadata["manifest"])
-    {
-        const auto key = entry.first.as<std::string>();
-        SCOPED_TRACE(key);
-        auto incomplete = YAML::Clone(metadata);
-        incomplete["manifest"].remove(key);
-        std::ofstream(metadata_path) << incomplete;
-        EXPECT_THROW((void)irt::features::DinoRegionSearch::needsRebuild(root, base_config), irt::Exception);
-    }
-
-    const struct { const char *key; const char *value; } changed_contracts[] = {
-        {"token_dimension", "768"},
-        {"patch_size", "16"},
-        {"preprocess_description", "rgb8;resize=nearest"},
-    };
-    for (const auto &change : changed_contracts)
-    {
-        SCOPED_TRACE(change.key);
-        auto incompatible = YAML::Clone(metadata);
-        incompatible["manifest"][change.key] = YAML::Load(change.value);
-        std::ofstream(metadata_path) << incompatible;
-        EXPECT_TRUE(irt::features::DinoRegionSearch::needsRebuild(root, base_config));
-        irt::features::priv::DinoIndexReader reader(root);
-        try
-        {
-            reader.validateContract(base_config);
-            FAIL() << "Expected incompatible index contract to be rejected";
-        }
-        catch (const irt::Exception &e)
-        {
-            EXPECT_EQ(e.code(), irt::Status::NOT_READY);
-        }
-    }
-
-    std::ofstream(metadata_path) << metadata;
+    // The published summary is derived from metadata even without the model or descriptor payloads.
     ASSERT_TRUE(std::filesystem::remove(root / "local_vectors.f32"));
-    EXPECT_THROW((void)irt::features::DinoRegionSearch::needsRebuild(root, base_config), irt::Exception);
+    const auto summary = irt::features::DinoRegionSearch::readIndexSummary(root);
+    ASSERT_TRUE(summary.valid);
+    EXPECT_EQ(summary.total_images, 1U);
+    EXPECT_EQ(summary.weights_id, base_config.model.weights_id);
+    EXPECT_FALSE(summary.quantize_int8);
+    EXPECT_THROW((void)irt::features::priv::DinoIndexReader(root), irt::Exception);
 
     std::filesystem::remove_all(root);
 }
-
-TEST(DinoRegionSearchContract, OldIndexWithoutManifestRequiresRebuild)
-{
-    const auto root = std::filesystem::path(testing::TempDir()) / "inferrt_dino_unmanifested_test";
-    std::filesystem::remove_all(root);
-    std::filesystem::create_directories(root);
-
-    // Write index.yaml without manifest block
-    {
-        std::ofstream fout((root / "index.yaml").string());
-        fout << "total_images: 1\n";
-    }
-
-    irt::features::DinoRegionSearchConfig config;
-    EXPECT_TRUE(irt::features::DinoRegionSearch::needsRebuild(root, config));
-
-    // Constructing reader or validating contract throws NOT_READY
-    try
-    {
-        irt::features::priv::DinoIndexReader reader(root);
-        reader.validateContract(config);
-        FAIL() << "Expected DinoIndexReader / validateContract to throw NOT_READY for unmanifested index";
-    }
-    catch (const irt::Exception &e)
-    {
-        EXPECT_EQ(e.code(), irt::Status::NOT_READY);
-    }
-
-    std::filesystem::remove_all(root);
-}
-

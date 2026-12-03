@@ -1,30 +1,13 @@
-# DINO 区域检索 v4 CLI
+# DINO 区域检索 CLI
 
-本目录使用 InferRT 示例目标，支持 `build`、`search` 和 `search-batch`。配置定义与公共接口见 [DinoRegionSearch.hpp](../../../src/features/include/inferrt/features/DinoRegionSearch.hpp)，完整系统流程见 [DinoRegionSearchFlow.md](../../../src/features/DinoRegionSearchFlow.md)。
+`inferrt_sample_dino_region_search` 使用[区域检索公共接口](../../../src/features/include/inferrt/features/DinoRegionSearch.hpp)。选择 [DINOv3](profiles/dinov3_vits16.json) 或 [DINOv2](profiles/dinov2_vits14_reg4.json) 预设，通过 `--weights` 指定对应权重。`--gallery` 在查询时用于把索引的图像 ID 解析回同一图库的图片。
 
-```bash
-cmake --build build --config Release --target inferrt_sample_dino_region_search
-
-build/bin/inferrt_sample_dino_region_search build --gallery gallery --index build/dino_index \
-  --profile samples/features/dino_region_search/profiles/dinov3_vits16.yaml
-
-build/bin/inferrt_sample_dino_region_search search --index build/dino_index \
-  --profile samples/features/dino_region_search/profiles/dinov3_vits16.yaml \
-  --request examples/query.yaml --output result.yaml
-
-build/bin/inferrt_sample_dino_region_search search-batch --index build/dino_index \
-  --profile samples/features/dino_region_search/profiles/dinov3_vits16.yaml \
-  --requests examples/requests.yaml --output responses.yaml
+```sh
+inferrt_sample_dino_region_search build --gallery gallery --index index --profile profile.json --weights model.wts
+inferrt_sample_dino_region_search search --gallery gallery --index index --profile profile.json --weights model.wts --query dog.jpg --roi 128,222,322,540
+inferrt_sample_dino_region_search search-batch --gallery gallery --index index --profile profile.json --weights model.wts --requests queries.json --output results.jsonl
 ```
 
-Windows 按实际 bin 位置使用 `.exe`。预设仅接受 `dinoConfigToYaml` 输出的新层次字段：`model`、`gallery_views`、`descriptors`、`query_features`、`coarse_scan`、`fine_match`、`decision`、`runtime`、`diagnostics`，以及展示用的 `preset_id`，不兼容旧 YAML。
+`queries.json` 是请求数组；也可以把单个请求对象传给 `search --request`。每条请求用 `bbox` 或 `polygon` 表示原图坐标，用 `query_image_id` 标明图库中的查询源图。批量输出为 JSONL，每行一个响应，顺序与输入相同。建库报告、单次查询响应为 JSON，进度写入 stderr。
 
-将 `model.weights_file` 改为自己的权重/engine 路径。示例的 `model.weights_id` 使用对应 `.wts` 名称；替换为不同权重时必须设置不同的明确版本身份，仅迁移同一权重的路径则保持身份不变。修改模型身份、有效输入尺寸、图库视图或描述子配置后重新建库；外部改写索引后重启查询进程。
-
-批量和精度分别配置在 `runtime.model_batch_size`、`runtime.model_precision`，默认截止时间在 `runtime.query_deadline_ms`。返回数量在 `coarse_scan.final_k`；精匹配权重在 `fine_match.score_weight_template`、`score_weight_coverage`、`score_weight_consistency`。阈值通过 `decision.enable_decision_threshold` 和 `decision.decision_threshold` 配置，不使用 `null`。
-
-`tools/dino_region_devkit.py calibrate` 会生成同层次的权重变体并关闭阈值，以收集完整评分；`probe --threshold` 在临时预设中显式开启并覆盖阈值。工具输入同样必须是新预设，不会转换旧字段。
-
-`include_self=false` 会排除查询源图整张图片；需要同图检索时设为 true。所有 bbox 是 EXIF 后原图浮点半开坐标。无判定阈值时只给排序，超时/失败不当成没有匹配。
-
-批量输入是请求 YAML 数组；输出是依次以 `---` 分隔的响应文档。同进程顺序处理请求，复用模型、读取器和有限缓存。新增结果字段包括 localized_candidates、verification_candidates、verified_candidates 与 score_kind。
+[评估工具](../../../tools/evaluate_region_search.py) 读取 JSON 对象、数组或 `.jsonl` 文件。[开发集工具](../../../tools/dino_region_devkit.py) 提供几何夹具、阈值标定与同图定位探针。

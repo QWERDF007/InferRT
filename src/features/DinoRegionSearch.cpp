@@ -10,6 +10,11 @@
 
 namespace irt::features {
 
+DinoIndexSummary DinoRegionSearch::readIndexSummary(const std::filesystem::path &index_root)
+{
+    return priv::dinoReadIndexSummary(index_root);
+}
+
 bool DinoRegionSearch::needsRebuild(const std::filesystem::path &index_root, const DinoRegionSearchConfig &config)
 {
     return priv::dinoIndexNeedsRebuild(index_root, config);

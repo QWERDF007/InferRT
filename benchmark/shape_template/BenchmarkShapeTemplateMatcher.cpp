@@ -1,5 +1,5 @@
 #include <benchmark/benchmark.h>
-#include <inferrt/features/ShapeTemplateMatcher.hpp>
+#include <inferrt/vision/ShapeTemplateMatcher.hpp>
 
 #include "ShapeTemplateMatcherFactory.hpp"
 #include <opencv2/core.hpp>
@@ -24,14 +24,14 @@ cv::Mat MakeSource()
     MakeTemplate().copyTo(image(cv::Rect(244, 156, 128, 128)));
     return image;
 }
-irt::features::ShapeTemplateMatcherConfig Config()
+irt::vision::ShapeTemplateMatcherConfig Config()
 {
-    irt::features::ShapeTemplateMatcherConfig c; c.num_features = 96; c.scan_step = 1; c.match_threshold = 80.0f; c.nms_threshold = 0.3f; return c;
+    irt::vision::ShapeTemplateMatcherConfig c; c.num_features = 96; c.scan_step = 1; c.match_threshold = 80.0f; c.nms_threshold = 0.3f; return c;
 }
 bool SupportsAvx512()
 {
-    return irt::features::priv::shapeTemplateMatcherImplementationSupported(
-        irt::features::priv::ShapeTemplateMatcherImplementation::Avx512);
+    return irt::vision::priv::shapeTemplateMatcherImplementationSupported(
+        irt::vision::priv::ShapeTemplateMatcherImplementation::Avx512);
 }
 void VerifyParity()
 {
@@ -39,10 +39,10 @@ void VerifyParity()
     {
         const cv::Mat templ = MakeTemplate();
         const cv::Mat source = MakeSource();
-        auto avx2 = irt::features::priv::createShapeTemplateMatcherForImplementation(
-            irt::features::priv::ShapeTemplateMatcherImplementation::Avx2, Config());
-        auto scalar = irt::features::priv::createShapeTemplateMatcherForImplementation(
-            irt::features::priv::ShapeTemplateMatcherImplementation::Scalar, Config());
+        auto avx2 = irt::vision::priv::createShapeTemplateMatcherForImplementation(
+            irt::vision::priv::ShapeTemplateMatcherImplementation::Avx2, Config());
+        auto scalar = irt::vision::priv::createShapeTemplateMatcherForImplementation(
+            irt::vision::priv::ShapeTemplateMatcherImplementation::Scalar, Config());
         avx2->addTemplate(templ);
         scalar->addTemplate(templ);
         const auto avx2_matches = avx2->match(source);
@@ -60,8 +60,8 @@ void VerifyParity()
         }
         if (SupportsAvx512())
         {
-            auto avx512 = irt::features::priv::createShapeTemplateMatcherForImplementation(
-                irt::features::priv::ShapeTemplateMatcherImplementation::Avx512, Config());
+            auto avx512 = irt::vision::priv::createShapeTemplateMatcherForImplementation(
+                irt::vision::priv::ShapeTemplateMatcherImplementation::Avx512, Config());
             avx512->addTemplate(templ);
             const auto avx512_matches = avx512->match(source);
             if (avx512_matches.size() != avx2_matches.size())
@@ -80,13 +80,13 @@ void VerifyParity()
     }();
     (void)verified;
 }
-void BenchmarkMatch(benchmark::State &state, irt::features::priv::ShapeTemplateMatcherImplementation implementation,
+void BenchmarkMatch(benchmark::State &state, irt::vision::priv::ShapeTemplateMatcherImplementation implementation,
                     int template_count = 1)
 {
     VerifyParity();
     const cv::Mat templ = MakeTemplate();
     const cv::Mat source = MakeSource();
-    auto matcher = irt::features::priv::createShapeTemplateMatcherForImplementation(implementation, Config());
+    auto matcher = irt::vision::priv::createShapeTemplateMatcherForImplementation(implementation, Config());
     for (int i = 0; i < template_count; ++i)
         matcher->addTemplate(templ);
     for (auto _ : state)
@@ -99,29 +99,29 @@ void BenchmarkMatch(benchmark::State &state, irt::features::priv::ShapeTemplateM
 }
 void AVX2(benchmark::State &state)
 {
-    BenchmarkMatch(state, irt::features::priv::ShapeTemplateMatcherImplementation::Avx2);
+    BenchmarkMatch(state, irt::vision::priv::ShapeTemplateMatcherImplementation::Avx2);
 }
 void AVX2MultiTemplate(benchmark::State &state)
 {
-    BenchmarkMatch(state, irt::features::priv::ShapeTemplateMatcherImplementation::Avx2, 4);
+    BenchmarkMatch(state, irt::vision::priv::ShapeTemplateMatcherImplementation::Avx2, 4);
 }
 void AVX512(benchmark::State &state)
 {
     if (!SupportsAvx512()) { state.SkipWithError("AVX512F/BW is not available on this CPU"); return; }
-    BenchmarkMatch(state, irt::features::priv::ShapeTemplateMatcherImplementation::Avx512);
+    BenchmarkMatch(state, irt::vision::priv::ShapeTemplateMatcherImplementation::Avx512);
 }
 void AVX512MultiTemplate(benchmark::State &state)
 {
     if (!SupportsAvx512()) { state.SkipWithError("AVX512F/BW is not available on this CPU"); return; }
-    BenchmarkMatch(state, irt::features::priv::ShapeTemplateMatcherImplementation::Avx512, 4);
+    BenchmarkMatch(state, irt::vision::priv::ShapeTemplateMatcherImplementation::Avx512, 4);
 }
 void Scalar(benchmark::State &state)
 {
-    BenchmarkMatch(state, irt::features::priv::ShapeTemplateMatcherImplementation::Scalar);
+    BenchmarkMatch(state, irt::vision::priv::ShapeTemplateMatcherImplementation::Scalar);
 }
 void ScalarMultiTemplate(benchmark::State &state)
 {
-    BenchmarkMatch(state, irt::features::priv::ShapeTemplateMatcherImplementation::Scalar, 4);
+    BenchmarkMatch(state, irt::vision::priv::ShapeTemplateMatcherImplementation::Scalar, 4);
 }
 BENCHMARK(AVX2)->Unit(benchmark::kMillisecond);
 BENCHMARK(AVX2MultiTemplate)->Unit(benchmark::kMillisecond);

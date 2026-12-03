@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import glob
+import json
 import locale
 import os
 import re
@@ -27,7 +28,7 @@ def warn(message: str) -> None:
 
 
 def platform_key() -> str:
-    """返回 dependencies.yaml 中使用的平台键名。
+    """返回 dependencies.json 中使用的平台键名。
 
     Returns:
         str: ``windows``、``linux``、``macos`` 或当前 ``sys.platform``。
@@ -93,10 +94,10 @@ def resolve_project_path(path: str | Path, repo_root: Path = REPO_ROOT) -> Path:
 
 
 def normalize_list(value: Any) -> list[str]:
-    """把 YAML 中的标量或列表统一转换为字符串列表。
+    """把 JSON 中的标量或列表统一转换为字符串列表。
 
     Args:
-        value: YAML 字段值。
+        value: JSON 字段值。
 
     Returns:
         list[str]: 规范化后的字符串列表。
@@ -109,49 +110,8 @@ def normalize_list(value: Any) -> list[str]:
     return [str(value)]
 
 
-def load_yaml_file(path: Path) -> dict[str, Any]:
-    """读取 YAML 文件并校验顶层对象类型。
-
-    Args:
-        path: YAML 文件路径。
-
-    Returns:
-        dict[str, Any]: YAML 顶层映射。
-
-    Raises:
-        RuntimeError: 当前 Python 环境没有安装 PyYAML。
-        ValueError: YAML 顶层不是映射。
-    """
-
-    try:
-        import yaml
-    except ModuleNotFoundError as exc:
-        raise RuntimeError(
-            "PyYAML is required. Run these scripts with "
-            f"{Path(sys.executable)} or install pyyaml in your Python environment."
-        ) from exc
-
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"invalid YAML root in {path}")
-    return data
-
-
 def load_dependencies(path: Path) -> list[dict[str, Any]]:
-    """读取依赖清单中的依赖条目列表。
-
-    Args:
-        path: ``dependencies.yaml`` 文件路径。
-
-    Returns:
-        list[dict[str, Any]]: 有效的依赖条目。
-    """
-
-    data = load_yaml_file(path)
-    deps = data.get("dependencies", [])
-    if not isinstance(deps, list):
-        raise ValueError(f"dependencies must be a list in {path}")
-    return [dep for dep in deps if isinstance(dep, dict)]
+    return json.loads(path.read_text(encoding="utf-8"))["dependencies"]
 
 
 def dependency_matches_config(dep: dict[str, Any], config: str) -> bool:
@@ -180,7 +140,7 @@ def format_dependency_value(value: str, config: str) -> str:
     """展开依赖路径模板中的少量内置变量。
 
     Args:
-        value: YAML 中的路径模板。
+        value: JSON 中的路径模板。
         config: 当前构建配置。
 
     Returns:
@@ -384,8 +344,8 @@ def resolve_dependency_root(
 ) -> Path | None:
     """解析依赖条目的根目录。
 
-    解析顺序为：直接路径、环境变量、YAML ``default`` 字段、
-    ``CMakeCache.txt``、YAML 指定的 CMake 配置文件。设置 ``<platform>_root``
+    解析顺序为：直接路径、环境变量、JSON ``default`` 字段、
+    ``CMakeCache.txt``、JSON 指定的 CMake 配置文件。设置 ``<platform>_root``
     时，该字段优先于通用 ``root``。清单默认值优先于无法静态展开的 CMake
     表达式。
 

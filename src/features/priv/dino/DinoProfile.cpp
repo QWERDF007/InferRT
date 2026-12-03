@@ -1,10 +1,11 @@
 /**
  * @file DinoProfile.cpp
- * @brief YAML profile validation and serialization.
+ * @brief JSON profile validation and serialization.
  */
 
 #include "DinoProfile.hpp"
 #include "DinoPaths.hpp"
+#include "JsonFields.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -206,296 +207,6 @@ void dinoValidateConfig(const DinoRegionSearchConfig &config)
     }
 }
 
-YAML::Node dinoConfigToYamlNode(const DinoRegionSearchConfig &config)
-{
-    YAML::Node node;
-    node["preset_id"] = config.preset_id;
-
-    YAML::Node model;
-    model["model_name"] = config.model.model_name;
-    model["weights_file"] = dinoPathToUtf8(config.model.weights_file);
-    model["weights_id"] = config.model.weights_id;
-    model["encoder_edge"] = config.model.encoder_edge;
-    node["model"] = model;
-
-    YAML::Node gallery_views;
-    gallery_views["gallery_tile_edges"] = config.gallery_views.gallery_tile_edges;
-    gallery_views["view_overlap"] = config.gallery_views.view_overlap;
-    node["gallery_views"] = gallery_views;
-
-    YAML::Node descriptors;
-    descriptors["region_window_ratios"] = config.descriptors.region_window_ratios;
-    descriptors["region_window_stride_ratio"] = config.descriptors.region_window_stride_ratio;
-    descriptors["region_min_valid_fraction"] = config.descriptors.region_min_valid_fraction;
-    descriptors["coarse_dimension"] = config.descriptors.coarse_dimension;
-    descriptors["local_representatives"] = config.descriptors.local_representatives;
-    descriptors["merge_enabled"] = config.descriptors.merge_enabled;
-    descriptors["merge_epsilon"] = config.descriptors.merge_epsilon;
-    descriptors["max_leaf_side_patches"] = config.descriptors.max_leaf_side_patches;
-    descriptors["quantize_int8"] = config.descriptors.quantize_int8;
-    node["descriptors"] = descriptors;
-
-    YAML::Node query_features;
-    query_features["query_roi_target_lengths"] = config.query_features.query_roi_target_lengths;
-    query_features["query_local_cells"] = config.query_features.query_local_cells;
-    query_features["query_local_max_per_cell"] = config.query_features.query_local_max_per_cell;
-    query_features["query_min_local_evidence"] = config.query_features.query_min_local_evidence;
-    node["query_features"] = query_features;
-
-    YAML::Node coarse_scan;
-    coarse_scan["region_topk"] = config.coarse_scan.region_topk;
-    coarse_scan["channel_candidate_limit"] = config.coarse_scan.channel_candidate_limit;
-    coarse_scan["coarse_k"] = config.coarse_scan.coarse_k;
-    coarse_scan["coarse_dedup_iou"] = config.coarse_scan.coarse_dedup_iou;
-    coarse_scan["coarse_dedup_area_ratio"] = config.coarse_scan.coarse_dedup_area_ratio;
-    coarse_scan["final_k"] = config.coarse_scan.final_k;
-    node["coarse_scan"] = coarse_scan;
-
-    YAML::Node fine_match;
-    fine_match["fine_verify_k"] = config.fine_match.fine_verify_k;
-    fine_match["fine_candidate_expand"] = config.fine_match.fine_candidate_expand;
-    fine_match["fine_template_scale_step"] = config.fine_match.fine_template_scale_step;
-    fine_match["fine_template_max_sizes"] = config.fine_match.fine_template_max_sizes;
-    fine_match["fine_peaks_per_candidate"] = config.fine_match.fine_peaks_per_candidate;
-    fine_match["fine_refinement_rounds"] = config.fine_match.fine_refinement_rounds;
-    fine_match["fine_match_cosine_threshold"] = config.fine_match.fine_match_cosine_threshold;
-    fine_match["fine_nms_iou"] = config.fine_match.fine_nms_iou;
-    fine_match["consistency_mode"]
-        = config.fine_match.consistency_mode == DinoConsistencyMode::Appearance ? "appearance" : "instance";
-    fine_match["score_weight_template"] = config.fine_match.score_weight_template;
-    fine_match["score_weight_coverage"] = config.fine_match.score_weight_coverage;
-    fine_match["score_weight_consistency"] = config.fine_match.score_weight_consistency;
-    node["fine_match"] = fine_match;
-
-    YAML::Node decision;
-    decision["enable_decision_threshold"] = config.decision.enable_decision_threshold;
-    decision["decision_threshold"] = config.decision.decision_threshold;
-    node["decision"] = decision;
-
-    YAML::Node runtime;
-    runtime["model_runtime"] = config.runtime.model_runtime.toString();
-    runtime["model_precision"]
-        = config.runtime.model_precision == irt::model::ModelPrecision::FP16 ? "fp16" : "fp32";
-    runtime["model_batch_size"] = config.runtime.model_batch_size;
-    runtime["query_deadline_ms"] = config.runtime.query_deadline_ms;
-    runtime["region_scan_block"] = config.runtime.region_scan_block;
-    runtime["scan_backend"] = config.runtime.scan_backend == DinoScanBackend::Cuda ? "cuda" : "cpu";
-    node["runtime"] = runtime;
-
-    YAML::Node diagnostics;
-    diagnostics["validated_min_image_edge"] = config.diagnostics.validated_min_image_edge;
-    diagnostics["validated_max_image_edge"] = config.diagnostics.validated_max_image_edge;
-    diagnostics["validated_min_target_short_px"] = config.diagnostics.validated_min_target_short_px;
-    diagnostics["validated_max_target_aspect"] = config.diagnostics.validated_max_target_aspect;
-    node["diagnostics"] = diagnostics;
-
-    return node;
-}
-
-DinoRegionSearchConfig dinoConfigFromYamlNode(const YAML::Node &node)
-{
-    if (!node || !node.IsMap())
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Profile/Config must be a YAML mapping");
-    }
-
-    DinoRegionSearchConfig config;
-
-    // Keep accepted keys identical to the public serializer, including partial configurations.
-    static const YAML::Node schema = dinoConfigToYamlNode(DinoRegionSearchConfig{});
-    for (const auto &entry : node)
-    {
-        const auto key = entry.first.as<std::string>();
-        const auto expected = schema[key];
-        if (!expected)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unknown config field '%s'", key.c_str());
-        }
-        if (!expected.IsMap()) continue;
-        if (!entry.second.IsMap())
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Config group '%s' must be a YAML mapping", key.c_str());
-        }
-        for (const auto &field : entry.second)
-        {
-            const auto name = field.first.as<std::string>();
-            if (!expected[name])
-            {
-                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                     "Unknown config field '%s.%s'", key.c_str(), name.c_str());
-            }
-        }
-    }
-
-    if (node["preset_id"])
-    {
-        config.preset_id = node["preset_id"].as<std::string>();
-    }
-
-
-    // model
-    if (const auto model = node["model"])
-    {
-        if (model["model_name"]) config.model.model_name = model["model_name"].as<std::string>();
-
-        if (model["weights_file"])      config.model.weights_file = dinoPathFromUtf8(model["weights_file"].as<std::string>());
-
-        if (model["weights_id"]) config.model.weights_id = model["weights_id"].as<std::string>();
-        if (model["encoder_edge"]) config.model.encoder_edge = model["encoder_edge"].as<int>();
-
-    }
-
-    // gallery_views
-    if (const auto views_node = node["gallery_views"])
-    {
-        if (views_node["gallery_tile_edges"])
-            config.gallery_views.gallery_tile_edges = views_node["gallery_tile_edges"].as<std::vector<int>>();
-
-        if (views_node["view_overlap"])
-            config.gallery_views.view_overlap = views_node["view_overlap"].as<double>();
-    }
-
-    // descriptors
-    if (const auto descriptors = node["descriptors"])
-    {
-        if (descriptors["region_window_ratios"])
-            config.descriptors.region_window_ratios = descriptors["region_window_ratios"].as<std::vector<double>>();
-        if (descriptors["region_window_stride_ratio"])
-            config.descriptors.region_window_stride_ratio = descriptors["region_window_stride_ratio"].as<double>();
-        if (descriptors["region_min_valid_fraction"])
-            config.descriptors.region_min_valid_fraction = descriptors["region_min_valid_fraction"].as<double>();
-        if (descriptors["coarse_dimension"])
-            config.descriptors.coarse_dimension = descriptors["coarse_dimension"].as<int>();
-        if (descriptors["local_representatives"])
-            config.descriptors.local_representatives = descriptors["local_representatives"].as<int>();
-        if (descriptors["merge_enabled"])
-            config.descriptors.merge_enabled = descriptors["merge_enabled"].as<bool>();
-        if (descriptors["merge_epsilon"])
-            config.descriptors.merge_epsilon = descriptors["merge_epsilon"].as<double>();
-        if (descriptors["max_leaf_side_patches"])
-            config.descriptors.max_leaf_side_patches = descriptors["max_leaf_side_patches"].as<int>();
-        if (descriptors["quantize_int8"])
-            config.descriptors.quantize_int8 = descriptors["quantize_int8"].as<bool>();
-    }
-
-    // query_features
-    if (const auto query_node = node["query_features"])
-    {
-        if (query_node["query_roi_target_lengths"])
-            config.query_features.query_roi_target_lengths = query_node["query_roi_target_lengths"].as<std::vector<double>>();
-
-        if (query_node["query_local_cells"]) config.query_features.query_local_cells = query_node["query_local_cells"].as<int>();
-
-        if (query_node["query_local_max_per_cell"]) config.query_features.query_local_max_per_cell = query_node["query_local_max_per_cell"].as<int>();
-
-        if (query_node["query_min_local_evidence"]) config.query_features.query_min_local_evidence = query_node["query_min_local_evidence"].as<int>();
-    }
-
-    // coarse_scan
-    if (const auto scan_node = node["coarse_scan"])
-    {
-        if (scan_node["region_topk"]) config.coarse_scan.region_topk = scan_node["region_topk"].as<size_t>();
-
-        if (scan_node["channel_candidate_limit"]) config.coarse_scan.channel_candidate_limit = scan_node["channel_candidate_limit"].as<size_t>();
-
-        if (scan_node["coarse_k"]) config.coarse_scan.coarse_k = scan_node["coarse_k"].as<size_t>();
-        if (scan_node["coarse_dedup_iou"]) config.coarse_scan.coarse_dedup_iou = scan_node["coarse_dedup_iou"].as<double>();
-        if (scan_node["coarse_dedup_area_ratio"]) config.coarse_scan.coarse_dedup_area_ratio = scan_node["coarse_dedup_area_ratio"].as<double>();
-        if (scan_node["final_k"]) config.coarse_scan.final_k = scan_node["final_k"].as<size_t>();
-
-    }
-
-    // fine_match
-    if (const auto fine_node = node["fine_match"])
-    {
-        if (fine_node["fine_verify_k"]) config.fine_match.fine_verify_k = fine_node["fine_verify_k"].as<size_t>();
-
-        if (fine_node["fine_candidate_expand"]) config.fine_match.fine_candidate_expand = fine_node["fine_candidate_expand"].as<double>();
-
-        if (fine_node["fine_template_scale_step"]) config.fine_match.fine_template_scale_step = fine_node["fine_template_scale_step"].as<double>();
-
-        if (fine_node["fine_template_max_sizes"]) config.fine_match.fine_template_max_sizes = fine_node["fine_template_max_sizes"].as<int>();
-
-        if (fine_node["fine_peaks_per_candidate"]) config.fine_match.fine_peaks_per_candidate = fine_node["fine_peaks_per_candidate"].as<int>();
-
-        if (fine_node["fine_refinement_rounds"]) config.fine_match.fine_refinement_rounds = fine_node["fine_refinement_rounds"].as<int>();
-
-        if (fine_node["fine_match_cosine_threshold"]) config.fine_match.fine_match_cosine_threshold = fine_node["fine_match_cosine_threshold"].as<double>();
-
-        if (fine_node["fine_nms_iou"]) config.fine_match.fine_nms_iou = fine_node["fine_nms_iou"].as<double>();
-
-
-        if (fine_node["consistency_mode"])
-        {
-            const auto mode = fine_node["consistency_mode"].as<std::string>();
-            if (mode == "appearance") config.fine_match.consistency_mode = DinoConsistencyMode::Appearance;
-            else if (mode == "instance") config.fine_match.consistency_mode = DinoConsistencyMode::Instance;
-            else throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Invalid consistency_mode '%s'", mode.c_str());
-        }
-
-        if (fine_node["score_weight_template"]) config.fine_match.score_weight_template = fine_node["score_weight_template"].as<double>();
-        if (fine_node["score_weight_coverage"]) config.fine_match.score_weight_coverage = fine_node["score_weight_coverage"].as<double>();
-        if (fine_node["score_weight_consistency"]) config.fine_match.score_weight_consistency = fine_node["score_weight_consistency"].as<double>();
-
-    }
-
-    // decision
-    if (const auto decision = node["decision"])
-    {
-        if (decision["enable_decision_threshold"])
-        {
-            config.decision.enable_decision_threshold = decision["enable_decision_threshold"].as<bool>();
-        }
-        if (decision["decision_threshold"])
-        {
-            config.decision.decision_threshold = decision["decision_threshold"].as<double>();
-        }
-    }
-
-    // runtime
-    if (const auto runtime = node["runtime"])
-    {
-        if (runtime["model_runtime"]) config.runtime.model_runtime = irt::model::ModelRuntime(runtime["model_runtime"].as<std::string>());
-
-        if (runtime["model_precision"])
-        {
-            const auto prec = runtime["model_precision"].as<std::string>();
-            if (prec == "fp16") config.runtime.model_precision = irt::model::ModelPrecision::FP16;
-            else if (prec == "fp32") config.runtime.model_precision = irt::model::ModelPrecision::FP32;
-            else throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Runtime model precision must be fp16 or fp32");
-        }
-
-        if (runtime["model_batch_size"]) config.runtime.model_batch_size = runtime["model_batch_size"].as<size_t>();
-
-        if (runtime["query_deadline_ms"]) config.runtime.query_deadline_ms = runtime["query_deadline_ms"].as<int64_t>();
-
-        if (runtime["region_scan_block"]) config.runtime.region_scan_block = runtime["region_scan_block"].as<size_t>();
-
-        if (runtime["scan_backend"])
-        {
-            const auto sb = runtime["scan_backend"].as<std::string>();
-            if (sb == "cpu") config.runtime.scan_backend = DinoScanBackend::Cpu;
-            else if (sb == "cuda") config.runtime.scan_backend = DinoScanBackend::Cuda;
-            else throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Runtime scan_backend must be cpu or cuda");
-        }
-    }
-
-    // diagnostics
-    if (const auto diag_node = node["diagnostics"])
-    {
-        if (diag_node["validated_min_image_edge"]) config.diagnostics.validated_min_image_edge = diag_node["validated_min_image_edge"].as<int>();
-
-        if (diag_node["validated_max_image_edge"]) config.diagnostics.validated_max_image_edge = diag_node["validated_max_image_edge"].as<int>();
-
-        if (diag_node["validated_min_target_short_px"]) config.diagnostics.validated_min_target_short_px = diag_node["validated_min_target_short_px"].as<double>();
-
-        if (diag_node["validated_max_target_aspect"]) config.diagnostics.validated_max_target_aspect = diag_node["validated_max_target_aspect"].as<double>();
-    }
-
-    return config;
-}
-
 int dinoResolveEncoderEdge(const DinoRegionSearchConfig &config, const int patch_size)
 {
     if (patch_size <= 0)
@@ -528,6 +239,156 @@ void DinoRegionSearchConfig::validate() const
 int DinoRegionSearchConfig::resolvedEncoderEdge(const int patch_size) const
 {
     return priv::dinoResolveEncoderEdge(*this, patch_size);
+}
+
+namespace {
+namespace json = irt::internal::json;
+using json::decode;
+using json::encode;
+json::Value encode(const std::string &v, json::Allocator &a) { return json::encode(v, a); }
+
+json::Value encode(const std::filesystem::path &v, json::Allocator &a) { return json::encode(priv::dinoPathToUtf8(v), a); }
+void decode(const json::Value &v, std::filesystem::path &out)
+{
+    std::string path;
+    json::decode(v, path);
+    out = priv::dinoPathFromUtf8(path);
+}
+json::Value encode(const model::ModelRuntime &v, json::Allocator &a) { return json::encode(v.toString(), a); }
+void decode(const json::Value &v, model::ModelRuntime &out)
+{
+    std::string name;
+    json::decode(v, name);
+    out = model::ModelRuntime(name);
+}
+
+json::Value encode(DinoConsistencyMode v, json::Allocator &a) { return json::encode(v == DinoConsistencyMode::Appearance ? "appearance" : "instance", a); }
+void decode(const json::Value &v, DinoConsistencyMode &out)
+{
+    std::string name;
+    json::decode(v, name);
+    if (name == "appearance") out = DinoConsistencyMode::Appearance;
+    else if (name == "instance") out = DinoConsistencyMode::Instance;
+    else throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected appearance or instance, got '%s'", name.c_str());
+}
+
+json::Value encode(model::ModelPrecision v, json::Allocator &a) { return json::encode(v == model::ModelPrecision::FP16 ? "fp16" : "fp32", a); }
+void decode(const json::Value &v, model::ModelPrecision &out)
+{
+    std::string name;
+    json::decode(v, name);
+    if (name == "fp16") out = model::ModelPrecision::FP16;
+    else if (name == "fp32") out = model::ModelPrecision::FP32;
+    else throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected fp16 or fp32, got '%s'", name.c_str());
+}
+
+json::Value encode(DinoScanBackend v, json::Allocator &a) { return json::encode(v == DinoScanBackend::Cpu ? "cpu" : "cuda", a); }
+void decode(const json::Value &v, DinoScanBackend &out)
+{
+    std::string name;
+    json::decode(v, name);
+    if (name == "cpu") out = DinoScanBackend::Cpu;
+    else if (name == "cuda") out = DinoScanBackend::Cuda;
+    else throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected cpu or cuda, got '%s'", name.c_str());
+}
+
+template<class Config, class Group>
+void profileGroups(Config &c, Group group)
+{
+    group("model", [&](auto field) {
+        field("model_name", c.model.model_name);
+        field("weights_file", c.model.weights_file);
+        field("weights_id", c.model.weights_id);
+        field("encoder_edge", c.model.encoder_edge);
+    });
+    group("gallery_views", [&](auto field) {
+        field("gallery_tile_edges", c.gallery_views.gallery_tile_edges);
+        field("view_overlap", c.gallery_views.view_overlap);
+    });
+    group("descriptors", [&](auto field) {
+        field("region_window_ratios", c.descriptors.region_window_ratios);
+        field("region_window_stride_ratio", c.descriptors.region_window_stride_ratio);
+        field("region_min_valid_fraction", c.descriptors.region_min_valid_fraction);
+        field("coarse_dimension", c.descriptors.coarse_dimension);
+        field("local_representatives", c.descriptors.local_representatives);
+        field("merge_enabled", c.descriptors.merge_enabled);
+        field("merge_epsilon", c.descriptors.merge_epsilon);
+        field("max_leaf_side_patches", c.descriptors.max_leaf_side_patches);
+        field("quantize_int8", c.descriptors.quantize_int8);
+    });
+    group("query_features", [&](auto field) {
+        field("query_roi_target_lengths", c.query_features.query_roi_target_lengths);
+        field("query_local_cells", c.query_features.query_local_cells);
+        field("query_local_max_per_cell", c.query_features.query_local_max_per_cell);
+        field("query_min_local_evidence", c.query_features.query_min_local_evidence);
+    });
+    group("coarse_scan", [&](auto field) {
+        field("region_topk", c.coarse_scan.region_topk);
+        field("channel_candidate_limit", c.coarse_scan.channel_candidate_limit);
+        field("coarse_k", c.coarse_scan.coarse_k);
+        field("coarse_dedup_iou", c.coarse_scan.coarse_dedup_iou);
+        field("coarse_dedup_area_ratio", c.coarse_scan.coarse_dedup_area_ratio);
+        field("final_k", c.coarse_scan.final_k);
+    });
+    group("fine_match", [&](auto field) {
+        field("fine_verify_k", c.fine_match.fine_verify_k);
+        field("fine_candidate_expand", c.fine_match.fine_candidate_expand);
+        field("fine_template_scale_step", c.fine_match.fine_template_scale_step);
+        field("fine_template_max_sizes", c.fine_match.fine_template_max_sizes);
+        field("fine_peaks_per_candidate", c.fine_match.fine_peaks_per_candidate);
+        field("fine_refinement_rounds", c.fine_match.fine_refinement_rounds);
+        field("fine_match_cosine_threshold", c.fine_match.fine_match_cosine_threshold);
+        field("fine_nms_iou", c.fine_match.fine_nms_iou);
+        field("consistency_mode", c.fine_match.consistency_mode);
+        field("score_weight_template", c.fine_match.score_weight_template);
+        field("score_weight_coverage", c.fine_match.score_weight_coverage);
+        field("score_weight_consistency", c.fine_match.score_weight_consistency);
+    });
+    group("decision", [&](auto field) {
+        field("enable_decision_threshold", c.decision.enable_decision_threshold);
+        field("decision_threshold", c.decision.decision_threshold);
+    });
+    group("runtime", [&](auto field) {
+        field("model_runtime", c.runtime.model_runtime);
+        field("model_precision", c.runtime.model_precision);
+        field("model_batch_size", c.runtime.model_batch_size);
+        field("query_deadline_ms", c.runtime.query_deadline_ms);
+        field("region_scan_block", c.runtime.region_scan_block);
+        field("scan_backend", c.runtime.scan_backend);
+    });
+    group("diagnostics", [&](auto field) {
+        field("validated_min_image_edge", c.diagnostics.validated_min_image_edge);
+        field("validated_max_image_edge", c.diagnostics.validated_max_image_edge);
+        field("validated_min_target_short_px", c.diagnostics.validated_min_target_short_px);
+        field("validated_max_target_aspect", c.diagnostics.validated_max_target_aspect);
+    });
+}
+} // namespace
+
+std::string dinoConfigToJson(const DinoRegionSearchConfig &config)
+{
+    rapidjson::Document doc(rapidjson::kObjectType);
+    auto &a = doc.GetAllocator();
+    json::add(doc, "preset_id", config.preset_id, a);
+    profileGroups(config, [&](const auto &key, auto fields) {
+        json::Value group(rapidjson::kObjectType);
+        fields([&](const auto &name, const auto &v) { group.AddMember(rapidjson::StringRef(name), encode(v, a), a); });
+        doc.AddMember(rapidjson::StringRef(key), group, a);
+    });
+    return json::dumpJson(doc);
+}
+
+DinoRegionSearchConfig dinoConfigFromJson(const std::string &text)
+{
+    const auto doc = json::parseJsonString(text, "DINO profile");
+    DinoRegionSearchConfig config;
+    json::read(doc, "preset_id", config.preset_id);
+    profileGroups(config, [&](const char *key, auto fields) {
+        if (const auto *group = json::find(doc, key))
+            fields([&](const char *name, auto &v) { if (const auto *field = json::find(*group, name)) decode(*field, v); });
+    });
+    config.validate();
+    return config;
 }
 
 } // namespace irt::features

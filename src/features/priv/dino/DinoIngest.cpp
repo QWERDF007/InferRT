@@ -7,7 +7,7 @@
 #include "DinoPaths.hpp"
 
 #include <inferrt/core/Exception.hpp>
-#include <inferrt/features/ImageSearch.hpp>
+#include <inferrt/features/FeatureConfig.hpp>
 
 #include <opencv2/core/version.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -243,12 +243,12 @@ void DinoImageCache::evict()
 
 bool DinoImageLoader::isSupportedFile(const fs::path &path)
 {
-    return irt::features::ImageSearch::isImageFile(path);
+    return irt::features::isImageFile(path);
 }
 
 std::vector<fs::path> DinoImageLoader::collectGalleryImages(const fs::path &gallery_root)
 {
-    return irt::features::ImageSearch::collectGalleryImages(gallery_root);
+    return irt::features::collectGalleryImages(gallery_root);
 }
 
 DinoImageIdentity DinoImageLoader::statIdentity(const int64_t image_id, const fs::path &path)

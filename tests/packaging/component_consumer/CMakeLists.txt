@@ -12,10 +12,23 @@ project(InferRTComponentConsumer LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+if(_consumer_component MATCHES "^(core|util|ops|vision)$")
+    set(CMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit TRUE)
+    set(CMAKE_DISABLE_FIND_PACKAGE_TensorRT TRUE)
+    set(CMAKE_DISABLE_FIND_PACKAGE_Faiss TRUE)
+endif()
+if(_consumer_component MATCHES "^(core|util|ops)$")
+    set(CMAKE_DISABLE_FIND_PACKAGE_OpenCV TRUE)
+endif()
+
 if(INFERRT_PLAIN_FEATURES)
     find_package(InferRT CONFIG REQUIRED COMPONENTS features)
 else()
     find_package(InferRT CONFIG REQUIRED COMPONENTS "${_consumer_component}")
+endif()
+
+if(_consumer_component MATCHES "^(engine|features|search)$" AND NOT TARGET InferRT::cvcuda)
+    message(FATAL_ERROR "${_consumer_component} must bring in the cvcuda component")
 endif()
 
 add_executable(inferrt_component_consumer main.cpp)

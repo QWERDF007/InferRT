@@ -7,7 +7,7 @@
 - [`include/inferrt/features/RoiCluster.hpp`](include/inferrt/features/RoiCluster.hpp)：公共 API、数据结构、进度回调、聚类结果及 `RoiCluster` 类声明。
 - [`RoiCluster.cpp`](RoiCluster.cpp)：公共 API 的 PIMPL 转发。
 - [`priv/RoiClusterImpl.hpp`](priv/RoiClusterImpl.hpp) / [`priv/RoiClusterImpl.cpp`](priv/RoiClusterImpl.cpp)：ROI 条目特征提取与 HDBSCAN 聚类实现。
-- [`priv/RoiFeatureExtractor.hpp`](priv/RoiFeatureExtractor.hpp)：语义特征提取器。
+- [`include/inferrt/features/RoiFeatureEncoder.hpp`](include/inferrt/features/RoiFeatureEncoder.hpp)：语义特征提取器。
 - [`src/ops/HDBSCAN.cpp`](../ops/HDBSCAN.cpp)：纯 C++ 高性能 HDBSCAN 算子（默认采用内存无完整距离矩阵的 Brute + Euclidean 路径）。
 
 ## 2. 配置与参数

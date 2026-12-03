@@ -4,7 +4,7 @@
 
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/Tensor.hpp>
-#include <inferrt/util/CheckError.hpp>
+#include <inferrt/util/CudaCheckError.hpp>
 
 #include <algorithm>
 #include <cmath>

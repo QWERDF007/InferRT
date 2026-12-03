@@ -2,7 +2,7 @@
  * @file SampleDinoRegionSearch.cpp
  * @brief DINO 区域检索 CLI：build / search。
  *
- * stdout 只输出机器可读的 YAML（结果或报告），进度写 stderr；退出码遵循契约：
+ * stdout 只输出机器可读的 JSON（结果或报告），进度写 stderr；退出码遵循契约：
  * 0 完成、2 参数或 ROI 错误、3 权重/索引缺失或不兼容、4 建库含失败文件、5 查询未完成、6 内部错误。
  */
 
@@ -10,6 +10,7 @@
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/Status.hpp>
 #include <inferrt/features/DinoRegionSearch.hpp>
+#include <inferrt/features/FeatureConfig.hpp>
 
 #include <algorithm>
 #include <cstdio>
@@ -39,7 +40,7 @@ struct Arguments
     std::string runtime{};
     std::string roi{};
     std::string polygon{};
-    std::string scan_backend{"cuda"};
+    std::string scan_backend{};
     int         deadline_ms{-1};
     int         top_k{0};
     bool        include_self{false};
@@ -51,13 +52,13 @@ struct Arguments
 void printUsage()
 {
     std::cout << "inferrt_sample_dino_region_search <build|search|search-batch> [options]\n"
-                 "  build --gallery <dir> --index <dir> --profile <profile.yaml>\n"
-                 "  search --index <dir> --profile <profile.yaml>\n"
-                 "         (--request <query.yaml> | --query <img> (--roi x0,y0,x1,y1 | --polygon x,y;x,y;x,y))\n"
-                 "  search-batch --index <dir> --profile <profile.yaml> --requests <requests.yaml>\n"
+                 "  build --gallery <dir> --index <dir> --profile <profile.json>\n"
+                 "  search --index <dir> --profile <profile.json>\n"
+                 "         (--request <query.json> | --query <img> (--roi x0,y0,x1,y1 | --polygon x,y;x,y;x,y))\n"
+                 "  search-batch --index <dir> --profile <profile.json> --requests <requests.json>\n"
                  "  --weights <path> --backend <tensorrt|onnxruntime|openvino> --device <cpu|gpu:0|tensorrt:0>\n"
                  "  --scan-backend <auto|cpu|cuda> --deadline-ms <n> --top-k <n> --include-self\n"
-                 "  --output <result.yaml> --help\n";
+                 "  --output <result.json> --help\n";
 }
 
 std::vector<std::string> splitList(const std::string &text, const char separator)
@@ -162,41 +163,21 @@ void writeTextFile(const fs::path &path, const std::string &content)
     stream << content;
 }
 
-std::vector<fs::path> collectGalleryImages(const fs::path &gallery_root)
+std::function<fs::path(int64_t)> galleryResolver(const std::string &gallery)
 {
-    std::vector<fs::path> paths;
-    if (!fs::exists(gallery_root))
-    {
-        return paths;
-    }
-    for (const auto &entry : fs::recursive_directory_iterator(gallery_root))
-    {
-        if (!entry.is_regular_file())
-        {
-            continue;
-        }
-        const auto ext = entry.path().extension().string();
-        std::string lower = ext;
-        std::transform(lower.begin(), lower.end(), lower.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (lower == ".jpg" || lower == ".jpeg" || lower == ".png" || lower == ".bmp" || lower == ".webp")
-        {
-            paths.push_back(entry.path());
-        }
-    }
-    std::sort(paths.begin(), paths.end(), [](const fs::path &a, const fs::path &b) {
-        return a.lexically_normal().generic_string() < b.lexically_normal().generic_string();
-    });
-    return paths;
+    if (gallery.empty()) return {};
+    return [images = irt::features::collectGalleryImages(fs::u8path(gallery))](int64_t id) -> fs::path {
+        return images.at(static_cast<size_t>(id));
+    };
 }
 
 irt::features::DinoRegionSearchConfig loadProfile(const Arguments &arguments)
 {
     if (arguments.profile.empty())
     {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "This command requires --profile <profile.yaml>");
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "This command requires --profile <profile.json>");
     }
-    auto config = irt::features::dinoConfigFromYaml(readTextFile(fs::u8path(arguments.profile)));
+    auto config = irt::features::dinoConfigFromJson(readTextFile(fs::u8path(arguments.profile)));
 
     // 命令行覆盖只作用于显式给出的字段，避免“看起来生效但没有生效”的隐式行为。
     if (!arguments.weights.empty())
@@ -220,7 +201,7 @@ irt::features::DinoRegionSearchConfig loadProfile(const Arguments &arguments)
     {
         config.runtime.scan_backend = irt::features::DinoScanBackend::Cuda;
     }
-    else
+    else if (!arguments.scan_backend.empty())
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "Unsupported scan backend '%s', must be cpu or cuda", arguments.scan_backend.c_str());
@@ -234,7 +215,7 @@ irt::features::DinoSearchRequest buildRequest(const Arguments &arguments)
 {
     if (!arguments.request.empty())
     {
-        auto request = irt::features::dinoSearchRequestFromYaml(readTextFile(fs::u8path(arguments.request)));
+        auto request = irt::features::dinoSearchRequestFromJson(readTextFile(fs::u8path(arguments.request)));
         if (arguments.top_k > 0)
         {
             request.top_k = static_cast<size_t>(arguments.top_k);
@@ -247,16 +228,7 @@ irt::features::DinoSearchRequest buildRequest(const Arguments &arguments)
         {
             request.deadline_ms = arguments.deadline_ms;
         }
-        if (!request.image_resolver && !arguments.gallery.empty() && fs::exists(fs::u8path(arguments.gallery)))
-        {
-            const auto gallery_images = collectGalleryImages(fs::u8path(arguments.gallery));
-            request.image_resolver = [gallery_images](int64_t image_id) -> fs::path {
-                if (image_id >= 0 && static_cast<size_t>(image_id) < gallery_images.size()) {
-                    return gallery_images[static_cast<size_t>(image_id)];
-                }
-                return {};
-            };
-        }
+        request.image_resolver = galleryResolver(arguments.gallery);
         return request;
     }
 
@@ -269,16 +241,7 @@ irt::features::DinoSearchRequest buildRequest(const Arguments &arguments)
     request.query_path   = fs::u8path(arguments.query);
     request.top_k        = arguments.top_k > 0 ? static_cast<size_t>(arguments.top_k) : 0U;
     request.include_self = arguments.include_self;
-    if (!arguments.gallery.empty() && fs::exists(fs::u8path(arguments.gallery)))
-    {
-        const auto gallery_images = collectGalleryImages(fs::u8path(arguments.gallery));
-        request.image_resolver = [gallery_images](int64_t image_id) -> fs::path {
-            if (image_id >= 0 && static_cast<size_t>(image_id) < gallery_images.size()) {
-                return gallery_images[static_cast<size_t>(image_id)];
-            }
-            return {};
-        };
-    }
+    request.image_resolver = galleryResolver(arguments.gallery);
     if (request.query_path.empty())
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "search requires --request or --query");
@@ -342,13 +305,13 @@ void emitCliError(const Arguments &arguments, const std::string &message)
     response.status     = irt::features::DinoSearchStatus::Failed;
     response.decision   = irt::features::DinoSearchDecision::Error;
     response.message    = message;
-    const auto yaml     = irt::features::dinoSearchResponseToYaml(response);
-    std::cout << yaml;
+    const auto json     = irt::features::dinoSearchResponseToJson(response);
+    std::cout << json << '\n';
     if (!arguments.output.empty())
     {
         try
         {
-            writeTextFile(fs::u8path(arguments.output), yaml);
+            writeTextFile(fs::u8path(arguments.output), json);
         }
         catch (const std::exception &error)
         {
@@ -371,10 +334,10 @@ int main(int argc, char **argv)
             ("command", "build or search", cxxopts::value<std::string>(arguments.command))
             ("gallery", "gallery root", cxxopts::value<std::string>(arguments.gallery))
             ("index", "index root", cxxopts::value<std::string>(arguments.index))
-            ("profile", "profile YAML", cxxopts::value<std::string>(arguments.profile))
+            ("profile", "profile JSON", cxxopts::value<std::string>(arguments.profile))
             ("query", "query image", cxxopts::value<std::string>(arguments.query))
-            ("request", "query request YAML", cxxopts::value<std::string>(arguments.request))
-            ("requests", "batch request YAML sequence", cxxopts::value<std::string>(arguments.requests))
+            ("request", "query request JSON", cxxopts::value<std::string>(arguments.request))
+            ("requests", "batch request JSON sequence", cxxopts::value<std::string>(arguments.requests))
             ("output", "output file", cxxopts::value<std::string>(arguments.output))
             ("weights", "backbone weights", cxxopts::value<std::string>(arguments.weights))
             ("backend", "inference backend", cxxopts::value<std::string>(arguments.backend))
@@ -420,11 +383,11 @@ int main(int argc, char **argv)
             const auto report = irt::features::DinoRegionSearch::build(
                 fs::u8path(arguments.gallery), config, fs::u8path(arguments.index), [](const irt::features::DinoBuildProgress &progress)
                 { printProgress(buildStageName(progress.stage), progress.batch_index, progress.processed_count, progress.total_count, progress.message); });
-            const auto yaml = irt::features::dinoBuildReportToYaml(report);
-            std::cout << yaml;
+            const auto json = irt::features::dinoBuildReportToJson(report);
+            std::cout << json << '\n';
             if (arguments.output.empty() == false)
             {
-                writeTextFile(fs::u8path(arguments.output), yaml);
+                writeTextFile(fs::u8path(arguments.output), json);
             }
             return report.failed_image_count > 0U ? 4 : 0;
         }
@@ -435,28 +398,19 @@ int main(int argc, char **argv)
             if (arguments.requests.empty())
                 throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "search-batch requires --requests");
             const auto config = loadProfile(arguments);
-            auto requests = irt::features::dinoSearchRequestsFromYaml(readTextFile(fs::u8path(arguments.requests)));
+            auto requests = irt::features::dinoSearchRequestsFromJson(readTextFile(fs::u8path(arguments.requests)));
             std::ofstream file;
             if (!arguments.output.empty()) {
                 file.open(fs::u8path(arguments.output), std::ios::binary);
                 if (!file) throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Cannot write batch output");
             }
             int exit_code = 0;
-            std::function<fs::path(int64_t)> batch_resolver;
-            if (!arguments.gallery.empty() && fs::exists(fs::u8path(arguments.gallery))) {
-                const auto gallery_images = collectGalleryImages(fs::u8path(arguments.gallery));
-                batch_resolver = [gallery_images](int64_t image_id) -> fs::path {
-                    if (image_id >= 0 && static_cast<size_t>(image_id) < gallery_images.size()) {
-                        return gallery_images[static_cast<size_t>(image_id)];
-                    }
-                    return {};
-                };
-            }
+            const auto batch_resolver = galleryResolver(arguments.gallery);
             for (auto &request : requests) {
                 if (arguments.top_k > 0) request.top_k = static_cast<size_t>(arguments.top_k);
                 if (arguments.include_self) request.include_self = true;
                 if (arguments.deadline_ms > 0) request.deadline_ms = arguments.deadline_ms;
-                if (!request.image_resolver && batch_resolver) request.image_resolver = batch_resolver;
+                request.image_resolver = batch_resolver;
                 irt::features::DinoSearchResponse response;
                 int item_code = 0;
                 try {
@@ -475,9 +429,9 @@ int main(int argc, char **argv)
                     response.message = error.what();item_code = 6;
                 }
                 if (!exit_code && item_code) exit_code = item_code;
-                const auto yaml = "---\n" + irt::features::dinoSearchResponseToYaml(response);
-                std::cout << yaml;
-                if (file.is_open()) {file << yaml;file.flush();if (!file) throw std::runtime_error("Batch output write failed");}
+                const auto json = irt::features::dinoSearchResponseToJson(response);
+                std::cout << json << '\n';
+                if (file.is_open()) {file << json << '\n';file.flush();if (!file) throw std::runtime_error("Batch output write failed");}
             }
             return exit_code;
         }
@@ -489,11 +443,11 @@ int main(int argc, char **argv)
             const auto response = irt::features::DinoRegionSearch::search(
                 fs::u8path(arguments.index), request, config, [](const irt::features::DinoSearchProgress &progress)
                 { printProgress(searchStageName(progress.stage), progress.batch_index, progress.processed_count, progress.total_count, progress.message); });
-            const auto yaml = irt::features::dinoSearchResponseToYaml(response);
-            std::cout << yaml;
+            const auto json = irt::features::dinoSearchResponseToJson(response);
+            std::cout << json << '\n';
             if (!arguments.output.empty())
             {
-                writeTextFile(fs::u8path(arguments.output), yaml);
+                writeTextFile(fs::u8path(arguments.output), json);
             }
             if (response.status == irt::features::DinoSearchStatus::Incomplete)
             {

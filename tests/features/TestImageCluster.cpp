@@ -49,7 +49,7 @@ TEST(ImageClusterTest, ConstructorStoresConfig)
     config.feature_name                      = "x_norm_patchtokens";
         config.model_runtime                     = irt::model::ModelRuntime::parse("onnxruntime:1");
     config.model_precision                   = irt::model::ModelPrecision::FP16;
-    config.norm                              = irt::features::ImageSearchFeatureNorm::L1;
+    config.norm                              = irt::features::FeatureNorm::L1;
     config.model_batch_size                  = 2;
     config.use_pca                           = true;
     config.pca_dim                           = 8;
@@ -64,7 +64,7 @@ TEST(ImageClusterTest, ConstructorStoresConfig)
     EXPECT_EQ(cluster.config().feature_name, "x_norm_patchtokens");
         EXPECT_EQ(cluster.config().model_runtime.toString(), "onnxruntime:1");
     EXPECT_EQ(cluster.config().model_precision, irt::model::ModelPrecision::FP16);
-    EXPECT_EQ(cluster.config().norm, irt::features::ImageSearchFeatureNorm::L1);
+    EXPECT_EQ(cluster.config().norm, irt::features::FeatureNorm::L1);
     EXPECT_EQ(cluster.config().model_batch_size, 2U);
     EXPECT_TRUE(cluster.config().use_pca);
     EXPECT_EQ(cluster.config().pca_dim, 8);

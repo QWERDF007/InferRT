@@ -1,0 +1,1 @@
+add_inferrt_sample(shape_template_matching PRIVATE_LIBS inferrt_vision)

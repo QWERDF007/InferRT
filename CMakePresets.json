@@ -21,13 +21,35 @@
         "INFERRT_BUILD_BENCHMARK": "OFF",
         "INFERRT_BUILD_PYTHON": "OFF",
         "INFERRT_BUILD_ONNX": "OFF",
-        "INFERRT_BUILD_OPENVINO": "OFF"
+        "INFERRT_BUILD_OPENVINO": "OFF",
+        "INFERRT_ENABLE_OPENCV": "OFF",
+        "INFERRT_BUILD_SEARCH": "OFF"
+      }
+    },
+    {
+      "name": "cpu-vision",
+      "displayName": "CPU Vision Release",
+      "description": "Build OpenCV vision algorithms, samples and benchmarks without GPU dependencies.",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "INFERRT_INSTALL_CMAKEDIR": "lib/cmake/InferRT",
+        "INFERRT_ENABLE_CUDA": "OFF",
+        "INFERRT_BUILD_TENSORRT": "OFF",
+        "INFERRT_BUILD_TESTS": "ON",
+        "INFERRT_BUILD_SAMPLES": "ON",
+        "INFERRT_BUILD_BENCHMARK": "ON",
+        "INFERRT_BUILD_PYTHON": "OFF",
+        "INFERRT_BUILD_ONNX": "OFF",
+        "INFERRT_BUILD_OPENVINO": "OFF",
+        "INFERRT_ENABLE_OPENCV": "ON",
+        "INFERRT_BUILD_SEARCH": "OFF"
       }
     },
     {
       "name": "cuda",
       "displayName": "CUDA Release",
-      "description": "Build CUDA, TensorRT, CVCUDA, model, engine and feature targets without Python or optional backends.",
+      "description": "Build CPU vision and CUDA operators without TensorRT or Python.",
       "binaryDir": "${sourceDir}/build",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
@@ -39,7 +61,9 @@
         "INFERRT_BUILD_BENCHMARK": "ON",
         "INFERRT_BUILD_PYTHON": "OFF",
         "INFERRT_BUILD_ONNX": "OFF",
-        "INFERRT_BUILD_OPENVINO": "OFF"
+        "INFERRT_BUILD_OPENVINO": "OFF",
+        "INFERRT_ENABLE_OPENCV": "ON",
+        "INFERRT_BUILD_SEARCH": "OFF"
       }
     },
     {
@@ -57,7 +81,9 @@
         "INFERRT_BUILD_BENCHMARK": "ON",
         "INFERRT_BUILD_PYTHON": "ON",
         "INFERRT_BUILD_ONNX": "OFF",
-        "INFERRT_BUILD_OPENVINO": "OFF"
+        "INFERRT_BUILD_OPENVINO": "OFF",
+        "INFERRT_ENABLE_OPENCV": "ON",
+        "INFERRT_BUILD_SEARCH": "ON"
       }
     }
   ],
@@ -65,6 +91,11 @@
     {
       "name": "core-only-release",
       "configurePreset": "core-only",
+      "configuration": "Release"
+    },
+    {
+      "name": "cpu-vision-release",
+      "configurePreset": "cpu-vision",
       "configuration": "Release"
     },
     {

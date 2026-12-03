@@ -5,8 +5,8 @@
 
 #include "RoiClusterImpl.hpp"
 
-#include "FeatureSearchCommon.hpp"
-#include "RoiFeatureExtractor.hpp"
+#include "FeatureBatches.hpp"
+#include <inferrt/features/RoiFeatureEncoder.hpp>
 
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/model/IModel.h>
@@ -33,9 +33,9 @@ void reportProgress(const RoiClusterProgressCallback &callback, RoiClusterStage 
 
 RoiClusterItem normalizeItem(const RoiClusterItem &item)
 {
-    if (item.polygon.empty()) priv::validateRoi(item.roi);
+    if (item.polygon.empty()) internal::validateRoi(item.roi);
     auto normalized = item;
-    normalized.image_path = priv::normalizeImageFilePath(item.image_path, "RoiCluster");
+    normalized.image_path = normalizeImageFilePath(item.image_path, "RoiCluster");
     return normalized;
 }
 
@@ -87,7 +87,7 @@ RoiCluster::Impl::Impl(RoiClusterConfig config)
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "ROI PCA dim must be positive when PCA is enabled");
         }
     }
-    priv::validateFeatureSearchConfig(config_, "RoiCluster");
+    validateFeatureExtractionConfig(config_, "RoiCluster");
 }
 
 RoiCluster::Impl::~Impl() = default;
@@ -99,7 +99,7 @@ RoiClusterResult RoiCluster::Impl::cluster(const fs::path &weights_file,
     const auto normalized_items = normalizeItems(items);
 
     reportProgress(progress_callback, RoiClusterStage::LoadingModel, 0, 0, 0, 0, 1);
-    priv::RoiFeatureExtractor extractor(config_, weights_file);
+    RoiFeatureEncoder extractor(config_, weights_file);
     feature_dim_ = extractor.featureDim();
     reportProgress(progress_callback, RoiClusterStage::LoadingModel, 0, 0, 0, 1, 1);
 

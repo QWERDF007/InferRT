@@ -2,7 +2,7 @@
  * @file Pipeline.hpp
  * @brief 代码定义的推理数据流水线。
  *
- * Pipeline 不从 YAML 或 JSON 解析。调用方通过 PipelineBuilder 定义有类型 DAG，
+ * Pipeline 不从配置文件解析。调用方通过 PipelineBuilder 定义有类型 DAG，
  * 在 Engine 启动前编译为不可变 PipelinePlan。需要改变算子链时，应构建新的
  * PipelinePlan 并用它创建新的 Engine；运行中的 Plan 不支持增删节点。
  */

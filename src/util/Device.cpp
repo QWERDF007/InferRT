@@ -1,146 +1,106 @@
 #include <cpuinfo.h>
 #include <inferrt/util/Device.hpp>
 
-#if INFERRT_HAS_CUDA
-#include <nvml.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <dlfcn.h>
 #endif
 
-#include <mutex>
-
 namespace irt::util {
-
 namespace {
 
-#if INFERRT_HAS_CUDA
+// Driver ABI for the unversioned nvmlDeviceGetMemoryInfo entry point.
+struct NvmlMemory { unsigned long long total, free, used; };
+struct NvmlDevice;
+
 class NvmlSession
 {
-public:
-    NvmlSession()
-        : status_(nvmlInit_v2())
+#ifdef _WIN32
+    HMODULE library_ = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    template<class Fn> Fn load(const char *name) const
     {
+        return library_ ? reinterpret_cast<Fn>(GetProcAddress(library_, name)) : nullptr;
     }
+#else
+    void *library_ = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
+    template<class Fn> Fn load(const char *name) const
+    {
+        return library_ ? reinterpret_cast<Fn>(dlsym(library_, name)) : nullptr;
+    }
+#endif
+    using Status = int;
+    Status (*init_)() = load<decltype(init_)>("nvmlInit_v2");
+    Status (*shutdown_)() = load<decltype(shutdown_)>("nvmlShutdown");
+    Status (*getCount_)(unsigned *) = load<decltype(getCount_)>("nvmlDeviceGetCount_v2");
+    Status (*getHandle_)(unsigned, NvmlDevice **) = load<decltype(getHandle_)>("nvmlDeviceGetHandleByIndex_v2");
+    Status (*getName_)(NvmlDevice *, char *, unsigned) = load<decltype(getName_)>("nvmlDeviceGetName");
+    Status (*getMemory_)(NvmlDevice *, NvmlMemory *) = load<decltype(getMemory_)>("nvmlDeviceGetMemoryInfo");
+    bool ready_ = init_ && shutdown_ && getCount_ && getHandle_ && getName_ && getMemory_ && init_() == 0;
 
+public:
+    NvmlSession() = default;
+    NvmlSession(const NvmlSession &) = delete;
+    NvmlSession &operator=(const NvmlSession &) = delete;
     ~NvmlSession()
     {
-        if (status_ == NVML_SUCCESS)
+        if (ready_) shutdown_();
+        if (library_)
         {
-            nvmlShutdown();
+#ifdef _WIN32
+            FreeLibrary(library_);
+#else
+            dlclose(library_);
+#endif
         }
     }
 
-    NvmlSession(const NvmlSession &)            = delete;
-    NvmlSession &operator=(const NvmlSession &) = delete;
-
-    bool available() const
+    std::vector<std::string> names() const
     {
-        return status_ == NVML_SUCCESS;
+        unsigned count = 0;
+        if (!ready_ || getCount_(&count) != 0) return {};
+        std::vector<std::string> result(count);
+        for (unsigned i = 0; i < count; ++i)
+        {
+            NvmlDevice *device = nullptr;
+            char name[96]{};
+            if (getHandle_(i, &device) == 0 && getName_(device, name, sizeof(name)) == 0) result[i] = name;
+        }
+        return result;
     }
 
-private:
-    nvmlReturn_t status_;
+    uint64_t memory(uint32_t index) const
+    {
+        NvmlDevice *device = nullptr;
+        NvmlMemory info{};
+        return ready_ && getHandle_(index, &device) == 0 && getMemory_(device, &info) == 0 ? info.total : 0;
+    }
 };
 
-NvmlSession &nvmlSession()
+const NvmlSession &nvmlSession()
 {
-    static NvmlSession session;
+    static const NvmlSession session;
     return session;
-}
-
-bool getNvmlDeviceCount(unsigned int &count)
-{
-    if (!nvmlSession().available())
-    {
-        return false;
-    }
-
-    return nvmlDeviceGetCount_v2(&count) == NVML_SUCCESS;
-}
-#endif
-
-bool cpuInfoInitialized()
-{
-    static std::once_flag flag;
-    static bool            initialized = false;
-
-    std::call_once(flag, [] { initialized = cpuinfo_initialize(); });
-    return initialized;
 }
 
 } // namespace
 
 std::vector<std::string> getGPUDeviceNames()
 {
-#if INFERRT_HAS_CUDA
-    unsigned int count = 0;
-    if (!getNvmlDeviceCount(count))
-    {
-        return {};
-    }
-
-    std::vector<std::string> names(count);
-    for (unsigned int index = 0; index < count; ++index)
-    {
-        nvmlDevice_t device = nullptr;
-        if (nvmlDeviceGetHandleByIndex_v2(index, &device) != NVML_SUCCESS)
-        {
-            continue;
-        }
-
-        char name[NVML_DEVICE_NAME_BUFFER_SIZE] = {};
-        if (nvmlDeviceGetName(device, name, sizeof(name)) == NVML_SUCCESS)
-        {
-            names[index] = name;
-        }
-    }
-
-    return names;
-#else
-    return {};
-#endif
+    return nvmlSession().names();
 }
 
 std::string getCPUDeviceName()
 {
-    if (!cpuInfoInitialized() || cpuinfo_get_packages_count() == 0)
-    {
-        return {};
-    }
-
-    const cpuinfo_package *package = cpuinfo_get_package(0);
-    if (package == nullptr)
-    {
-        return {};
-    }
-
-    return package->name;
+    static const bool initialized = cpuinfo_initialize();
+    if (!initialized || cpuinfo_get_packages_count() == 0) return {};
+    const auto *package = cpuinfo_get_package(0);
+    return package ? package->name : "";
 }
 
-uint64_t getGPUDeviceMemory(uint32_t device_index)
+uint64_t getGPUDeviceMemory(uint32_t index)
 {
-#if INFERRT_HAS_CUDA
-    unsigned int count = 0;
-    if (!getNvmlDeviceCount(count) || device_index >= count)
-    {
-        return 0;
-    }
-
-    nvmlDevice_t device = nullptr;
-    if (nvmlDeviceGetHandleByIndex_v2(device_index, &device) != NVML_SUCCESS)
-    {
-        return 0;
-    }
-
-    nvmlMemory_t memory{};
-    if (nvmlDeviceGetMemoryInfo(device, &memory) != NVML_SUCCESS)
-    {
-        return 0;
-    }
-
-    return static_cast<uint64_t>(memory.total);
-#else
-    (void)device_index;
-    return 0;
-#endif
+    return nvmlSession().memory(index);
 }
 
 } // namespace irt::util

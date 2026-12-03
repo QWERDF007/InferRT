@@ -28,7 +28,7 @@ def estimate(width, height, images, dimension=96, representatives=64, query_toke
     # Existing view table:18 doubles. Two offset tables:8B*(views+1) each.
     descriptor_bytes = views * (representatives + 10) * (dimension + 40)
     view_bytes = views * 144 + 16 * (views + 1)
-    return {'kind': 'upper_bound_for_normal_compact_profile_excluding_headers_yaml_images_model',
+    return {'kind': 'upper_bound_for_normal_compact_profile_excluding_headers_metadata_images_model',
             'images': images, 'width': width, 'height': height, 'views_per_image': view_count(width, height),
             'views': views, 'coarse_dimension': dimension, 'representatives': representatives,
             'index_payload_bytes_upper_bound': descriptor_bytes + view_bytes,

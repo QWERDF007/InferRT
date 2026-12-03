@@ -2,7 +2,6 @@
 
 #include "RoiEmbeddingCore.hpp"
 #include <inferrt/features/RoiFeatureEncoder.hpp>
-#include <inferrt/features/RoiSearch.hpp>
 #include <inferrt/features/RoiCluster.hpp>
 
 #include <opencv2/imgcodecs.hpp>
@@ -231,7 +230,7 @@ TEST(RoiSemanticCoreTest, StreamedRowsRejectInvalidDestination)
 // End-to-End Integration Tests (Skipped if no model weights)
 // ============================================================================
 
-TEST(RoiSemanticTest, RealBackbonePolygonBatchOrderAndExactSearch)
+TEST(RoiSemanticTest, RealBackbonePolygonBatchOrderAndClustering)
 {
     const char *weights = std::getenv("ROI_DINO_WEIGHTS");
     if (!weights)
@@ -255,8 +254,10 @@ TEST(RoiSemanticTest, RealBackbonePolygonBatchOrderAndExactSearch)
         RoiFeatureConfig fc;
         fc.model_batch_size = 4;
         RoiFeatureEncoder encoder(fc, weights);
-        const auto one   = encoder.extract({polygon});
-        const auto batch = encoder.extract({other, rectangle, polygon});
+        const auto one = encoder.extract(polygon);
+        const auto before_batch = encoder.workStats();
+        const auto batch = encoder.extractAll({other, rectangle, polygon});
+        EXPECT_EQ(encoder.workStats().decoded_images - before_batch.decoded_images, 1U);
 
         ASSERT_EQ(one.size(), static_cast<size_t>(encoder.featureDim()));
         ASSERT_EQ(one.size(), 384U);
@@ -269,74 +270,15 @@ TEST(RoiSemanticTest, RealBackbonePolygonBatchOrderAndExactSearch)
         }
     }
 
-    RoiSearchConfig sc;
-    sc.model_batch_size = 4;
-    RoiSearch search(sc);
-    search.build(weights, {polygon, other}, root / "semantic.faiss");
-    const auto hits = search.search(polygon, 2);
-    ASSERT_EQ(hits.size(), 2U);
-    EXPECT_EQ(hits[0].roi_id, 2);
-    EXPECT_NEAR(hits[0].score, 1.0f, 1e-3);
-
-    std::error_code ec;
-    std::filesystem::remove_all(root, ec);
-}
-
-TEST(RoiSemanticTest, SharedLibraryCrossImageBatchAndNoRepeatedInference)
-{
-    const char *weights = std::getenv("ROI_DINO_WEIGHTS");
-    if (!weights)
-    {
-        GTEST_SKIP() << "Requires real DINOv3 S16/512, dynamic batch 1..4";
-    }
-    const auto root = std::filesystem::temp_directory_path() / "inferrt_roi_shared_test";
-    std::filesystem::create_directories(root);
-    std::vector<RoiSearchItem> items;
-    for (int i = 0; i < 4; ++i)
-    {
-        cv::Mat image(160, 200, CV_8UC3, cv::Scalar(30 + 20 * i, 70, 120));
-        cv::circle(image, {70, 70}, 15 + 5 * i, {200, 200, 200}, -1);
-        auto path = root / (std::to_string(i) + ".png");
-        cv::imwrite(path.string(), image);
-        items.push_back({100 + i, path, {20, 20, 140, 140}});
-    }
-
-    RoiSearchConfig config;
-    config.model_batch_size = 4;
-    RoiSearch library(config);
-    library.build(weights, items, root / "shared.faiss");
-    auto built = library.featureWorkStats();
-    ASSERT_TRUE(built.available);
-    EXPECT_EQ(built.decoded_images, 4U);
-    EXPECT_EQ(built.encoded_views, 4U);
-    EXPECT_EQ(built.forward_batches, 1U);
-
-    library.searchByRoiId(100, 2);
-    library.repeatSearch(3);
-
     RoiClusterConfig cc;
     cc.hdbscan.min_cluster_size     = 2;
     cc.hdbscan.min_samples          = 1;
     cc.hdbscan.allow_single_cluster = true;
     RoiCluster cluster(cc);
-    auto       result = cluster.cluster(weights, items, [](const RoiClusterProgress &p) {
+    auto       result = cluster.cluster(weights, {other, rectangle, polygon}, [](const RoiClusterProgress &p) {
         EXPECT_NE(p.stage, RoiClusterStage::Unknown);
     });
-    EXPECT_EQ(result.assignments.size(), items.size());
-
-    library.search(items[0], 2); // explicit new external-query path encodes only this ROI
-    EXPECT_EQ(library.featureWorkStats().encoded_views, built.encoded_views + 1);
-    EXPECT_EQ(library.featureWorkStats().decoded_images, built.decoded_images + 1);
-    EXPECT_EQ(library.featureWorkStats().forward_batches, built.forward_batches + 1);
-
-    // Re-open in the same object with an unusable weights path. Cached-vector operations
-    // must still succeed; a hidden attempt to construct a model would fail this test.
-    library.load(root / "deliberately_missing.wts", root / "shared.faiss");
-    EXPECT_FALSE(std::filesystem::exists(root / "deliberately_missing.wts"));
-    EXPECT_EQ(library.searchByRoiId(100, 2).size(), 2U);
-    EXPECT_EQ(library.repeatSearch(3).size(), 3U);
-    EXPECT_EQ(library.featureWorkStats().forward_batches, 0U);
-    EXPECT_EQ(library.featureWorkStats().decoded_images, 0U);
+    EXPECT_EQ(result.assignments.size(), 3U);
 
     std::filesystem::remove_all(root);
 }

@@ -19,9 +19,6 @@
 
 #include "Assert.h"
 
-#if INFERRT_HAS_CUDA
-#include <driver_types.h> // for cudaError
-#endif
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/util/Export.h>
 #include <iostream>
@@ -58,43 +55,6 @@ INFERRT_UTIL_API std::string FormatErrorMessage(const std::string_view &errname,
                                                 const std::string_view &msg);
 } // namespace detail
 
-#if INFERRT_HAS_CUDA
-// ============================================================================
-// CUDA 错误处理特化
-// ============================================================================
-
-/**
- * @brief 检查 CUDA 错误码是否表示成功
- * @param err CUDA 错误码
- * @return 如果错误码为 cudaSuccess 返回 true，否则返回 false
- */
-inline bool CheckSucceeded(cudaError_t err)
-{
-    return err == cudaSuccess;
-}
-
-/**
- * @brief 将 CUDA 错误码转换为 InferRT 统一状态码
- * @param err CUDA 错误码
- * @return 对应的 IRTStatus 状态码
- */
-INFERRT_UTIL_API IRTStatus TranslateError(cudaError_t err);
-
-/**
- * @brief 将 CUDA 错误码转换为字符串描述
- * @param err CUDA 错误码
- * @param perrdescr 可选的输出参数，用于接收详细错误描述指针
- * @return 返回错误名称字符串（如 "cudaErrorInvalidValue"）
- */
-INFERRT_UTIL_API const char *ToString(cudaError_t err, const char **perrdescr = nullptr);
-
-/**
- * @brief CUDA 错误预处理函数
- * @param err CUDA 错误码
- * @details 在错误检查之前调用，可用于清除 CUDA 错误状态等操作
- */
-INFERRT_UTIL_API void PreprocessError(cudaError_t err);
-#endif
 
 // ============================================================================
 // 默认错误处理实现（模板）

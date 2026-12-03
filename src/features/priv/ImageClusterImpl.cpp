@@ -5,7 +5,7 @@
 
 #include "ImageClusterImpl.hpp"
 
-#include "FeatureSearchCommon.hpp"
+#include "FeatureBatches.hpp"
 #include "ImageFeatureExtractor.hpp"
 
 #include <inferrt/core/Exception.hpp>
@@ -41,7 +41,7 @@ void reportProgress(const ImageClusterProgressCallback &callback, ImageClusterSt
 
 ImageClusterItem normalizeItem(const ImageClusterItem &item)
 {
-    return ImageClusterItem{item.image_id, priv::normalizeImageFilePath(item.image_path, "ImageCluster")};
+    return ImageClusterItem{item.image_id, normalizeImageFilePath(item.image_path, "ImageCluster")};
 }
 
 std::vector<ImageClusterItem> normalizeItems(const std::vector<ImageClusterItem> &items)
@@ -145,7 +145,7 @@ class ClusterFeatureExtractor
 public:
     ClusterFeatureExtractor(const ImageClusterConfig &config, const fs::path &weights_file)
         : config_(config)
-        , image_extractor_(config.model_name, config.feature_name, weights_file, ImageSearchConfig(config))
+        , image_extractor_(config, weights_file)
     {
         if (!config_.use_pca)
         {
@@ -233,7 +233,7 @@ public:
         for (size_t b = 0; b < count; ++b)
         {
             auto sample = layout_ == Layout::Nchw ? extractPcaNchwSample(tensor, b) : extractPcaRowsSample(tensor, b);
-            priv::normalizeFeature(sample, config_.norm);
+            normalizeFeature(sample, config_.norm);
             features.insert(features.end(), sample.begin(), sample.end());
         }
         return features;
@@ -350,7 +350,7 @@ ImageCluster::Impl::Impl(ImageClusterConfig config)
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "ImageCluster PCA dim must be positive when PCA is enabled");
     }
-    priv::validateFeatureSearchConfig(config_, "ImageCluster");
+    validateFeatureExtractionConfig(config_, "ImageCluster");
 }
 
 ImageCluster::Impl::~Impl() = default;
@@ -371,11 +371,11 @@ ImageClusterResult ImageCluster::Impl::cluster(const fs::path &weights_file, con
     features.reserve(irt::checkedSizeMul(normalized_items.size(), static_cast<size_t>(feature_dim_),
                                          "ImageCluster feature elements"));
     reportProgress(progress_callback, ImageClusterStage::ExtractingFeatures, 0, 0, 0, 0, image_paths.size());
-    priv::processFeatureBatches(
+    internal::processFeatureBatches(
         image_paths.size(), extractor.maxBatchSize(), feature_dim_,
         [&](size_t begin, size_t count) { return extractor.extractBatch(image_paths, begin, count); },
         [&](size_t, size_t, const std::vector<float> &batch) { features.insert(features.end(), batch.begin(), batch.end()); },
-        [&](const priv::FeatureBatchProgress &progress)
+        [&](const internal::FeatureBatchProgress &progress)
         {
             reportProgress(progress_callback, ImageClusterStage::ExtractingFeatures, progress.batch_index,
                            progress.batch_begin, progress.batch_count, progress.processed_count, progress.total_count);

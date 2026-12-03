@@ -1,6 +1,6 @@
 name: InferRT CI
 
-on:
+"on":
   push:
     branches: [main, master, "feature/**", "fix/**"]
   pull_request:
@@ -208,7 +208,7 @@ jobs:
       - name: Test build and release contracts
         run: |
           mkdir -p "$GITHUB_WORKSPACE/artifacts/tools"
-          python -m pytest tests/tools -v --tb=short \
+          python -m pytest tests/tools --ignore=tests/tools/test_dll_dependency_closure.py -v --tb=short \
             --junitxml=artifacts/tools/pytest.xml
 
       - name: Validate tool test report
@@ -218,23 +218,14 @@ jobs:
             --report "$GITHUB_WORKSPACE/artifacts/tools/pytest.xml" \
             --min-executed 1 \
             --allow-skip-regex "symbolic links are unavailable" \
+            --allow-skip-regex "^The configured (dependency defaults are|(Faiss|TensorRT|Python) default is) Windows-specific$" \
             --json "$GITHUB_WORKSPACE/artifacts/tools/pytest-summary.json"
 
       - name: Run source quality gates
         run: python tools/quality_gates.py --json quality-gates.json
 
       - name: Configure sanitized core-only Release
-        run: >
-          cmake -S . -B build/sanitizer
-          -DCMAKE_BUILD_TYPE=Release
-          -DINFERRT_ENABLE_SANITIZER=ON
-          -DINFERRT_ENABLE_CUDA=OFF
-          -DINFERRT_BUILD_TENSORRT=OFF
-          -DINFERRT_BUILD_PYTHON=OFF
-          -DINFERRT_BUILD_SAMPLES=OFF
-          -DINFERRT_BUILD_BENCHMARK=OFF
-          -DINFERRT_BUILD_ONNX=OFF
-          -DINFERRT_BUILD_OPENVINO=OFF
+        run: cmake --preset core-only -B build/sanitizer -DINFERRT_ENABLE_SANITIZER=ON
 
       - name: Build sanitized core-only Release
         run: cmake --build build/sanitizer --config Release --parallel
@@ -340,6 +331,12 @@ jobs:
           --install-dir artifacts/release-gate/install
           --strict
 
+      - name: Check Windows CMake configuration and installed DLL imports
+        env:
+          INFERRT_PE_BIN_DIR: artifacts/release-gate/install/bin
+        run: |
+          & $env:INFERRT_PYTHON_EXE -m pytest tests/tools/test_dll_dependency_closure.py tests/tools/test_cmake_metadata.py -q --junitxml=artifacts/release-gate/windows-package-contracts.xml
+
       - name: Run full Release CTest
         shell: pwsh
         run: |
@@ -356,7 +353,9 @@ jobs:
             --require-case inferrt_test_cvcuda `
             --require-case inferrt_test_model `
             --require-case inferrt_test_engine `
+            --require-case inferrt_test_vision `
             --require-case inferrt_test_features `
+            --require-case inferrt_test_search `
             --require-case inferrt_python_api `
             --require-case inferrt_package_relocation `
             --json "$env:GITHUB_WORKSPACE\artifacts\release-gate\ctest-summary.json"

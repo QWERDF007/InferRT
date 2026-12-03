@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -395,13 +396,9 @@ def test_yolov8_seg_tensorrt_matches_ultralytics_forward(
     )
     inferrt_outputs = _run_inferrt_yolo_seg(irt_module, weights_path=weights_path, input_tensor=input_tensor)
 
-    manifest_path = weights_path.with_suffix(".manifest.yaml")
+    manifest_path = weights_path.with_suffix(".manifest.json")
     assert manifest_path.is_file(), f"YOLOv8-Seg engine manifest missing: {manifest_path}"
-    manifest_version = next(
-        (line.split(":", 1)[1].strip() for line in manifest_path.read_text(encoding="utf-8").splitlines()
-         if line.startswith("version:")),
-        "",
-    )
+    manifest_version = json.loads(manifest_path.read_text(encoding="utf-8"))["version"]
     assert manifest_version == YOLO_CACHE_VERSION, (
         "YOLOv8-Seg engine cache contract is stale: "
         f"expected {YOLO_CACHE_VERSION}, got {manifest_version or '<missing>'}"

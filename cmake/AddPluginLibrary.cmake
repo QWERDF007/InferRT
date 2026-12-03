@@ -78,16 +78,6 @@ function(add_plugin_library PLUGIN_NAME)
     )
 
 
-    # 添加接口头文件，链接目标后可以include, 无需另外包含头文件目录
-    set(PLUGIN_HEADER "${PROJECT_NAME_LOWER}_${PLUGIN_NAME}_header")
-    add_library(${PLUGIN_HEADER} INTERFACE)
-    target_include_directories(${PLUGIN_HEADER}
-        INTERFACE 
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
-            $<INSTALL_INTERFACE:include>
-    )
-
     # DIRECTORY path/to/dir 会安装 dir 目录本身及其内容
     # DIRECTORY path/to/dir/ - 只安装 dir 目录的内容（不包含 dir 本身）
     install(

@@ -366,34 +366,30 @@ TEST(EngineConfigTest, ValidatesFeatureOnlyOutputContract)
     EXPECT_THROW(config.validate(), irt::Exception);
 }
 
-TEST(EngineConfigTest, LoadsYamlRelativeToItsDirectory)
+TEST(EngineConfigTest, LoadsJsonRelativeToItsDirectory)
 {
     const auto directory = std::filesystem::temp_directory_path() / "inferrt_engine_config_test";
     std::filesystem::create_directories(directory);
-    const auto config_path = directory / "engine.yaml";
+    const auto config_path = directory / "engine.json";
 
     {
         std::ofstream output(config_path);
-        output << "model:\n"
-                  "  name: resnet18\n"
-                  "  engine: models/resnet18.engine\n"
-                  "  runtime: tensorrt:0\n"
-                  "input:\n"
-                  "  width: 224\n"
-                  "  height: 224\n"
-                  "batch:\n"
-                  "  min: 1\n"
-                  "  opt: 2\n"
-                  "  max: 4\n"
-                  "  max_wait_us: 2500\n"
-                  "runtime:\n"
-                  "  execution_slots: 2\n"
-                  "  queue_capacity: 32\n"
-                  "  queue_policy: drop_oldest\n";
+        output << R"({
+          "model": {"name":"resnet18","engine":"models/resnet18.engine","runtime":"tensorrt:0","output_tensors":["reg","cls"],"feature_tensors":["block.1","block.2"],"feature_only":true},
+          "input": {"width":224,"height":224},
+          "batch": {"min":1,"opt":2,"max":4,"max_wait_us":2500},
+          "runtime": {"execution_slots":2,"queue_capacity":32,"queue_policy":"drop_oldest","static_batch_policy":"reject","preferred_batch_sizes":[2,4],"device_ids":[0,1]}
+        })";
     }
 
     const auto config = irt::engine::EngineConfig::load(config_path);
     EXPECT_EQ(config.engine_file, directory / "models/resnet18.engine");
+    EXPECT_TRUE(config.feature_only);
+    EXPECT_EQ(config.output_tensor_names, (std::vector<std::string>{"reg", "cls"}));
+    EXPECT_EQ(config.feature_tensor_names, (std::vector<std::string>{"block.1", "block.2"}));
+    EXPECT_EQ(config.device_ids, (std::vector<int>{0, 1}));
+    EXPECT_EQ(config.preferred_batch_sizes, (std::vector<int>{2, 4}));
+    EXPECT_EQ(config.static_batch_policy, irt::engine::StaticBatchPolicy::Reject);
     EXPECT_EQ(config.max_wait, std::chrono::microseconds(2500));
     EXPECT_EQ(config.execution_slots, 2U);
     EXPECT_EQ(config.queue_capacity, 32U);
@@ -403,44 +399,19 @@ TEST(EngineConfigTest, LoadsYamlRelativeToItsDirectory)
     std::filesystem::remove(directory);
 }
 
-TEST(EngineConfigTest, LoadsCompletePreprocessSpecFromYaml)
+TEST(EngineConfigTest, LoadsCompletePreprocessSpecFromJson)
 {
     const auto directory   = std::filesystem::temp_directory_path() / "inferrt_engine_preprocess_config_test";
-    const auto config_path = directory / "engine.yaml";
+    const auto config_path = directory / "engine.json";
     std::filesystem::create_directories(directory);
     {
         std::ofstream output(config_path);
-        output << "model:\n"
-                  "  name: gray_model\n"
-                  "  engine: gray.engine\n"
-                  "  runtime: tensorrt:1\n"
-                  "input:\n"
-                  "  width: 320\n"
-                  "  height: 192\n"
-                  "  channels: 1\n"
-                  "preprocess:\n"
-                  "  backend: cuda\n"
-                  "  src_color: gray\n"
-                  "  dst_color: gray\n"
-                  "  interpolation: nearest\n"
-                  "  padding_mode: center_crop\n"
-                  "  padding_alignment: top_left\n"
-                  "  source_channels: 1\n"
-                  "  source_width: 640\n"
-                  "  source_height: 480\n"
-                  "  pad_value: 7.5\n"
-                  "  pad_after_normalize: false\n"
-                  "  scale: 0.5\n"
-                  "  normalize:\n"
-                  "    mean: [1.0]\n"
-                  "    stddev: [2.0]\n"
-                  "  output:\n"
-                  "    layout: nchw\n"
-                  "    dtype: f32\n"
-                  "batch:\n"
-                  "  min: 1\n"
-                  "  opt: 1\n"
-                  "  max: 1\n";
+        output << R"({
+          "model": {"name":"gray_model","engine":"gray.engine","runtime":"tensorrt:1"},
+          "input": {"width":320,"height":192,"channels":1},
+          "preprocess": {"backend":"cuda","src_color":"gray","dst_color":"gray","interpolation":"nearest","padding_mode":"center_crop","padding_alignment":"top_left","source_channels":1,"source_width":640,"source_height":480,"pad_value":7.5,"pad_after_normalize":false,"scale":0.5,"normalize":{"mean":[1],"stddev":[2]},"output":{"layout":"nchw","dtype":"f32"}},
+          "batch": {"min":1,"opt":1,"max":1}
+        })";
     }
 
     const auto config = irt::engine::EngineConfig::load(config_path);
@@ -472,26 +443,32 @@ TEST(EngineConfigTest, LoadsCompletePreprocessSpecFromYaml)
 TEST(EngineConfigTest, RejectsConflictingLegacyLetterboxFlag)
 {
     const auto directory   = std::filesystem::temp_directory_path() / "inferrt_engine_preprocess_conflict_test";
-    const auto config_path = directory / "engine.yaml";
+    const auto config_path = directory / "engine.json";
     std::filesystem::create_directories(directory);
     {
         std::ofstream output(config_path);
-        output << "model:\n"
-                  "  name: resnet18\n"
-                  "  engine: resnet18.engine\n"
-                  "input:\n"
-                  "  width: 224\n"
-                  "  height: 224\n"
-                  "preprocess:\n"
-                  "  padding_mode: center_crop\n"
-                  "  letterbox: true\n"
-                  "batch:\n"
-                  "  min: 1\n";
+        output << R"({
+          "model": {"name":"resnet18","engine":"resnet18.engine"},
+          "input": {"width":224,"height":224},
+          "preprocess": {"padding_mode":"center_crop","letterbox":true},
+          "batch": {"min":1}
+        })";
     }
 
     EXPECT_THROW(irt::engine::EngineConfig::load(config_path), irt::Exception);
     std::filesystem::remove(config_path);
     std::filesystem::remove(directory);
+}
+
+TEST(EngineConfigTest, RequiresJsonSyntax)
+{
+    const auto path = std::filesystem::temp_directory_path() / "inferrt_engine_non_json.json";
+    {
+        std::ofstream output(path);
+        output << "model: {name: resnet18, engine: model.engine}\ninput: {width: 224, height: 224}\nbatch: {min: 1}\n";
+    }
+    EXPECT_THROW(irt::engine::EngineConfig::load(path), irt::Exception);
+    std::filesystem::remove(path);
 }
 
 TEST(BuiltinOperatorTest, CopiesNonContinuousImageByRows)

@@ -195,19 +195,6 @@ uint64_t dinoFileSize(const std::filesystem::path &path)
     return static_cast<uint64_t>(size);
 }
 
-std::string dinoReadTextFile(const std::filesystem::path &path)
-{
-    std::ifstream stream(path, std::ios::binary);
-    if (!stream)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to open file: %s", path.string().c_str());
-    }
-    std::ostringstream buffer;
-    buffer << stream.rdbuf();
-    return buffer.str();
-}
-
-
 DinoNpyWriter::DinoNpyWriter(const std::filesystem::path &path, const std::string &descr, const size_t element_bytes)
     : path_(path)
     , descr_(descr)

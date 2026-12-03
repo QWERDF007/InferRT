@@ -2,20 +2,14 @@
 
 include(CMakeFindDependencyMacro)
 
-list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}")
-
+set(INFERRT_ENABLE_OPENCV "@INFERRT_ENABLE_OPENCV@")
 set(INFERRT_ENABLE_CUDA "@INFERRT_ENABLE_CUDA@")
+set(INFERRT_BUILD_SEARCH "@INFERRT_BUILD_SEARCH@")
 set(INFERRT_BUILD_TENSORRT "@INFERRT_BUILD_TENSORRT@")
 set(INFERRT_BUILD_ONNX "@INFERRT_BUILD_ONNX@")
 set(INFERRT_BUILD_OPENVINO "@INFERRT_BUILD_OPENVINO@")
 
-set(_inferrt_available_components core util ops)
-if(INFERRT_ENABLE_CUDA)
-    list(APPEND _inferrt_available_components cvcuda)
-    if(INFERRT_BUILD_TENSORRT)
-        list(APPEND _inferrt_available_components model engine features)
-    endif()
-endif()
+set(_inferrt_available_components "@_INFERRT_PACKAGE_COMPONENTS@")
 
 set(_inferrt_requested_components ${InferRT_FIND_COMPONENTS})
 if(NOT _inferrt_requested_components)
@@ -36,6 +30,8 @@ foreach(_inferrt_requested_component IN LISTS _inferrt_requested_components)
         list(APPEND _inferrt_load_components core)
     elseif(_inferrt_requested_component STREQUAL util)
         list(APPEND _inferrt_load_components core util)
+    elseif(_inferrt_requested_component STREQUAL vision)
+        list(APPEND _inferrt_load_components core vision)
     elseif(_inferrt_requested_component STREQUAL ops)
         list(APPEND _inferrt_load_components core ops)
     elseif(_inferrt_requested_component STREQUAL cvcuda)
@@ -43,9 +39,11 @@ foreach(_inferrt_requested_component IN LISTS _inferrt_requested_components)
     elseif(_inferrt_requested_component STREQUAL model)
         list(APPEND _inferrt_load_components core util model)
     elseif(_inferrt_requested_component STREQUAL engine)
-        list(APPEND _inferrt_load_components core util model engine)
+        list(APPEND _inferrt_load_components core util cvcuda model engine)
     elseif(_inferrt_requested_component STREQUAL features)
-        list(APPEND _inferrt_load_components core util ops model features)
+        list(APPEND _inferrt_load_components core util ops cvcuda model features)
+    elseif(_inferrt_requested_component STREQUAL search)
+        list(APPEND _inferrt_load_components core util ops cvcuda model features search)
     endif()
 endforeach()
 list(REMOVE_DUPLICATES _inferrt_load_components)
@@ -53,14 +51,13 @@ list(REMOVE_DUPLICATES _inferrt_load_components)
 set(_inferrt_need_cuda OFF)
 set(_inferrt_need_opencv OFF)
 foreach(_inferrt_component IN LISTS _inferrt_load_components)
-    if(_inferrt_component STREQUAL util
-       OR _inferrt_component STREQUAL cvcuda
+    if(_inferrt_component STREQUAL cvcuda
        OR _inferrt_component STREQUAL model
        OR _inferrt_component STREQUAL engine
        OR _inferrt_component STREQUAL features)
         set(_inferrt_need_cuda ON)
     endif()
-    if(_inferrt_component STREQUAL cvcuda
+    if(_inferrt_component STREQUAL vision OR _inferrt_component STREQUAL cvcuda
        OR _inferrt_component STREQUAL model
        OR _inferrt_component STREQUAL engine
        OR _inferrt_component STREQUAL features)
@@ -68,7 +65,7 @@ foreach(_inferrt_component IN LISTS _inferrt_load_components)
     endif()
 endforeach()
 
-if(_inferrt_need_cuda)
+if(INFERRT_ENABLE_CUDA AND _inferrt_need_cuda)
     find_dependency(CUDAToolkit)
 endif()
 

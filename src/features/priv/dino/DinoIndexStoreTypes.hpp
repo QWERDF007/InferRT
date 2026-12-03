@@ -16,7 +16,7 @@ namespace irt::features::priv {
 /** @brief 视图表中一行的解码结果。 */
 struct DinoIndexView
 {
-    int        image_index{-1};  ///< 该视图所属图像在 index.yaml images 中的下标。
+    int        image_index{-1};  ///< 该视图所属图像在 index.json images 中的下标。
     DinoRect   source_rect{};    ///< canonical 空间源区域。
     DinoAffine canonical_to_input{}; ///< canonical px -> 模型输入 px。
     DinoAffine input_to_canonical{}; ///< 模型输入 px -> canonical px。

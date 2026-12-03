@@ -3,7 +3,7 @@
 #include "saturate.cuh"
 
 #include <inferrt/core/Exception.hpp>
-#include <inferrt/util/CheckError.hpp>
+#include <inferrt/util/CudaCheckError.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <cfloat>

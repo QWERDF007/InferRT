@@ -23,11 +23,12 @@ PUBLIC_ROOTS = (
     Path("src/engine/include"),
     Path("src/cvcuda/include"),
     Path("src/features/include"),
+    Path("src/vision/include"),
+    Path("src/search/include"),
     Path("src/ops/include"),
     Path("src/util/include"),
 )
 PUBLIC_SUFFIXES = {".h", ".hh", ".hpp", ".hxx"}
-SOURCE_SUFFIXES = {".cmake", ".txt", ".yml", ".yaml"}
 CUDA_SUFFIXES = {".cu", ".cpp", ".cxx", ".cc"}
 GENERATED_ARTIFACT_NAMES = {"CMakeCache.txt", "cmake_install.cmake", "install_manifest.txt"}
 GENERATED_ARTIFACT_SUFFIXES = {
@@ -78,7 +79,7 @@ def _cmake_without_comments(path: Path) -> str:
 def scan_public_headers(root: Path) -> list[Finding]:
     findings: list[Finding] = []
     forbidden = re.compile(r"(?:NvInfer\.h|nvinfer1::|\bpriv::|::priv\b|/priv/|\\priv\\)")
-    shape_matcher_public_root = root / "src/features/include/inferrt/features"
+    shape_matcher_public_root = root / "src/vision/include/inferrt/vision"
     for relative_root in PUBLIC_ROOTS:
         directory = root / relative_root
         if not directory.is_dir():

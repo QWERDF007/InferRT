@@ -5,7 +5,7 @@
  * @brief 图像级检索与 ROI 检索共用的模型特征抽取器。
  */
 
-#include "FeatureSearchCommon.hpp"
+#include <inferrt/features/FeatureConfig.hpp>
 #include "ModelShapeAdapter.hpp"
 
 #include <NvInfer.h>
@@ -49,13 +49,11 @@ class ImageFeatureExtractor
 public:
     /**
      * @brief 创建特征抽取器并构建或加载模型。
-     * @param model_name 内置模型名称。
-     * @param feature_name 中间特征张量名称。
      * @param weights_file 权重、engine 或图模型文件路径。
-     * @param config 检索配置。
+     * @param config 模型、输出特征与预处理配置。
      */
-    ImageFeatureExtractor(std::string model_name, std::string feature_name, const std::filesystem::path &weights_file,
-                          ImageSearchConfig config, bool use_preprocess_input_shape = false);
+    ImageFeatureExtractor(FeatureExtractionConfig config, const std::filesystem::path &weights_file,
+                          bool use_preprocess_input_shape = false);
 
     /**
      * @brief 析构抽取器，先释放模型再释放 CUDA 缓冲区。
@@ -153,10 +151,7 @@ private:
                                       size_t count);
     nvinfer1::Dims    setRuntimeBatchSize(size_t batch_size);
 
-    std::string model_name_;   ///< 模型名称。
-    std::string feature_name_; ///< 输出特征张量名称。
-
-    ImageSearchConfig config_{}; ///< 检索配置。
+    FeatureExtractionConfig config_{};
     irt::PreprocessSpec preprocess_spec_{}; ///< 模型输入解析后的唯一预处理规格。
 
     std::unique_ptr<irt::model::IModel> model_; ///< 推理模型。

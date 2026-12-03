@@ -2,30 +2,18 @@ include("${CMAKE_CURRENT_LIST_DIR}/ConfigDependencyDefaults.cmake")
 
 set(Faiss_VERSION "1.7.4" CACHE STRING "Faiss version")
 
-# Prefer a native Faiss package when one is available.  Different Faiss
-# distributions use different package/target spellings, so normalize them to
-# the target name exported by InferRT before falling back to root discovery.
+# Only build targets consume Faiss; the installed SDK owns its runtime dependency.
+add_library(inferrt_faiss_internal INTERFACE)
 find_package(Faiss CONFIG QUIET)
 find_package(faiss CONFIG QUIET)
-
-if(NOT TARGET Faiss::faiss)
-    if(TARGET faiss::faiss)
-        add_library(Faiss::faiss ALIAS faiss::faiss)
-    elseif(TARGET faiss)
-        add_library(Faiss::faiss ALIAS faiss)
+foreach(_faiss_target IN ITEMS Faiss::faiss faiss::faiss faiss)
+    if(TARGET ${_faiss_target})
+        target_link_libraries(inferrt_faiss_internal INTERFACE ${_faiss_target})
+        set(Faiss_LIBS ${_faiss_target})
+        set(Faiss_FOUND TRUE)
+        return()
     endif()
-endif()
-
-if(TARGET Faiss::faiss)
-    get_target_property(_faiss_interface_includes Faiss::faiss INTERFACE_INCLUDE_DIRECTORIES)
-    if(_faiss_interface_includes AND NOT Faiss_INCLUDE_DIRS)
-        set(Faiss_INCLUDE_DIRS "${_faiss_interface_includes}")
-    endif()
-    set(Faiss_LIBS Faiss::faiss)
-    set(Faiss_FOUND TRUE)
-    unset(_faiss_interface_includes)
-    return()
-endif()
+endforeach()
 
 inferrt_dependency_resolve_path(
     _faiss_resolved_root _faiss_resolved_origin faiss
@@ -44,7 +32,6 @@ endif()
 if(DEFINED Faiss_HOME)
     set(Faiss_LIBRARY_DIR "${Faiss_HOME}/lib")
     set(Faiss_INCLUDE_DIRS "${Faiss_HOME}/include")
-    set(Faiss_BIN_DIR "${Faiss_HOME}/bin")
 endif()
 
 inferrt_dependency_resolve_path(
@@ -93,61 +80,11 @@ elseif(Faiss_LIB_DEBUG)
     list(APPEND Faiss_LIBS ${Faiss_LIB_DEBUG} ${Faiss_DEPENDENCY_LIBS})
 endif()
 
-# Export a relocatable dependency target instead of embedding the build
-# machine's absolute library paths in InferRTTargets.cmake.
-if(NOT TARGET Faiss::faiss)
-    if(WIN32)
-        add_library(Faiss::faiss SHARED IMPORTED GLOBAL)
-    else()
-        add_library(Faiss::faiss UNKNOWN IMPORTED GLOBAL)
-    endif()
-    if(Faiss_LIB_RELEASE)
-        if(WIN32)
-            set_target_properties(Faiss::faiss PROPERTIES
-                IMPORTED_LOCATION_RELEASE "${Faiss_BIN_DIR}/faiss.dll"
-                IMPORTED_IMPLIB_RELEASE "${Faiss_LIB_RELEASE}"
-                IMPORTED_LOCATION_RELWITHDEBINFO "${Faiss_BIN_DIR}/faiss.dll"
-                IMPORTED_IMPLIB_RELWITHDEBINFO "${Faiss_LIB_RELEASE}"
-                IMPORTED_LOCATION_MINSIZEREL "${Faiss_BIN_DIR}/faiss.dll"
-                IMPORTED_IMPLIB_MINSIZEREL "${Faiss_LIB_RELEASE}")
-        else()
-            set_target_properties(Faiss::faiss PROPERTIES
-                IMPORTED_LOCATION_RELEASE "${Faiss_LIB_RELEASE}"
-                IMPORTED_LOCATION_RELWITHDEBINFO "${Faiss_LIB_RELEASE}"
-                IMPORTED_LOCATION_MINSIZEREL "${Faiss_LIB_RELEASE}")
-        endif()
-        set_property(TARGET Faiss::faiss APPEND PROPERTY IMPORTED_CONFIGURATIONS
-                     RELEASE RELWITHDEBINFO MINSIZEREL)
-    endif()
-    if(Faiss_LIB_DEBUG)
-        if(WIN32)
-            set_target_properties(Faiss::faiss PROPERTIES
-                IMPORTED_LOCATION_DEBUG "${Faiss_BIN_DIR}/faissd.dll"
-                IMPORTED_IMPLIB_DEBUG "${Faiss_LIB_DEBUG}")
-        else()
-            set_target_properties(Faiss::faiss PROPERTIES
-                IMPORTED_LOCATION_DEBUG "${Faiss_LIB_DEBUG}")
-        endif()
-        set_property(TARGET Faiss::faiss APPEND PROPERTY IMPORTED_CONFIGURATIONS DEBUG)
-    endif()
-    if(Faiss_LIB_RELEASE AND NOT Faiss_LIB_DEBUG)
-        set_target_properties(Faiss::faiss PROPERTIES MAP_IMPORTED_CONFIG_DEBUG RELEASE)
-    elseif(Faiss_LIB_DEBUG AND NOT Faiss_LIB_RELEASE)
-        set_target_properties(Faiss::faiss PROPERTIES
-            MAP_IMPORTED_CONFIG_RELEASE DEBUG
-            MAP_IMPORTED_CONFIG_RELWITHDEBINFO DEBUG
-            MAP_IMPORTED_CONFIG_MINSIZEREL DEBUG)
-    endif()
-    if(Faiss_INCLUDE_DIRS)
-        set_target_properties(Faiss::faiss PROPERTIES
-            INTERFACE_INCLUDE_DIRECTORIES "${Faiss_INCLUDE_DIRS}")
-    endif()
-endif()
 if(NOT Faiss_LIBS OR NOT Faiss_INCLUDE_DIRS)
-    set(Faiss_FOUND FALSE)
     message(FATAL_ERROR
-            "Faiss is required by InferRT::features but was not found. "
+            "Faiss is required by InferRT::search but was not found. "
             "Install Faiss and add its prefix to CMAKE_PREFIX_PATH, or set Faiss_HOME.")
-else()
-    set(Faiss_FOUND TRUE)
 endif()
+target_include_directories(inferrt_faiss_internal SYSTEM INTERFACE "${Faiss_INCLUDE_DIRS}")
+target_link_libraries(inferrt_faiss_internal INTERFACE ${Faiss_LIBS})
+set(Faiss_FOUND TRUE)

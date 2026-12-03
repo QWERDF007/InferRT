@@ -1,7 +1,7 @@
 #include "OpNMSImpl.hpp"
 
 #include <inferrt/core/Tensor.hpp>
-#include <inferrt/util/CheckError.hpp>
+#include <inferrt/util/CudaCheckError.hpp>
 
 #include <cstdint>
 #include <limits>

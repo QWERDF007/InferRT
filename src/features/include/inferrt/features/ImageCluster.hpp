@@ -6,7 +6,7 @@
  */
 
 #include <inferrt/features/Export.h>
-#include <inferrt/features/ImageSearch.hpp>
+#include <inferrt/features/FeatureConfig.hpp>
 #include <inferrt/ops/HDBSCAN.hpp>
 
 #include <cstddef>
@@ -20,10 +20,10 @@
 namespace irt::features {
 
 /// 默认图像聚类模型名称。
-inline constexpr const char *kDefaultImageClusterModelName = kDefaultImageSearchModelName;
+inline constexpr const char *kDefaultImageClusterModelName = kDefaultFeatureModelName;
 
 /// 默认图像聚类特征层名称。
-inline constexpr const char *kDefaultImageClusterFeatureName = kDefaultImageSearchFeatureName;
+inline constexpr const char *kDefaultImageClusterFeatureName = kDefaultFeatureLayerName;
 
 /**
  * @brief 图像聚类输入条目。
@@ -92,10 +92,9 @@ using ImageClusterProgressCallback = std::function<void(const ImageClusterProgre
 /**
  * @brief 图像聚类配置。
  *
- * 继承 ``ImageSearchConfig`` 中的模型、预处理、归一化和推理批量配置；聚类不使用 Faiss，
- * 但保留基类字段以便复用既有设置读取逻辑。
+ * 提取图像特征后使用 HDBSCAN 聚类。
  */
-struct ImageClusterConfig : public ImageSearchConfig
+struct ImageClusterConfig : public FeatureExtractionConfig
 {
     ImageClusterConfig()
     {

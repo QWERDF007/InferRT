@@ -1,4 +1,4 @@
-"""Copy InferRT runtime files and YAML dependencies into the install bin directory."""
+"""Copy InferRT runtime files and dependencies from the JSON manifest into the install bin directory."""
 
 from __future__ import annotations
 
@@ -57,7 +57,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", "-Config", default="Release")
     parser.add_argument("--install-dir", "-InstallDir", default="")
     parser.add_argument("--install-bin-dir", "-InstallBinDir", default="")
-    parser.add_argument("--dependencies", default="tools/dependencies.yaml")
+    parser.add_argument("--dependencies", default="tools/dependencies.json")
     parser.add_argument("--skip-dependencies", action="store_true")
     parser.add_argument(
         "--strict",
@@ -150,7 +150,7 @@ def project_runtime_files(build_dir: Path, config: str, strict: bool = False) ->
 
 
 def dependency_files(build_dir: Path, dependency_file: Path, config: str, strict: bool = False) -> list[Path]:
-    """按 YAML 清单收集第三方运行时依赖文件。
+    """按 JSON 清单收集第三方运行时依赖文件。
 
     Args:
         build_dir: CMake 构建目录。

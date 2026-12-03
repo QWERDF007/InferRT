@@ -1,7 +1,3 @@
-add_subdirectory(shape_template_matching)
 add_subdirectory(dino_pca_visualize)
 add_subdirectory(feature_extract)
-add_subdirectory(image_search)
-add_subdirectory(roi_search)
-add_subdirectory(benchmark_roi_search)
 add_subdirectory(dino_region_search)

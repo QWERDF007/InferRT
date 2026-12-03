@@ -4,6 +4,9 @@
 #include <gtest/gtest.h>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/util/CheckError.hpp>
+#ifdef INFERRT_UTIL_TEST_HAS_CUDA
+#include <inferrt/util/CudaCheckError.hpp>
+#endif
 #include <inferrt/util/FileManifest.hpp>
 #include <inferrt/util/Path.hpp>
 
@@ -151,16 +154,16 @@ TEST(PathUtilTest, FallsBackToCurrentWorkingDirectoryWhenNoMarkerExists)
 }
 
 /**
- * @brief FileManifest 应以 YAML map 写入，并能通过统一 API 读回和匹配字段。
+ * @brief FileManifest 应以 JSON 对象写入，并能通过统一 API 读回和匹配字段。
  */
-TEST(FileManifestUtilTest, WritesLoadsAndMatchesYamlManifest)
+TEST(FileManifestUtilTest, WritesLoadsAndMatchesJsonManifest)
 {
     TempDir temp;
     const fs::path data_path     = temp.path() / "index.faiss";
     const fs::path manifest_path = irt::util::manifestPathForDataFile(data_path);
-    EXPECT_EQ(manifest_path.filename().generic_string(), "index.manifest.yaml");
+    EXPECT_EQ(manifest_path.filename().generic_string(), "index.manifest.json");
 
-    irt::util::writeYamlManifest(manifest_path,
+    irt::util::writeJsonManifest(manifest_path,
                                  {{"version", "1"},
                                   {"kind", "image_search"},
                                   {"index_file", "F:/data/index.faiss"},
@@ -171,10 +174,10 @@ TEST(FileManifestUtilTest, WritesLoadsAndMatchesYamlManifest)
     std::ifstream input(manifest_path);
     ASSERT_TRUE(input);
     const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    EXPECT_NE(text.find("version:"), std::string::npos);
+    EXPECT_NE(text.find("\"version\""), std::string::npos);
     EXPECT_EQ(text.find("version=1"), std::string::npos);
 
-    const auto manifest = irt::util::loadYamlManifest(manifest_path);
+    const auto manifest = irt::util::loadJsonManifest(manifest_path);
     EXPECT_EQ(irt::util::manifestValue(manifest, "kind"), "image_search");
     EXPECT_TRUE(irt::util::manifestHasValue(manifest, "image.0"));
     EXPECT_TRUE(irt::util::manifestValueEquals(manifest, "feature", "x_norm_patchtokens"));
@@ -185,10 +188,10 @@ TEST(FileManifestUtilTest, WritesLoadsAndMatchesYamlManifest)
 /**
  * @brief 缺失的 manifest 文件应返回空 map，便于调用方按“无可用缓存”处理。
  */
-TEST(FileManifestUtilTest, MissingYamlManifestReturnsEmptyMap)
+TEST(FileManifestUtilTest, MissingJsonManifestReturnsEmptyMap)
 {
     TempDir temp;
-    const auto manifest = irt::util::loadYamlManifest(temp.path() / "missing.manifest.yaml");
+    const auto manifest = irt::util::loadJsonManifest(temp.path() / "missing.manifest.json");
 
     EXPECT_TRUE(manifest.empty());
     EXPECT_FALSE(irt::util::manifestHasValue(manifest, "kind"));
@@ -235,7 +238,7 @@ TEST(CheckErrorUtilTest, FormatErrorMessageCombinesParts)
     EXPECT_NE(text.find("allocation failed"), std::string::npos);
 }
 
-#ifdef INFERRT_ENABLE_CUDA
+#ifdef INFERRT_UTIL_TEST_HAS_CUDA
 /**
  * @brief CUDA 错误码应映射为预期的 InferRT 状态码。
  */

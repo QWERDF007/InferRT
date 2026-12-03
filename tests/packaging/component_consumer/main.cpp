@@ -16,8 +16,11 @@
 #elif defined(INFERRT_COMPONENT_engine)
 #    include <inferrt/engine/EngineConfig.hpp>
 #elif defined(INFERRT_COMPONENT_features)
-#    include <inferrt/features/ImageSearch.hpp>
-#    include <inferrt/features/ShapeTemplateMatcher.hpp>
+#    include <inferrt/features/DinoRegionSearch.hpp>
+#elif defined(INFERRT_COMPONENT_search)
+#    include <inferrt/search/ImageSearch.hpp>
+#elif defined(INFERRT_COMPONENT_vision)
+#    include <inferrt/vision/ShapeTemplateMatcher.hpp>
 #else
 #    error "Unsupported InferRT component consumer"
 #endif
@@ -49,12 +52,13 @@ int main()
     config.validate();
     return 0;
 #elif defined(INFERRT_COMPONENT_features)
-    irt::features::ImageSearchConfig config;
-    if (config.model_name.empty())
-    {
-        return 1;
-    }
-    const auto matcher = irt::features::createShapeTemplateMatcher();
+    irt::features::DinoRegionSearch::releaseRuntime();
+    return 0;
+#elif defined(INFERRT_COMPONENT_search)
+    irt::search::ImageSearch search;
+    return search.isReady() ? 1 : 0;
+#elif defined(INFERRT_COMPONENT_vision)
+    const auto matcher = irt::vision::createShapeTemplateMatcher();
     return matcher == nullptr || !matcher->empty() ? 1 : 0;
 #endif
 }

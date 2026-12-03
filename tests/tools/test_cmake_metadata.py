@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def _manifest_default(dependency_name: str) -> Path:
     dependencies = {
         str(dependency["name"]): dependency
-        for dependency in load_dependencies(ROOT / "tools" / "dependencies.yaml")
+        for dependency in load_dependencies(ROOT / "tools" / "dependencies.json")
     }
     return Path(str(dependencies[dependency_name]["default"]))
 
@@ -60,12 +60,9 @@ def test_project_default_install_prefix_is_versioned(tmp_path: Path) -> None:
     subprocess.run(
         [
             "cmake",
-            "-S",
-            str(ROOT),
-            "-B",
-            str(build),
-            "-DINFERRT_ENABLE_CUDA=OFF",
-            "-DINFERRT_BUILD_TENSORRT=OFF",
+            "--preset", "core-only",
+            "-S", str(ROOT),
+            "-B", str(build),
             "-DINFERRT_BUILD_TESTS=OFF",
             "-DINFERRT_BUILD_SAMPLES=OFF",
             "-DINFERRT_BUILD_BENCHMARK=OFF",
@@ -185,7 +182,7 @@ def test_explicit_install_prefix_override_after_default_is_preserved(tmp_path: P
 def test_dependency_config_defaults_are_manifest_backed() -> None:
     dependencies = {
         str(dependency["name"]): dependency
-        for dependency in load_dependencies(ROOT / "tools" / "dependencies.yaml")
+        for dependency in load_dependencies(ROOT / "tools" / "dependencies.json")
     }
     module_dependencies = {
         "ConfigFaiss.cmake": "faiss",
@@ -254,11 +251,11 @@ def test_dependency_cache_provenance_honors_updated_d_value(tmp_path: Path) -> N
     explicit_one.mkdir()
     explicit_two.mkdir()
 
-    manifest = tmp_path / "dependencies.yaml"
+    manifest = tmp_path / "dependencies.json"
     manifest.write_text(
-        "dependencies:\n"
-        "  - name: test-dependency\n"
-        f"    default: {default_root.as_posix()}\n",
+        json.dumps({"dependencies": [
+            {"name": "test-dependency", "default": default_root.as_posix()},
+        ]}),
         encoding="utf-8",
     )
 
@@ -322,13 +319,12 @@ def test_faiss_config_caches_manifest_mkl_default(tmp_path: Path, monkeypatch) -
     fake_mkl = tmp_path / "mkl"
     (fake_mkl / "lib").mkdir(parents=True)
 
-    manifest = tmp_path / "dependencies.yaml"
+    manifest = tmp_path / "dependencies.json"
     manifest.write_text(
-        "dependencies:\n"
-        "  - name: faiss\n"
-        f"    default: {fake_faiss.as_posix()}\n"
-        "  - name: faiss-mkl-runtime\n"
-        f"    default: {fake_mkl.as_posix()}\n",
+        json.dumps({"dependencies": [
+            {"name": "faiss", "default": fake_faiss.as_posix()},
+            {"name": "faiss-mkl-runtime", "default": fake_mkl.as_posix()},
+        ]}),
         encoding="utf-8",
     )
 
@@ -377,11 +373,11 @@ def test_opencv_config_applies_manifest_default_before_find(tmp_path: Path) -> N
     stale_opencv = tmp_path / "stale-opencv"
     stale_opencv.mkdir()
 
-    manifest = tmp_path / "dependencies.yaml"
+    manifest = tmp_path / "dependencies.json"
     manifest.write_text(
-        "dependencies:\n"
-        "  - name: opencv\n"
-        f"    default: {fake_opencv.as_posix()}\n",
+        json.dumps({"dependencies": [
+            {"name": "opencv", "default": fake_opencv.as_posix()},
+        ]}),
         encoding="utf-8",
     )
 
@@ -452,11 +448,11 @@ def test_tensorrt_config_applies_manifest_default_before_stale_cache(tmp_path: P
     stale_tensorrt = tmp_path / "stale-tensorrt"
     stale_tensorrt.mkdir()
 
-    manifest = tmp_path / "dependencies.yaml"
+    manifest = tmp_path / "dependencies.json"
     manifest.write_text(
-        "dependencies:\n"
-        "  - name: tensorrt\n"
-        f"    default: {fake_tensorrt.as_posix()}\n",
+        json.dumps({"dependencies": [
+            {"name": "tensorrt", "default": fake_tensorrt.as_posix()},
+        ]}),
         encoding="utf-8",
     )
 
@@ -577,7 +573,7 @@ def test_python_config_replaces_legacy_find_cache_without_d_override(
     subprocess.run(["cmake", "-S", str(source), "-B", str(build)], check=True, capture_output=True, text=True)
 
     config_module = (ROOT / "cmake" / "ConfigPython.cmake").as_posix()
-    manifest = (ROOT / "tools" / "dependencies.yaml").as_posix()
+    manifest = (ROOT / "tools" / "dependencies.json").as_posix()
     (source / "CMakeLists.txt").write_text(
         "cmake_minimum_required(VERSION 3.25)\n"
         "project(PythonProbe NONE)\n"
@@ -656,8 +652,8 @@ def test_opencv_runtime_root_follows_package_bin_layout(tmp_path: Path) -> None:
         "set(OpenCV_INCLUDE_DIRS)\n",
         encoding="utf-8",
     )
-    manifest = tmp_path / "dependencies.yaml"
-    manifest.write_text("dependencies:\n", encoding="utf-8")
+    manifest = tmp_path / "dependencies.json"
+    manifest.write_text('{"dependencies": []}', encoding="utf-8")
 
     source = tmp_path / "source"
     build = tmp_path / "build"
@@ -709,8 +705,8 @@ def test_opencv_runtime_bin_follows_resolved_library_layout(tmp_path: Path) -> N
         "set(OpenCV_INCLUDE_DIRS)\n",
         encoding="utf-8",
     )
-    manifest = tmp_path / "dependencies.yaml"
-    manifest.write_text("dependencies:\n", encoding="utf-8")
+    manifest = tmp_path / "dependencies.json"
+    manifest.write_text('{"dependencies": []}', encoding="utf-8")
 
     source = tmp_path / "source"
     build = tmp_path / "build"
@@ -742,65 +738,48 @@ def test_opencv_runtime_bin_follows_resolved_library_layout(tmp_path: Path) -> N
     assert paths == [fake_opencv.as_posix(), runtime_bin.as_posix()]
 
 
-def test_package_config_does_not_load_optional_dependencies_for_core_component(tmp_path: Path) -> None:
-    package_dir = tmp_path / "package"
-    package_dir.mkdir()
-
-    template = (ROOT / "cmake" / "InferRTConfig.cmake.in").read_text(encoding="utf-8")
-    package_config = template.replace(
-        "@PACKAGE_INIT@",
-        f'set(PACKAGE_PREFIX_DIR "{package_dir.as_posix()}")\n'
-        "function(check_required_components _NAME)\n"
-        "    foreach(_component IN LISTS ${_NAME}_FIND_COMPONENTS)\n"
-        "        if(NOT ${_NAME}_${_component}_FOUND)\n"
-        "            set(${_NAME}_FOUND FALSE PARENT_SCOPE)\n"
-        "        endif()\n"
-        "    endforeach()\n"
-        "endfunction()",
-    )
-    package_config = package_config.replace("@INFERRT_ENABLE_CUDA@", "ON")
-    package_config = package_config.replace("@INFERRT_BUILD_TENSORRT@", "ON")
-    package_config = package_config.replace("@INFERRT_BUILD_ONNX@", "ON")
-    package_config = package_config.replace("@INFERRT_BUILD_OPENVINO@", "ON")
-    (package_dir / "InferRTConfig.cmake").write_text(package_config, encoding="utf-8")
-    (package_dir / "InferRT_coreTargets.cmake").write_text(
-        "add_library(InferRT::core INTERFACE IMPORTED)\n",
-        encoding="utf-8",
-    )
-
-    source = tmp_path / "consumer"
-    build = tmp_path / "consumer-build"
-    source.mkdir()
-    (source / "CMakeLists.txt").write_text(
-        "cmake_minimum_required(VERSION 3.25)\n"
-        "project(InferRTPackageProbe LANGUAGES CXX)\n"
-        "find_package(InferRT CONFIG REQUIRED COMPONENTS core)\n"
-        "foreach(_unexpected_target IN ITEMS CUDA::cudart opencv_core "
-        "TensorRT::TensorRT ONNXRuntime::ONNXRuntime Faiss::faiss)\n"
-        "    if(TARGET ${_unexpected_target})\n"
-        "        message(FATAL_ERROR \"Core package unexpectedly loaded ${_unexpected_target}\")\n"
-        "    endif()\n"
-        "endforeach()\n"
-        "add_executable(probe main.cpp)\n"
-        "target_link_libraries(probe PRIVATE InferRT::core)\n",
-        encoding="utf-8",
-    )
-    (source / "main.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
-
-    result = subprocess.run(
-        [
-            "cmake",
-            "-S",
-            str(source),
-            "-B",
-            str(build),
-            f"-DCMAKE_PREFIX_PATH={package_dir.as_posix()}",
-        ],
-        capture_output=True,
-        text=True,
-    )
-
-    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+@pytest.mark.parametrize(('component', 'closure', 'needs_cuda', 'needs_opencv'), [
+    ('core', 'core', False, False),
+    ('util', 'core;util', False, False),
+    ('vision', 'core;vision', False, True),
+    ('features', 'core;util;ops;cvcuda;model;features', True, True),
+    ('search', 'core;util;ops;cvcuda;model;features;search', True, True),
+])
+def test_package_component_dependencies(tmp_path: Path, component: str, closure: str,
+                                        needs_cuda: bool, needs_opencv: bool) -> None:
+    # Only the packages this consumer needs exist; an unexpected find or import fails configure.
+    package = tmp_path / 'package'
+    package.mkdir()
+    for name in closure.split(';'):
+        (package / f'InferRT_{name}Targets.cmake').write_text(
+            f'add_library(InferRT::{name} INTERFACE IMPORTED)\n', encoding='utf-8')
+    for dependency, needed in [('OpenCV', needs_opencv), ('CUDAToolkit', needs_cuda)]:
+        if needed:
+            (package / f'Find{dependency}.cmake').write_text(f'set({dependency}_FOUND TRUE)\n', encoding='utf-8')
+    template = (ROOT / 'cmake' / 'InferRTConfig.cmake.in').as_posix()
+    (tmp_path / 'CMakeLists.txt').write_text(
+        'cmake_minimum_required(VERSION 3.25)\nproject(Consumer NONE)\n'
+        'include(CMakePackageConfigHelpers)\n'
+        'foreach(flag ENABLE_CUDA ENABLE_OPENCV BUILD_TENSORRT BUILD_SEARCH BUILD_ONNX BUILD_OPENVINO)\n'
+        '  set(INFERRT_${flag} ON)\nendforeach()\n'
+        f'set(_INFERRT_PACKAGE_COMPONENTS "{closure}")\n'
+        f'configure_package_config_file("{template}" "{package.as_posix()}/InferRTConfig.cmake" INSTALL_DESTINATION .)\n'
+        f'set(CMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit {"FALSE" if needs_cuda else "TRUE"})\n'
+        f'set(CMAKE_DISABLE_FIND_PACKAGE_OpenCV {"FALSE" if needs_opencv else "TRUE"})\n'
+        f'list(APPEND CMAKE_MODULE_PATH "{package.as_posix()}")\n'
+        'set(consumer_module_path "${CMAKE_MODULE_PATH}")\n'
+        'set(CMAKE_DISABLE_FIND_PACKAGE_Faiss TRUE)\nset(CMAKE_DISABLE_FIND_PACKAGE_TensorRT TRUE)\n'
+        f'find_package(InferRT CONFIG REQUIRED COMPONENTS {component} PATHS "{package.as_posix()}" NO_DEFAULT_PATH)\n'
+        'if(NOT CMAKE_MODULE_PATH STREQUAL consumer_module_path)\n'
+        '  message(FATAL_ERROR "InferRT changed the consumer module search path: ${CMAKE_MODULE_PATH}")\nendif()\n'
+        'get_property(imported DIRECTORY PROPERTY IMPORTED_TARGETS)\n'
+        'list(TRANSFORM imported REPLACE "^InferRT::" "")\n'
+        f'if(NOT imported STREQUAL "{closure}")\n  message(FATAL_ERROR "Imported: ${{imported}}")\nendif()\n'
+        f'if({"NOT " if needs_cuda else ""}CUDAToolkit_FOUND OR {"NOT " if needs_opencv else ""}OpenCV_FOUND)\n'
+        '  message(FATAL_ERROR "Unexpected external dependencies")\nendif()\n', encoding='utf-8')
+    result = subprocess.run(['cmake', '-S', str(tmp_path), '-B', str(tmp_path / 'build')],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_sanitizer_option_reaches_target_compile_and_link_options(tmp_path: Path) -> None:

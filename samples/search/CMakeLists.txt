@@ -1,0 +1,3 @@
+add_subdirectory(image_search)
+add_subdirectory(roi_search)
+add_subdirectory(benchmark_roi_search)
