@@ -85,6 +85,16 @@ def main() -> int:
         worklog_touched = any(Path(path).name == WORKLOG_NAME for path in changed)
         project_changed = any(Path(path).name != WORKLOG_NAME for path in changed)
 
+        if project_changed and not worklog_touched and (root / WORKLOG_NAME).is_file():
+            # git status omits skip-worktree files; compare the filtered blob to the index.
+            indexed = run_git(root, "rev-parse", "--verify", f":{WORKLOG_NAME}")
+            if indexed.returncode == 0:
+                current = run_git(root, "hash-object", "--", WORKLOG_NAME)
+                if current.returncode != 0:
+                    emit()
+                    return 0
+                worklog_touched = current.stdout.strip() != indexed.stdout.strip()
+
         if project_changed and not worklog_touched:
             emit(
                 {
