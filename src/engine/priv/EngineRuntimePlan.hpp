@@ -3,7 +3,7 @@
 #include <inferrt/engine/EngineConfig.hpp>
 #include <inferrt/engine/Export.h>
 #include <inferrt/engine/Pipeline.hpp>
-#include <inferrt/core/ModelContract.hpp>
+#include <inferrt/core/ExecutionContract.hpp>
 
 #include <atomic>
 #include <cstdint>

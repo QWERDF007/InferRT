@@ -251,7 +251,7 @@ public:
     void setTensorShape(const std::string &tensor_name, const irt::Shape &shape);
     void setInputShape(const std::string &tensor_name, irt::Shape shape) override;
 
-    /** @brief Execute through the backend-neutral model contract. */
+    /** @brief Execute through the backend-neutral execution contract. */
     void execute(std::span<const irt::BufferView> buffers, irt::ExecuteOptions options = {}) override;
 
     /**

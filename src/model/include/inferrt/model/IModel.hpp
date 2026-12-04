@@ -1,7 +1,7 @@
 #pragma once
 
 #include "IModelConfig.hpp"
-#include <inferrt/core/ModelContract.hpp>
+#include <inferrt/core/ExecutionContract.hpp>
 #include <inferrt/model/Logging.hpp>
 #include <inferrt/model/ModelRuntime.hpp>
 

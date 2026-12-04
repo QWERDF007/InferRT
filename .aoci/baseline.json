@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-02T01:06:15Z",
-  "updated_at": "2026-12-04T00:43:19Z",
+  "updated_at": "2026-12-04T01:13:29Z",
   "files": {
     ".clang-format": {
       "role": "index",
@@ -311,15 +311,15 @@
     },
     "WORKLOG.md": {
       "role": "index",
-      "sha256": "ae08ede3e786374a8c85ff17f03af03cc572ecaa468093009d170807bfb0609e",
-      "size": 125343,
-      "normalized_sha256": "ae08ede3e786374a8c85ff17f03af03cc572ecaa468093009d170807bfb0609e"
+      "sha256": "fe706cbec748796feb67226b714709a91c83490bd623c61da3d9ef0bec71fd48",
+      "size": 125968,
+      "normalized_sha256": "fe706cbec748796feb67226b714709a91c83490bd623c61da3d9ef0bec71fd48"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "f2c6c4daeff37262f84e8d0623bab56622608322b8fe8040d71868c53cb4127b",
-      "size": 176691,
-      "normalized_sha256": "f2c6c4daeff37262f84e8d0623bab56622608322b8fe8040d71868c53cb4127b"
+      "sha256": "1da42fe1183d68cce3b8e84f17030f43cc784de4c00f1d4fa4f00fe0ac6cd527",
+      "size": 176661,
+      "normalized_sha256": "1da42fe1183d68cce3b8e84f17030f43cc784de4c00f1d4fa4f00fe0ac6cd527"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -671,15 +671,15 @@
     },
     "docs/InferRT系统架构图.html": {
       "role": "index",
-      "sha256": "e80ca17a5144c3c9d1a55d9b2c1c0179304a03fd0710b090d59266cd1531c5dd",
-      "size": 819398,
-      "normalized_sha256": "e80ca17a5144c3c9d1a55d9b2c1c0179304a03fd0710b090d59266cd1531c5dd"
+      "sha256": "4865dbae9dd1a14508c616a17cf9fab6927d44481505df24c8db20065bd74045",
+      "size": 819402,
+      "normalized_sha256": "4865dbae9dd1a14508c616a17cf9fab6927d44481505df24c8db20065bd74045"
     },
     "docs/InferRT系统架构图.json": {
       "role": "index",
-      "sha256": "d940ebf493aa0ea1876906d1783a7aa81af129dbf799552d1b79d1aebb9d92fc",
-      "size": 9057,
-      "normalized_sha256": "d940ebf493aa0ea1876906d1783a7aa81af129dbf799552d1b79d1aebb9d92fc"
+      "sha256": "c3431bd047fac0ad472abc4ad74151016b1d41ca265ff58fa7fc7d1d0336ce00",
+      "size": 9061,
+      "normalized_sha256": "c3431bd047fac0ad472abc4ad74151016b1d41ca265ff58fa7fc7d1d0336ce00"
     },
     "docs/公共接口与消费者.md": {
       "role": "index",
@@ -689,21 +689,21 @@
     },
     "docs/分析.md": {
       "role": "index",
-      "sha256": "4c667d52b2ed9eea7c9e4430f493ed46e067b1db247ad7a11144692a5450b106",
-      "size": 44828,
-      "normalized_sha256": "4c667d52b2ed9eea7c9e4430f493ed46e067b1db247ad7a11144692a5450b106"
+      "sha256": "e6124e0388e3b6f1ca2ada0b648c7fb3b4c0bf8ffb3bf3269623c493d631a939",
+      "size": 44843,
+      "normalized_sha256": "e6124e0388e3b6f1ca2ada0b648c7fb3b4c0bf8ffb3bf3269623c493d631a939"
     },
     "docs/项目总览.md": {
       "role": "index",
-      "sha256": "21989653cc0820e352cb56e96e454cb54919cac9893c3e0253f131fde45b4729",
-      "size": 15699,
-      "normalized_sha256": "21989653cc0820e352cb56e96e454cb54919cac9893c3e0253f131fde45b4729"
+      "sha256": "4fc0507bed99a5ea995772cb971ad6ceec478826433d71e35327ab8170ac4724",
+      "size": 15707,
+      "normalized_sha256": "4fc0507bed99a5ea995772cb971ad6ceec478826433d71e35327ab8170ac4724"
     },
     "docs/项目架构图谱.md": {
       "role": "index",
-      "sha256": "a57df0b5092437b7678a369f54eca3e6a439ca4ce0afe579146bdf9eb5fa969e",
-      "size": 13125,
-      "normalized_sha256": "a57df0b5092437b7678a369f54eca3e6a439ca4ce0afe579146bdf9eb5fa969e"
+      "sha256": "1261c86c015bc5cb36922793bb8b4dc6012eabece082815e4612d7655ff4f9ca",
+      "size": 13133,
+      "normalized_sha256": "1261c86c015bc5cb36922793bb8b4dc6012eabece082815e4612d7655ff4f9ca"
     },
     "samples/CMakeLists.txt": {
       "role": "index",
@@ -1257,6 +1257,12 @@
       "size": 247,
       "normalized_sha256": "53f1e4dbe7a8471bf217c190f3ccfcc0f2049b419eb56446531346f55b4e68d2"
     },
+    "src/core/ExecutionContract.cpp": {
+      "role": "index",
+      "sha256": "fbecf6deda98dd5a4eca177a1e70909750059fe49d6c464dce5b189a019c872b",
+      "size": 6418,
+      "normalized_sha256": "fbecf6deda98dd5a4eca177a1e70909750059fe49d6c464dce5b189a019c872b"
+    },
     "src/core/ModelContract.cpp": {
       "role": "index",
       "sha256": "d0427d93b6ea6f82a20ed3a71edfbdc4097597396f122a9784b263cebe6d49e8",
@@ -1280,6 +1286,12 @@
       "sha256": "80ded61fbb7039d077f94837b9664961ba0004f33a1517ba6907a2acdecac360",
       "size": 3979,
       "normalized_sha256": "80ded61fbb7039d077f94837b9664961ba0004f33a1517ba6907a2acdecac360"
+    },
+    "src/core/include/inferrt/core/ExecutionContract.hpp": {
+      "role": "index",
+      "sha256": "6bf4f9139d6d9f4ce6235a9b9a0114a8a64e02df165894f3e2d2be6114f7bd13",
+      "size": 4672,
+      "normalized_sha256": "6bf4f9139d6d9f4ce6235a9b9a0114a8a64e02df165894f3e2d2be6114f7bd13"
     },
     "src/core/include/inferrt/core/ModelContract.hpp": {
       "role": "index",
@@ -1691,9 +1703,9 @@
     },
     "src/engine/design.md": {
       "role": "index",
-      "sha256": "e954b320002517eeab606385eb9d8b343be9ef6569b2b38d803d9a4f013a4007",
-      "size": 3475,
-      "normalized_sha256": "e954b320002517eeab606385eb9d8b343be9ef6569b2b38d803d9a4f013a4007"
+      "sha256": "07fe35c413281ed4600451f6217758967e4a3d1bd48bc74ea1847eacbe82761b",
+      "size": 3483,
+      "normalized_sha256": "07fe35c413281ed4600451f6217758967e4a3d1bd48bc74ea1847eacbe82761b"
     },
     "src/engine/include/inferrt/engine/BuiltinOperators.hpp": {
       "role": "index",
@@ -1769,9 +1781,9 @@
     },
     "src/engine/priv/EngineRuntimePlan.hpp": {
       "role": "index",
-      "sha256": "17dbdb29e83d6fed0723e287bce17c6bab93e55cb162fa0c8771382229c3b223",
-      "size": 1226,
-      "normalized_sha256": "17dbdb29e83d6fed0723e287bce17c6bab93e55cb162fa0c8771382229c3b223"
+      "sha256": "3e7c1eac5cf8886bcaa86f4510f8cb48d7dd7dd19b807aaa69be340335b586d5",
+      "size": 1230,
+      "normalized_sha256": "3e7c1eac5cf8886bcaa86f4510f8cb48d7dd7dd19b807aaa69be340335b586d5"
     },
     "src/engine/priv/EngineScheduler.cpp": {
       "role": "index",
@@ -2639,9 +2651,9 @@
     },
     "src/model/include/inferrt/model/BackendRuntime.hpp": {
       "role": "index",
-      "sha256": "07980d540b516a06c79a3cc207f6a3422ac79d15d6da363e77fd96ac569fea5f",
-      "size": 4367,
-      "normalized_sha256": "07980d540b516a06c79a3cc207f6a3422ac79d15d6da363e77fd96ac569fea5f"
+      "sha256": "911742b4ed4b5bc24c149ffd15ac9789d14224f68fa4f1cbe4cabfd03e8a95e0",
+      "size": 4371,
+      "normalized_sha256": "911742b4ed4b5bc24c149ffd15ac9789d14224f68fa4f1cbe4cabfd03e8a95e0"
     },
     "src/model/include/inferrt/model/Buffers.hpp": {
       "role": "index",
@@ -2657,9 +2669,9 @@
     },
     "src/model/include/inferrt/model/IModel.hpp": {
       "role": "index",
-      "sha256": "a2d0c19386d24101f1009bd0c3ce0c5788489009a29394646d4a147f439648d6",
-      "size": 8235,
-      "normalized_sha256": "a2d0c19386d24101f1009bd0c3ce0c5788489009a29394646d4a147f439648d6"
+      "sha256": "001721fb5b652ca506d1e5fd12f770c3da0b996bf6ed0a72f864115a3ecd038a",
+      "size": 8239,
+      "normalized_sha256": "001721fb5b652ca506d1e5fd12f770c3da0b996bf6ed0a72f864115a3ecd038a"
     },
     "src/model/include/inferrt/model/IModelConfig.hpp": {
       "role": "index",
@@ -2783,9 +2795,9 @@
     },
     "src/model/priv/IModelImpl.hpp": {
       "role": "index",
-      "sha256": "75bb30bc624f7691acc7ed63323361b7b44c615f97f4d38e0e3024ef6c7d52cc",
-      "size": 16327,
-      "normalized_sha256": "75bb30bc624f7691acc7ed63323361b7b44c615f97f4d38e0e3024ef6c7d52cc"
+      "sha256": "3033b5f0b03c672859c72b1b401555ec65317c6502eb397d7c14b80b6b937eb1",
+      "size": 16331,
+      "normalized_sha256": "3033b5f0b03c672859c72b1b401555ec65317c6502eb397d7c14b80b6b937eb1"
     },
     "src/model/priv/Layers.hpp": {
       "role": "index",
@@ -3659,9 +3671,9 @@
     },
     "tests/core/TestTensor.cpp": {
       "role": "observe",
-      "sha256": "0dc25b81d2d54499594e5fca4bc931023f588c95e798e920444e8f58f34e6032",
-      "size": 14713,
-      "normalized_sha256": "0dc25b81d2d54499594e5fca4bc931023f588c95e798e920444e8f58f34e6032"
+      "sha256": "3ca79978af937ad9f124d886bbdd51772086db3c0e902d7a852c7cc16bc00b1a",
+      "size": 14729,
+      "normalized_sha256": "3ca79978af937ad9f124d886bbdd51772086db3c0e902d7a852c7cc16bc00b1a"
     },
     "tests/cvcuda/CMakeLists.txt": {
       "role": "observe",
@@ -3989,9 +4001,9 @@
     },
     "tests/packaging/consumer/main.cpp": {
       "role": "observe",
-      "sha256": "d29a7d7d4808f3a4bf2380a40a43a49bb2cec3c122b2a8f4b49ffdd40abca5b8",
-      "size": 387,
-      "normalized_sha256": "d29a7d7d4808f3a4bf2380a40a43a49bb2cec3c122b2a8f4b49ffdd40abca5b8"
+      "sha256": "b050fcf0fdabcfa5bc33de0deb7fc4ea87b57256f3d7cb11af133ef69609d857",
+      "size": 391,
+      "normalized_sha256": "b050fcf0fdabcfa5bc33de0deb7fc4ea87b57256f3d7cb11af133ef69609d857"
     },
     "tests/packaging/verify_relocation.cmake": {
       "role": "observe",

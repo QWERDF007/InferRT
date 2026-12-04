@@ -2,7 +2,7 @@
 #    include <windows.h>
 #endif
 
-#include <inferrt/core/ModelContract.hpp>
+#include <inferrt/core/ExecutionContract.hpp>
 #include <inferrt/core/Status.hpp>
 #include <inferrt/core/Tensor.hpp>
 

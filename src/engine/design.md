@@ -26,7 +26,7 @@
 
 ## 依赖关系
 
-`engine` 使用 `core` 的张量和执行契约，使用 `model` 的后端 runtime，使用 `cvcuda` 和 `ops` 的前后处理实现。模型后端接口见 [`src/model/include/inferrt/model/BackendRuntime.hpp`](../model/include/inferrt/model/BackendRuntime.hpp)，核心契约见 [`src/core/include/inferrt/core/ModelContract.hpp`](../core/include/inferrt/core/ModelContract.hpp) 与 [`src/core/include/inferrt/core/Tensor.hpp`](../core/include/inferrt/core/Tensor.hpp)。
+`engine` 使用 `core` 的张量和执行契约，使用 `model` 的后端 runtime，使用 `cvcuda` 和 `ops` 的前后处理实现。模型后端接口见 [`src/model/include/inferrt/model/BackendRuntime.hpp`](../model/include/inferrt/model/BackendRuntime.hpp)，核心契约见 [`src/core/include/inferrt/core/ExecutionContract.hpp`](../core/include/inferrt/core/ExecutionContract.hpp) 与 [`src/core/include/inferrt/core/Tensor.hpp`](../core/include/inferrt/core/Tensor.hpp)。
 
 ## 验证入口
 

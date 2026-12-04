@@ -1,6 +1,6 @@
 #pragma once
 
-#include <inferrt/core/ModelContract.hpp>
+#include <inferrt/core/ExecutionContract.hpp>
 #include <inferrt/model/Export.h>
 #include <inferrt/model/IModelConfig.hpp>
 #include <inferrt/model/Logging.hpp>

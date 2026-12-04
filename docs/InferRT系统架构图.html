@@ -5572,7 +5572,7 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
           <h3>核心调用关系</h3>
         </div>
         <ul>
-          <li>&bull; core 提供 Tensor、PreprocessSpec 和 ModelContract；util/ops/cvcuda/model/engine/features 在其上分层。</li>
+          <li>&bull; core 提供 Tensor、PreprocessSpec 和 ExecutionContract；util/ops/cvcuda/model/engine/features 在其上分层。</li>
           <li>&bull; Engine 通过 BackendRuntime 使用 model session，不把 TensorRT 类型暴露到公共 Engine API。</li>
           <li>&bull; Features 的 DINO scan 使用自有连续描述子数组，不等同于 Faiss ANN。</li>
         </ul>

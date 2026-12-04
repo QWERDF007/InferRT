@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 #include <inferrt/core/Exception.hpp>
-#include <inferrt/core/ModelContract.hpp>
+#include <inferrt/core/ExecutionContract.hpp>
 #include <inferrt/core/PreprocessSpec.hpp>
 #include <inferrt/core/Tensor.hpp>
 
@@ -256,7 +256,7 @@ TEST(PreprocessGeometryTest, RejectsDeclaredSourceSizeMismatch)
     EXPECT_THROW((void)irt::resolvePreprocessGeometry(spec, 640, 0), irt::Exception);
 }
 
-TEST(ModelContractTest, CoreExecutionContractUsesOpaqueStreamAndBuffers)
+TEST(ExecutionContractTest, CoreExecutionContractUsesOpaqueStreamAndBuffers)
 {
     class StubModel final : public IExecutableModel
     {
@@ -285,7 +285,7 @@ TEST(ModelContractTest, CoreExecutionContractUsesOpaqueStreamAndBuffers)
     EXPECT_TRUE(model.executed_);
 }
 
-TEST(ModelContractTest, ExecutableModelsAndPlansShareOneCapabilityContract)
+TEST(ExecutionContractTest, ExecutableModelsAndPlansShareOneCapabilityContract)
 {
     static_assert(std::is_base_of_v<IExecutionPlan, IExecutableModel>);
 
@@ -339,7 +339,7 @@ TEST(ModelContractTest, ExecutableModelsAndPlansShareOneCapabilityContract)
     EXPECT_NE(plan.createSession(), nullptr);
 }
 
-TEST(ModelContractTest, AcceptsConcreteBuffersForDeclaredDynamicDimensions)
+TEST(ExecutionContractTest, AcceptsConcreteBuffersForDeclaredDynamicDimensions)
 {
     const std::vector<irt::TensorInfo> inputs{
         {"input",
