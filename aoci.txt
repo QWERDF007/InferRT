@@ -1,0 +1,7 @@
+#AOCI-ROOT-MANIFEST: 1
+#Format-Version: cognition-volumes/v1
+#Locale: zh-CN
+#Project: InferRT 是模块化高性能视觉推理与检索框架，通过统一可执行接口 IExecutableModel 封装 TensorRT、ONNX Runtime 与 OpenVINO 模型推理、CVCUDA 预处理、特征检索、算子及 Python 绑定。
+#Global-Invariants: 公共头文件(src/*/include)严禁泄漏 NvInfer/nvinfer1/priv 等后端与私有类型；CUDA 设备内存分配须封装在 RAII 所有者内；CMake 构建与安装阶段不得隐式拷贝第三方运行库，须通过 tools Python 脚本显式链接或打包部署。
+#Volume: id=meta kind=meta path=aoci.meta.txt format=meta-v1 depends=- state=enabled
+#Volume: id=code kind=code path=aoci.code.txt format=object-fras-v2 depends=meta state=enabled
