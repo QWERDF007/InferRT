@@ -93,7 +93,7 @@ def scan_public_headers(root: Path) -> list[Finding]:
                 shape_matcher_relative = None
             if shape_matcher_relative is not None and (
                 shape_matcher_relative.parts[:1] in (("v0",), ("v1",), ("v2",))
-                or path.name == "ShapeTemplateMatcherBase.hpp"
+                or any(token in path.stem.lower() for token in ("kernel", "avx", "sse"))
             ):
                 findings.append(
                     Finding(

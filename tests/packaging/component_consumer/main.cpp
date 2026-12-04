@@ -20,7 +20,7 @@
 #elif defined(INFERRT_COMPONENT_search)
 #    include <inferrt/search/ImageSearch.hpp>
 #elif defined(INFERRT_COMPONENT_vision)
-#    include <inferrt/vision/ShapeTemplateMatcher.hpp>
+#    include <inferrt/vision/Vision.hpp>
 #else
 #    error "Unsupported InferRT component consumer"
 #endif
@@ -35,7 +35,7 @@ int main()
 #elif defined(INFERRT_COMPONENT_util)
     return irt::util::getCPUDeviceName().empty() ? 1 : 0;
 #elif defined(INFERRT_COMPONENT_ops)
-    const float samples[] = {0.0F, 0.0F, 0.1F, 0.1F};
+    const float            samples[] = {0.0F, 0.0F, 0.1F, 0.1F};
     irt::ops::DBSCANConfig config;
     config.eps         = 1.0F;
     config.min_samples = 1;
@@ -58,7 +58,21 @@ int main()
     irt::search::ImageSearch search;
     return search.isReady() ? 1 : 0;
 #elif defined(INFERRT_COMPONENT_vision)
-    const auto matcher = irt::vision::createShapeTemplateMatcher();
-    return matcher == nullptr || !matcher->empty() ? 1 : 0;
+    namespace v = irt::vision;
+    v::ShapeModel        model;
+    cv::Mat              image(32, 32, CV_8U, cv::Scalar(25));
+    v::MeasureRectangle2 rect{
+        {16, 16},
+        0,
+        8,
+        2
+    };
+    const v::Point2d points[] = {
+        { 0,  1},
+        { 1,  0},
+        { 0, -1},
+        {-1,  0}
+    };
+    return model.empty() && v::measurePos(image, rect).empty() && v::fitCircle(points) ? 0 : 1;
 #endif
 }

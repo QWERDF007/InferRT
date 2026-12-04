@@ -1,133 +1,90 @@
+#include "GradientKernel.hpp"
+
 #include <benchmark/benchmark.h>
-#include <inferrt/vision/ShapeTemplateMatcher.hpp>
-
-#include "ShapeTemplateMatcherFactory.hpp"
-#include <opencv2/core.hpp>
+#include <inferrt/vision/Vision.hpp>
 #include <opencv2/imgproc.hpp>
-
-#include <stdexcept>
+namespace v = irt::vision;
+namespace m = irt::vision::matching;
 
 namespace {
+cv::Mat modelImage()
+{
+    cv::Mat im(64, 64, CV_8U, cv::Scalar(32));
+    cv::rectangle(im, {8, 13, 25, 11}, 230, -1);
+    cv::circle(im, {42, 46}, 7, 185, -1);
+    return im;
+}
 
-cv::Mat MakeTemplate()
+void Kernel(benchmark::State &state, m::Accumulate fn, int feature)
 {
-    cv::Mat image(128, 128, CV_8UC1, cv::Scalar(0));
-    cv::rectangle(image, {18, 24}, {102, 92}, cv::Scalar(255), 3);
-    cv::line(image, {18, 24}, {102, 92}, cv::Scalar(180), 2);
-    cv::circle(image, {82, 46}, 12, cv::Scalar(220), 2);
-    return image;
-}
-cv::Mat MakeSource()
-{
-    cv::Mat image(480, 640, CV_8UC1, cv::Scalar(15));
-    cv::RNG rng(0x5A17); rng.fill(image, cv::RNG::NORMAL, 15, 5);
-    MakeTemplate().copyTo(image(cv::Rect(244, 156, 128, 128)));
-    return image;
-}
-irt::vision::ShapeTemplateMatcherConfig Config()
-{
-    irt::vision::ShapeTemplateMatcherConfig c; c.num_features = 96; c.scan_step = 1; c.match_threshold = 80.0f; c.nms_threshold = 0.3f; return c;
-}
-bool SupportsAvx512()
-{
-    return irt::vision::priv::shapeTemplateMatcherImplementationSupported(
-        irt::vision::priv::ShapeTemplateMatcherImplementation::Avx512);
-}
-void VerifyParity()
-{
-    static const bool verified = []
+    if (feature && !cv::checkHardwareSupport(feature))
     {
-        const cv::Mat templ = MakeTemplate();
-        const cv::Mat source = MakeSource();
-        auto avx2 = irt::vision::priv::createShapeTemplateMatcherForImplementation(
-            irt::vision::priv::ShapeTemplateMatcherImplementation::Avx2, Config());
-        auto scalar = irt::vision::priv::createShapeTemplateMatcherForImplementation(
-            irt::vision::priv::ShapeTemplateMatcherImplementation::Scalar, Config());
-        avx2->addTemplate(templ);
-        scalar->addTemplate(templ);
-        const auto avx2_matches = avx2->match(source);
-        const auto scalar_matches = scalar->match(source);
-        if (avx2_matches.size() != scalar_matches.size())
-            throw std::logic_error("AVX2 and scalar shape-template matches differ");
-        for (size_t i = 0; i < avx2_matches.size(); ++i)
-        {
-            const auto &a = avx2_matches[i];
-            const auto &b = scalar_matches[i];
-            if (a.x != b.x || a.y != b.y || a.width != b.width || a.height != b.height
-                || a.similarity != b.similarity || a.template_id != b.template_id
-                || a.angle_degrees != b.angle_degrees || a.scale != b.scale)
-                throw std::logic_error("AVX2 and scalar shape-template match contents differ");
-        }
-        if (SupportsAvx512())
-        {
-            auto avx512 = irt::vision::priv::createShapeTemplateMatcherForImplementation(
-                irt::vision::priv::ShapeTemplateMatcherImplementation::Avx512, Config());
-            avx512->addTemplate(templ);
-            const auto avx512_matches = avx512->match(source);
-            if (avx512_matches.size() != avx2_matches.size())
-                throw std::logic_error("AVX512 and AVX2 shape-template matches differ");
-            for (size_t i = 0; i < avx512_matches.size(); ++i)
-            {
-                const auto &a = avx512_matches[i];
-                const auto &b = avx2_matches[i];
-                if (a.x != b.x || a.y != b.y || a.width != b.width || a.height != b.height
-                    || a.similarity != b.similarity || a.template_id != b.template_id
-                    || a.angle_degrees != b.angle_degrees || a.scale != b.scale)
-                    throw std::logic_error("AVX512 and AVX2 shape-template match contents differ");
-            }
-        }
-        return true;
-    }();
-    (void)verified;
-}
-void BenchmarkMatch(benchmark::State &state, irt::vision::priv::ShapeTemplateMatcherImplementation implementation,
-                    int template_count = 1)
-{
-    VerifyParity();
-    const cv::Mat templ = MakeTemplate();
-    const cv::Mat source = MakeSource();
-    auto matcher = irt::vision::priv::createShapeTemplateMatcherForImplementation(implementation, Config());
-    for (int i = 0; i < template_count; ++i)
-        matcher->addTemplate(templ);
+        state.SkipWithMessage("Unsupported ISA");
+        return;
+    }
+    if (feature == CV_CPU_AVX_512F && !cv::checkHardwareSupport(CV_CPU_AVX_512BW))
+    {
+        state.SkipWithMessage("Missing AVX512BW");
+        return;
+    }
+    std::vector<float> x(4099, .6f), y(x.size(), .8f), out(x.size()), ref(x.size());
+    m::gradientScalar(ref.data(), x.data(), y.data(), int(x.size()), -.25, .5, true);
+    fn(out.data(), x.data(), y.data(), int(x.size()), -.25, .5, true);
+    if (cv::norm(ref, out, cv::NORM_INF) > 1e-4)
+    {
+        state.SkipWithError("Numerical mismatch");
+        return;
+    }
     for (auto _ : state)
     {
-        auto matches = matcher->match(source);
-        benchmark::DoNotOptimize(matches.data());
+        fn(out.data(), x.data(), y.data(), int(x.size()), -.25, .5, true);
         benchmark::ClobberMemory();
     }
-    state.SetLabel("640x480, 96 features, scan_step=1, templates=" + std::to_string(template_count));
+    state.SetItemsProcessed(state.iterations() * int64_t(x.size()));
 }
-void AVX2(benchmark::State &state)
+
+BENCHMARK_CAPTURE(Kernel, Scalar, m::gradientScalar, 0);
+BENCHMARK_CAPTURE(Kernel, AVX2, m::gradientAvx2, CV_CPU_AVX2);
+BENCHMARK_CAPTURE(Kernel, AVX512, m::gradientAvx512, CV_CPU_AVX_512F);
+
+template<class M, class O>
+void Match(benchmark::State &state)
 {
-    BenchmarkMatch(state, irt::vision::priv::ShapeTemplateMatcherImplementation::Avx2);
+    auto    t     = modelImage();
+    auto    model = M::create(t);
+    cv::Mat scene(256, 320, CV_8U, cv::Scalar(32));
+    t.copyTo(scene(cv::Rect(77, 91, 64, 64)));
+    O opts;
+    opts.angle_start_rad  = -.2;
+    opts.angle_extent_rad = .4;
+    for (auto _ : state) benchmark::DoNotOptimize(model.find(scene, opts));
 }
-void AVX2MultiTemplate(benchmark::State &state)
+
+BENCHMARK_TEMPLATE(Match, v::ShapeModel, v::ShapeModelFindParams);
+BENCHMARK_TEMPLATE(Match, v::NccModel, v::NccModelFindParams);
+
+void Measure(benchmark::State &state, bool circle)
 {
-    BenchmarkMatch(state, irt::vision::priv::ShapeTemplateMatcherImplementation::Avx2, 4);
+    auto              im = modelImage();
+    v::MetrologyModel model;
+    model.setImageSize(im.size());
+    v::MetrologyObjectParams p;
+    p.num_measures    = 24;
+    p.measure_length1 = 5;
+    p.measure_length2 = 1;
+    if (circle)
+        model.addCircleMeasure({42, 46}, 7, p);
+    else
+        model.addLineMeasure({9, 13}, {31, 13}, p);
+    for (auto _ : state)
+    {
+        model.apply(im);
+        benchmark::ClobberMemory();
+    }
 }
-void AVX512(benchmark::State &state)
-{
-    if (!SupportsAvx512()) { state.SkipWithError("AVX512F/BW is not available on this CPU"); return; }
-    BenchmarkMatch(state, irt::vision::priv::ShapeTemplateMatcherImplementation::Avx512);
-}
-void AVX512MultiTemplate(benchmark::State &state)
-{
-    if (!SupportsAvx512()) { state.SkipWithError("AVX512F/BW is not available on this CPU"); return; }
-    BenchmarkMatch(state, irt::vision::priv::ShapeTemplateMatcherImplementation::Avx512, 4);
-}
-void Scalar(benchmark::State &state)
-{
-    BenchmarkMatch(state, irt::vision::priv::ShapeTemplateMatcherImplementation::Scalar);
-}
-void ScalarMultiTemplate(benchmark::State &state)
-{
-    BenchmarkMatch(state, irt::vision::priv::ShapeTemplateMatcherImplementation::Scalar, 4);
-}
-BENCHMARK(AVX2)->Unit(benchmark::kMillisecond);
-BENCHMARK(AVX2MultiTemplate)->Unit(benchmark::kMillisecond);
-BENCHMARK(AVX512)->Unit(benchmark::kMillisecond);
-BENCHMARK(AVX512MultiTemplate)->Unit(benchmark::kMillisecond);
-BENCHMARK(Scalar)->Unit(benchmark::kMillisecond);
-BENCHMARK(ScalarMultiTemplate)->Unit(benchmark::kMillisecond);
+
+BENCHMARK_CAPTURE(Measure, Line, false);
+BENCHMARK_CAPTURE(Measure, Circle, true);
 } // namespace
+
 BENCHMARK_MAIN();
