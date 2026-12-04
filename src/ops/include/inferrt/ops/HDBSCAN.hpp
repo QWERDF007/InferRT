@@ -4,6 +4,7 @@
 #include <inferrt/ops/Export.h>
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace irt::ops {
@@ -57,5 +58,10 @@ struct HDBSCANResult final
  */
 [[nodiscard]] INFERRT_OPS_API HDBSCANResult hdbscan(const float *samples, int64_t num_samples, int64_t num_features,
                                                     const HDBSCANConfig &config);
+
+/** Cluster finite nonnegative distances in row-major strict-upper-triangle order.
+ *  Metric and neighbor-search options apply only to the feature-matrix overload. */
+[[nodiscard]] INFERRT_OPS_API HDBSCANResult hdbscanPrecomputed(std::span<const float> distances, int64_t num_samples,
+                                                               const HDBSCANConfig &config);
 
 } // namespace irt::ops

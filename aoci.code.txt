@@ -9,7 +9,7 @@ AGENTS.md[SG7S]: F:定义 InferRT 开发原则、TDD/文档/WORKLOG 规范与 AO
 CMakeLists.txt[FV9S]: F:统一定义 InferRT 的项目版本与构建能力，按需发现依赖并组织模块、安装导出、测试、样例和基准 | R:code:src/CMakeLists.txt,code:CMakePresets.json,code:cmake/ConfigInstallPrefix.cmake,code:cmake/ConfigCMakePackage.cmake | A:InferRT,INFERRT_ENABLE_OPENCV,INFERRT_ENABLE_CUDA,INFERRT_BUILD_TENSORRT,INFERRT_BUILD_SEARCH | S:项目版本同时驱动运行时版本接口、默认安装前缀和包版本；CPU vision 不要求 CUDA，只有启用 search 才发现 Faiss
 CMakePresets.json[FV7S]: F:为 core-only、cpu-vision、cuda、full 定义配套配置和 Release 构建预设 | R:code:CMakeLists.txt,code:src/CMakeLists.txt | A:core-only,cpu-vision,cuda,full | S:cpu-vision 构建 OpenCV 视觉及示例基准，同时关闭 CUDA、TensorRT、Faiss 检索和 Python
 LICENSE[SM3M]: F:项目 Apache License 2.0 开源许可证全文 | R:- | A:- | S:-
-WORKLOG.md[SG6L]: F:索引任务验收证据、未完成事项和需裁决的决定，供恢复项目工作 | R:code:AGENTS.md,code:.codex/hooks/worklog_reminder.py | A:- | S:固定示例之后按最新在前记录真实工作；未执行的检查不能记作通过
+WORKLOG.md[SG6L]: F:保存任务交付证据、未完成事项与需要用户决策的问题 | R:code:AGENTS.md | A:- | S:真实条目在固定示例之后倒序排列
 
 ===/<repository>/.codex/===
 hooks.json[XG5T]: F:配置 Codex Stop 钩子，在回合结束前触发 WORKLOG 同步检查 | R:code:.codex/hooks/worklog_reminder.py | A:hooks.Stop | S:-
@@ -97,7 +97,7 @@ InferRT系统架构图.html[SG5L]: F:展示历史版本的交互式组件图，�
 InferRT系统架构图.json[SG6M]: F:定义历史架构图的视图、组件、布局和连接，以及展示文件与源码引用的版本 | R:code:docs/InferRT系统架构图.html,code:docs/项目架构图谱.md | A:foundation,inference,features | S:源码锚点绑定快照提交；不能仅以当前工作树的行号替换
 公共接口与消费者.md[SG7T]: F:索引安装导出清单、SDK 公共契约、组件消费者、验证入口与迁移决策 | R:code:cmake/ConfigCMakePackage.cmake,code:cmake/InferRTConfig.cmake.in,code:tests/packaging/verify_relocation.cmake | A:- | S:审查既有公共入口须核实安装树和真实下游，不能仅根据主仓调用情况判断
 分析.md[SG6M]: F:串联组件边界、推理与检索数据流、下游安装和测试入口，说明各类证据能回答的问题 | R:code:docs/公共接口与消费者.md,code:src/features/DinoRegionSearchFlow.md,code:tools/evaluate_region_search.py,code:.github/workflows/ci.yml | A:- | S:GPU 数值对照不能验证检索生产阈值；缺少完整标注或可判定负例时不能由召回率推算误报率
-项目总览.md[SG6T]: F:按开发任务指向 CPU 视觉、GPU 推理、权重加载、特征检索以及 SDK 构建验收入口 | R:code:src/CMakeLists.txt,code:docs/公共接口与消费者.md,code:src/model/priv/WeightLoader.cpp,code:src/model/priv/Safetensors.cpp | A:- | S:组件以安装包配置为准；模型数值对照与标注图库的检索质量评估各有独立证据
+项目总览.md[SG6T]: F:按 SDK 任务索引组件、原生权重及可移植建图验证、ROI 搜索与聚类对照 | R:code:src/model/priv/GraphBuilder.hpp,code:samples/search/roi_patch_eval/README.md | A:- | S:模型输出数值验收与留出集检索质量分别验证
 项目架构图谱.md[SG6M]: F:通过组件依赖图、调度时序与张量类图导航 InferRT 核心架构 | R:code:cmake/InferRTConfig.cmake.in,code:src/engine/InferenceEngine.cpp,code:docs/项目总览.md | A:- | S:组件图描述职责与调用关系；安装时实际可发现的组件以配置模板为准
 
 ===/<repository>/samples/===
@@ -145,7 +145,7 @@ SampleDinoRegionSearch.cpp[EA6L]: F:解析建库、单次查询和批量查询�
 ===/<repository>/samples/features/feature_extract/===
 CMakeLists.txt[FV4T]: F:定义 inferrt_sample_feature_extract 目标并链接 core、model、util 与 opencv_imgcodecs | R:code:samples/features/feature_extract/SampleFeatureExtract.cpp | A:feature_extract | S:-
 README.md[SA4T]: F:说明中间特征张量导出示例用法、ONNX 特征导出方法及 DINO 特征键名 | R:code:samples/features/feature_extract/SampleFeatureExtract.cpp,code:samples/model/python/dino_export_onnx.py | A:- | S:示例固定以 setFeatureOnly(true) 截断模型；ONNX/OpenVINO 须先显式导出目标特征输出
-SampleFeatureExtract.cpp[EA5L]: F:按 featureOnly 模式运行内置或图模型前向，并将输入与指定特征张量导出为二进制与 manifest.txt | R:code:src/model/include/inferrt/model/IModel.h,code:samples/common/SampleSupport.hpp | A:main,preprocessBatch,parseArguments | S:-
+SampleFeatureExtract.cpp[EA5L]: F:在指定后端导出输入及选定的中间特征和清单 | R:code:src/model/include/inferrt/model/ModelFactory.hpp | A:main | S:权重文件按注册模型建图，外部图须自行公开目标输出
 
 ===/<repository>/samples/model/===
 CMakeLists.txt[FV4T]: F:编排 classification、detection、onnx、sam 与 segmentation 五个模型示例子目录 | R:code:samples/CMakeLists.txt | A:- | S:-
@@ -156,12 +156,12 @@ README.md.orig[SZ2S]: F:samples/model/README.md 的历史备份副本（包含�
 ===/<repository>/samples/model/classification/===
 CMakeLists.txt[FV4T]: F:定义 inferrt_sample_classification 目标并链接 core、model、util 与 opencv_imgcodecs | R:code:samples/model/classification/SampleClassification.cpp | A:classification | S:-
 README.md[SA5S]: F:指引分类与 DINO 特征模型的权重选择、原生构建、图导出、命令行调用和模型扩展 | R:code:samples/model/classification/SampleClassification.cpp,code:samples/model/python/classification_gen_wts.py,code:src/model/priv/DINOWeights.cpp | A:- | S:原版 Hugging Face DINOv3 单文件可直接传给匹配模型；示例将引擎缓存到权重旁，只读来源须先复制到可写目录
-SampleClassification.cpp[EA5L]: F:以多后端运行单图和批量分类、显示 Top-K 或特征向量并提供分段计时与输出转储 | R:code:src/model/include/inferrt/model/IModel.h,code:samples/common/SampleSupport.hpp | A:main,preprocessBatch,isClassificationOutput,printTopOutputs | S:由模型 buildOrLoad 处理原生权重；主输出须为 FP32，标签数与输出维度匹配时才按分类解释
+SampleClassification.cpp[EA5L]: F:执行分类或特征模型并报告批量耗时、向量或类别排名 | R:code:src/model/include/inferrt/model/IModel.h | A:main | S:类别标签数与输出维数相符才解释为分类结果
 
 ===/<repository>/samples/model/detection/===
 CMakeLists.txt[FV4T]: F:定义 inferrt_sample_detection 目标并链接 core、model、util 与 opencv_imgcodecs | R:code:samples/model/detection/SampleDetection.cpp | A:detection | S:-
-README.md[SA5S]: F:说明 YOLO 与 RF-DETR 检测示例的输入权重、图后端、预处理和运行参数 | R:code:samples/model/detection/SampleDetection.cpp,code:samples/model/python/detection_gen_wts.py,code:samples/model/python/rfdetr_gen_wts.py | A:- | S:RF-DETR 原生张量权重仅走 TensorRT；含 Python 模型对象的 YOLO 检查点须先导出。示例在权重旁缓存引擎
-SampleDetection.cpp[EA6L]: F:统一运行 YOLO 与 RF-DETR 的权重或图模型，在单图上完成预处理、解码及带标签绘图 | R:code:samples/common/SampleSupport.hpp,code:samples/model/CocoLabels.hpp | A:main,DetectionFamily,Detection,LetterboxInfo | S:YOLO 使用 letterbox，RF-DETR 使用方形 ImageNet 归一化；官方 RF-DETR 类别名称按稀疏的 COCO ID 查找
+README.md[SA5S]: F:索引 YOLO 和 RF-DETR 检测运行、权重与外部图准备方式 | R:code:samples/model/detection/SampleDetection.cpp | A:- | S:RF-DETR 张量检查点可用于原生可移植建图，含 Python 对象的 YOLO 权重不能直接解释
+SampleDetection.cpp[EA6L]: F:从张量权重或外部图运行单图检测并绘制检测框与类别 | R:code:samples/model/CocoLabels.hpp,code:src/model/include/inferrt/model/ModelFactory.hpp | A:main | S:RF-DETR 与 YOLO 的预处理几何和输出解码不同
 
 ===/<repository>/samples/model/onnx/===
 CMakeLists.txt[FV4T]: F:定义 inferrt_sample_onnx 目标并链接 core、model 与 opencv_imgcodecs | R:code:samples/model/onnx/SampleONNX.cpp | A:onnx | S:-
@@ -194,7 +194,7 @@ SampleSAM.cpp[EA5L]: F:运行 SAM/SAM2/SAM3 提示分割推理示例（支持 Te
 ===/<repository>/samples/model/segmentation/===
 CMakeLists.txt[FV3T]: F:定义 inferrt_sample_segmentation 实例分割示例目标及链接库 | R:code:cmake/AddSample.cmake,code:samples/model/segmentation/SampleSegmentation.cpp | A:- | S:-
 README.md[SA4T]: F:说明 RF-DETR-Seg 与 YOLOv8-Seg 单图实例分割的权重来源、启动参数和结果输出 | R:code:samples/model/segmentation/SampleSegmentation.cpp,code:samples/model/python/detection_gen_wts.py,code:samples/model/python/rfdetr_gen_wts.py | A:- | S:RF-DETR-Seg 可直接读取上游张量检查点；示例在权重旁缓存引擎，只读模型应先复制到可写目录
-SampleSegmentation.cpp[EA5L]: F:在 TensorRT GPU 运行 RF-DETR-Seg 与 YOLOv8-Seg，解码并呈现和保存实例掩码与类别 | R:code:samples/common/SampleSupport.hpp,code:samples/model/CocoLabels.hpp | A:main | S:YOLOv8-Seg 输入边长须为 32 的倍数；RF-DETR-Seg 按 dets/labels/masks 取输出并使用模型类别号绘图
+SampleSegmentation.cpp[EA5L]: F:运行实例分割模型并解码、绘制目标掩码 | R:code:samples/model/CocoLabels.hpp,code:src/model/include/inferrt/model/ModelFactory.hpp | A:main | S:图后端接收宿主缓冲区；RF-DETR 使用 dets、labels 与 masks
 
 ===/<repository>/samples/version/===
 CMakeLists.txt[FV3T]: F:通过 core 目标取得版本接口并构建版本信息示例 | R:code:cmake/AddSample.cmake,code:samples/version/SampleVersion.cpp | A:version | S:-
@@ -333,7 +333,7 @@ FeatureConfig.cpp[CA7M]: F:实现特征配置处理、图库路径收集与规�
 ImageCluster.cpp[EA5T]: F:ImageCluster 公共 API 的 PIMPL 转发实现 | R:code:src/features/include/inferrt/features/ImageCluster.hpp,code:src/features/priv/ImageClusterImpl.hpp | A:ImageCluster | S:move-only类型，所有聚类逻辑与HDBSCAN调度委托给ImageCluster::Impl
 ImageFeatureEncoder.cpp[LA6T]: F:通过特征提取器实现整图编码门面，交付单张或批量特征及模型输入信息 | R:code:src/features/priv/ImageFeatureExtractor.hpp,code:src/features/include/inferrt/features/ImageFeatureEncoder.hpp | A:ImageFeatureEncoder,ImageFeatureEncoder::extract,ImageFeatureEncoder::extractBatch | S:-
 RoiCluster.cpp[EA5T]: F:RoiCluster 公共 API 的 PIMPL 转发实现 | R:code:src/features/include/inferrt/features/RoiCluster.hpp,code:src/features/priv/RoiClusterImpl.hpp | A:RoiCluster | S:move-only类型，将ROI特征提取与HDBSCAN聚类委托给RoiCluster::Impl
-RoiClusterFlow.md[SA4T]: F:说明 ROI 聚类输入、特征预设、HDBSCAN 参数与调用入口 | R:code:src/features/include/inferrt/features/RoiCluster.hpp,code:src/features/include/inferrt/features/RoiFeatureEncoder.hpp | A:- | S:-
+RoiClusterFlow.md[SA4T]: F:索引 ROI 向量聚类及显存 patch 库两种输入路径 | R:code:src/features/include/inferrt/features/RoiCluster.hpp,code:samples/search/roi_patch_eval/README.md | A:- | S:-
 RoiFeatureEncoder.cpp[KA8M]: F:按图像归集 ROI，准备视图、掩码与权重，批量推理后融合每个区域的特征行 | R:code:src/features/priv/ImageFeatureExtractor.hpp,code:src/features/priv/RoiEmbeddingCore.hpp,code:src/features/include/inferrt/features/RoiFeatureEncoder.hpp | A:RoiFeatureEncoder,RoiFeatureEncoder::extract,RoiFeatureEncoder::extractTo,RoiFeatureEncoder::workStats | S:流式输出携带原始下标；汇总接口据下标恢复输入顺序
 SAMImagePredictor.cpp[DA7L]: F:SAM 单图分割预测器实现，封装 5 输入契约校验、几何一致预处理、推理与连通域清理/掩膜还原 | R:code:src/features/include/inferrt/features/SAMImagePredictor.hpp,code:src/features/priv/ModelShapeAdapter.hpp,code:src/model/include/inferrt/model/IModelConfig.hpp | A:SAMImagePredictor,SAMImagePredictor::load,SAMImagePredictor::predict,SAMImagePredictor::postprocessMasks | S:强约束5输入[image,point_coords,point_labels,mask_input,has_mask_input]与方形image；非TRT用onnx+HOST推理；Single拒3通道输出
 
@@ -348,13 +348,14 @@ RoiCluster.hpp[LA8S]: F:声明 ROI 语义特征聚类公共 API、配置与结�
 RoiFeature.h[LA6T]: F:ROI 特征共用类型公共聚合头文件，转导 RoiFeature.hpp | R:code:src/features/include/inferrt/features/RoiFeature.hpp | A:- | S:-
 RoiFeature.hpp[DA7T]: F:定义区域坐标、多边形输入、特征提取模式、资源计数和 ROI 模型配置 | R:code:src/features/include/inferrt/features/FeatureConfig.hpp | A:RoiFeatureItem,RoiFeatureBox,RoiFeaturePoint,RoiFeatureConfig,RoiFeatureMode,RoiFeatureWorkStats | S:非空多边形描述目标轮廓，矩形用于无轮廓区域；逐图 PCA 仅适用旧 ROIAlign 模式
 RoiFeatureEncoder.hpp[LA7T]: F:公开 ROI 编码器的单条、有序矩阵、分批消费与工作量查询接口 | R:code:src/features/RoiFeatureEncoder.cpp,code:src/features/include/inferrt/features/RoiFeature.hpp | A:RoiFeatureEncoder,BatchConsumer,extract,extractTo,workStats | S:回调中的行不保证输入顺序，调用方用关联的原始下标识别 ROI
+RoiPatchLibrary.hpp[LA8T]: F:公开从已解码图像建立显存特征库并查询相似区域或聚类的接口与存储配置 | R:code:src/features/priv/patch/RoiPatchLibrary.cpp | A:RoiPatchLibrary,RoiPatchConfig,PatchStorage,RoiPatchHit | S:图库驻留于实例，调用串行；聚类输出遵循追加顺序，不按业务 ID 排序
 SAMImagePredictor.h[LA6T]: F:SAM 单图预测公共聚合头文件，转导 SAMImagePredictor.hpp | R:code:src/features/include/inferrt/features/SAMImagePredictor.hpp | A:- | S:-
 SAMImagePredictor.hpp[LA8M]: F:声明 SAM/SAM2 单图 prompt 分割预测器 SAMImagePredictor 及几何后处理接口 | R:code:src/features/SAMImagePredictor.cpp,code:src/model/include/inferrt/model/IModelConfig.hpp | A:SAMImagePredictor,SAMImagePredictorConfig,SAMImagePrompt,SAMImagePrediction,SAMImagePredictOptions | S:默认 StretchSquare 适配 SAM2，SAM v1 须显式设 ResizeLongestSide；默认输出 single-mask token
 
 ===/<repository>/src/features/priv/===
 ImageClusterImpl.cpp[DA7L]: F:组织整图批特征抽取、可选局部 PCA 与 HDBSCAN，生成带输入身份的聚类结果 | R:code:src/features/priv/ImageFeatureExtractor.hpp,code:src/ops/include/inferrt/ops/HDBSCAN.hpp | A:ImageCluster::Impl::cluster | S:局部 PCA 逐图投影，维数同时受通道数和样本数约束
 ImageClusterImpl.hpp[DA6T]: F:声明 ImageCluster::Impl PIMPL 私有类 | R:code:src/features/include/inferrt/features/ImageCluster.hpp,code:src/features/priv/ImageClusterImpl.cpp | A:ImageCluster::Impl | S:-
-ImageFeatureExtractor.cpp[KA8L]: F:装载特征骨干，按所选 CPU 或 GPU 预处理路径执行批量推理并返回向量或张量输出 | R:code:src/features/priv/ImageFeatureExtractor.hpp,code:src/features/include/inferrt/features/FeatureConfig.hpp | A:ImageFeatureExtractor,extractBatch,extractFeatureTensorBatch,extractPreparedTensorBatch | S:空间特征张量保留布局以供区域池化，与整图归一化向量的用途不同
+ImageFeatureExtractor.cpp[KA8L]: F:根据权重或图加载骨干，批量预处理并产生向量或保留布局的特征张量 | R:code:src/features/priv/ImageFeatureExtractor.hpp,code:src/model/include/inferrt/model/ModelFactory.hpp | A:ImageFeatureExtractor | S:空间池化必须保留特征布局，不能使用归一化后的整图向量代替
 ImageFeatureExtractor.hpp[KA7S]: F:声明共享模型提取器，提供按路径、下标或预处理输入批量抽取特征的内部接口 | R:code:src/features/priv/ImageFeatureExtractor.cpp,code:src/features/include/inferrt/features/FeatureConfig.hpp | A:ImageFeatureExtractor,FeatureTensorBatch | S:批数据同时保留特征张量尺寸和图像信息，区域抽取依赖这些坐标依据
 LegacyRoiFeatureExtractor.cpp[KA6L]: F:为指定的 ROIAlign 模式准备空间特征，映射原图区域，经池化和可选 PCA 交付区域向量 | R:code:src/features/priv/LegacyRoiFeatureExtractor.hpp,code:src/features/priv/ImageFeatureExtractor.hpp | A:LegacyRoiFeatureExtractor | S:patch token 特征须先还原空间网格再进行 ROIAlign；只在调用方选择该模式时使用
 LegacyRoiFeatureExtractor.hpp[KA5T]: F:声明旧版 ROIAlign 特征抽取器稳定私有接口 | R:code:src/features/priv/LegacyRoiFeatureExtractor.cpp,code:src/features/include/inferrt/features/RoiFeature.hpp | A:LegacyRoiFeatureExtractor | S:-
@@ -414,17 +415,19 @@ DinoViews.hpp[DA6T]: F:DINO 视图规划器 DinoViewPlanner 与光栅预处理�
 AlexNet.cpp[MA5S]: F:构建AlexNet卷积特征、自适应尺寸对齐与三层全连接分类TensorRT网络 | R:code:src/model/priv/AlexNet.hpp,code:src/model/priv/Layers.hpp | A:AlexNet::buildNetwork | S:由classifier.1.weight反推pooled_hw并Resize对齐，非方形抛异常；支持featureOnly
 AlexNet.hpp[MA4T]: F:声明基于IModelImpl的AlexNet内置模型类与注册键alexnet | R:code:src/model/priv/AlexNet.cpp,code:src/model/priv/IModelImpl.hpp | A:AlexNet | S:-
 BackendRuntime.cpp[RI7M]: F:实现IBackendRuntime通用输入输出描述、能力推导与三大后端工厂分发 | R:code:src/model/include/inferrt/model/BackendRuntime.hpp,code:src/model/priv/BackendRuntime.hpp | A:IBackendRuntime::capabilities,IBackendRuntime::execute,CreateBackendRuntime,SetBackendRuntimeFactoryOverride | S:多输入固定batch须一致；ORT/OV未编译抛NOT_IMPLEMENTED；支持全局测试工厂覆盖
-BackendRuntime.hpp[IR5T]: F:声明私有后端工厂覆盖钩子与ONNX/OpenVINO条件创建函数 | R:code:src/model/priv/BackendRuntime.cpp | A:SetBackendRuntimeFactoryOverride,CreateONNXRuntimeBackend,CreateOpenVINOBackend | S:置于priv边界供测试替换工厂，不改变生产后端选择契约
+BackendRuntime.hpp[IR6T]: F:声明私有图运行时从共享 ONNX 字节加载的接口及后端创建钩子 | R:code:src/model/priv/ONNXRuntimeBackend.cpp,code:src/model/priv/OpenVINOBackend.cpp | A:OnnxMemoryRuntime,CreateONNXRuntimeBackend,CreateOpenVINOBackend | S:图字节的所有权可共享，私有接口不扩充 SDK 后端契约
 BackendUtils.cpp[CC5S]: F:实现TensorRT Dims与core int64/size_t形状互转及默认输出判断 | R:code:src/model/priv/BackendUtils.hpp | A:TensorElementCount,DimsToInt64Shape,DimsToSizeTShape,Int64ShapeToDims,IsDefaultOutputConfig | S:出现<=0未解析维度或越界int32/MAX_DIMS时立即抛异常
 BackendUtils.hpp[CC5T]: F:声明Dims与Shape互转工具并提供动态batch输出维度传播模板 | R:code:src/model/priv/BackendUtils.cpp,code:src/model/priv/ONNXRuntimeBackend.cpp | A:ShapeToDims,PropagateResolvedBatchDimToDynamicOutputs | S:ORT/OV在setTensorShape解析输入batch后须调Propagate同步输出第0维
 BatchNorm.hpp[MA4T]: F:将PyTorch BatchNorm2d四参数折叠为TensorRT逐通道IScaleLayer仿射变换 | R:code:src/model/priv/ResNet.cpp,code:src/model/priv/GoogLeNet.cpp | A:addBatchNorm2d | S:内部malloc临时scale/shift/power数组仅建网期用，缺权重或layer为空断言
-DINO.cpp[MA8L]: F:构建统一DINOv2/DINOv3 ViT骨干网络并注册38个官方与timm变体及SwiGLU变体 | R:code:src/model/priv/DINO.hpp,code:src/model/priv/Layers.hpp | A:DINOTransformer::buildNetwork,DINOTransformer::normalizeModelConfig | S:仅当输入仍为默认224时按spec_.image_size规整；支持官方/timm权重键探测及RoPE编码
-DINO.hpp[MA7S]: F:描述 DINO 系列网络结构、MLP 变体、静态几何与原生模型类的建图及权重整理入口 | R:code:src/model/priv/DINO.cpp,code:src/model/priv/DINOWeights.cpp,code:src/model/priv/LingBotVision.hpp | A:DINOVersion,DINOMlpKind,DINOTransformerSpec,DINOTransformer | S:第零维支持动态 batch；V3 同时承载 DINOv3 与 LingBot 的 RoPE 和存储 token 拓扑
+DINO.cpp[MA8L]: F:从规范权重描述 DINOv2、DINOv3 及派生模型的视觉 Transformer 骨干和命名特征 | R:code:src/model/priv/GraphBuilder.hpp,code:src/model/priv/DINOWeights.cpp | A:DINOTransformer | S:版本决定位置编码与额外 token 布局；DINOv2 的位置表大小必须与输入网格匹配
+DINO.hpp[MA7S]: F:声明 DINO 结构参数、MLP 变体与共用的可移植构图及权重整理入口 | R:code:src/model/priv/DINO.cpp,code:src/model/priv/DINOWeights.cpp | A:DINOTransformer,DINOTransformerSpec,DINOVersion | S:变体共用同一拓扑接口，第零维允许动态 batch
 DINOWeights.cpp[IA7T]: F:把原版 Hugging Face DINOv3 的嵌入、注意力与 MLP 权重整理为原生建图使用的布局 | R:code:src/model/priv/DINO.hpp,code:src/model/priv/DINO.cpp,code:src/model/priv/WeightLoader.hpp | A:DINOTransformer::normalizeWeights | S:只在 V3 且存在 HF 嵌入键时转换。Q/K/V 按顺序合并，缺少的偏置分量置零，三者皆缺则不产生偏置；普通与门控 MLP 依注册模型区分
 GoogLeNet.cpp[MA6M]: F:构建对齐torchvision的GoogLeNet Inception v1网络、ceil池化与中间特征节点 | R:code:src/model/priv/GoogLeNet.hpp,code:src/model/priv/BatchNorm.hpp | A:GoogLeNet::buildNetwork | S:池化统一启用kEXPLICIT_ROUND_UP对齐ceil_mode=True；支持stem/inception/avgpool特征早退
 GoogLeNet.hpp[MA4T]: F:声明GoogLeNet模型实现类、动态batch能力与googlenet注册键 | R:code:src/model/priv/GoogLeNet.cpp,code:src/model/priv/IModelImpl.hpp | A:GoogLeNet | S:-
-IModelImpl.cpp[RM9L]: F:编排模型配置、权重读取与模型级整理、原生网络构建和运行后端替换，维护引擎复用判定 | R:code:src/model/priv/IModelImpl.hpp,code:src/model/priv/WeightLoader.hpp,code:src/model/priv/TensorRTBackend.hpp,code:src/util/include/inferrt/util/FileManifest.hpp | A:IModelImpl::build,IModelImpl::load,IModelImpl::save,IModelImpl::buildOrLoad | S:必须先整理拥有的数据再取得借用视图，持有者活至构建完成；新后端成功后才替换现有实例。复用动态引擎还须检查有效批次范围
-IModelImpl.hpp[IR9L]: F:定义 IModel 的实现边界、运行后端状态及派生模型可定制的配置规整、权重布局和特征裁剪过程 | R:code:src/model/priv/IModelImpl.cpp,code:src/model/include/inferrt/model/IModel.hpp,code:src/model/priv/WeightLoader.hpp | A:IModel::Implementation,IModelImpl,IModelImpl::BuildVariant,IModelImpl::normalizeWeights,IModelImpl::normalizeModelConfig | S:权重整理默认为空操作。执行流优先采用调用指定的流，其次是外部流，最后为内部惰性流
+GraphBuilder.cpp[KA8L]: F:把模型级图运算映射到 TensorRT 网络或标准 ONNX 节点，处理形状、权重与索引类型 | R:code:src/model/priv/GraphBuilder.hpp,code:src/model/priv/OnnxGraph.cpp | A:GraphBuilder | S:动态 batch 由输入形状派生；线性权重在两种后端的布局表达不同
+GraphBuilder.hpp[LA7T]: F:声明构图张量与统一的算子接口，保存一次构建使用的临时常量 | R:code:src/model/priv/GraphBuilder.cpp,code:src/model/priv/OnnxGraph.hpp | A:GraphBuilder,GraphTensor,GraphNames | S:TensorRT 编译期间临时权重仍须存活
+IModelImpl.cpp[RM9L]: F:协调张量权重读取与规范化、原生引擎或内存 ONNX 构建、运行时加载及缓存复用 | R:code:src/model/priv/GraphBuilder.hpp,code:src/model/priv/WeightLoader.hpp,code:src/util/include/inferrt/util/FileManifest.hpp | A:IModelImpl::build,IModelImpl::load,IModelImpl::save,IModelImpl::buildOrLoad | S:原生权重缓存须有匹配清单，不得覆盖外部同名 ONNX；创建权重视图后须保留底层所有者至编译完成
+IModelImpl.hpp[IR9L]: F:定义模型构建、运行后端与缓存的内部边界，并提供注册模型选择可移植建图的扩展点 | R:code:src/model/priv/IModelImpl.cpp,code:src/model/priv/GraphBuilder.hpp | A:IModelImpl,IModel::Implementation | S:仅显式具备可移植拓扑的模型能从张量权重生成图
 Layers.hpp[MA7M]: F:提供动态batch安全的TensorRT建图通用算子如Dims工具、切片、广播、GeLU与LayerNorm | R:code:src/model/priv/DINO.cpp,code:src/model/priv/RFDETR.cpp | A:shapeWithFirstDimOf,slicePreserveFirstDim,broadcastFirstDimLike,addGeluExact,addLayerNorm,addLinear3D | S:广播先Fill零张量再相加绕过Concat无batch广播限制；按TRT_VERSION选LayerNorm API
 LingBotVision.cpp[MA5T]: F:注册LingBot-Vision S/B/L/G规格及下划线与连字符别名模型键 | R:code:src/model/priv/LingBotVision.hpp | A:- | S:共注册12个别名，构图全部复用DINOTransformer
 LingBotVision.hpp[MA5S]: F:定义LingBot-Vision四个ViT-16变体的DINOv3规格与patchTokenSpec | R:code:src/model/priv/LingBotVision.cpp,code:src/model/priv/DINO.hpp | A:makeLingBotVisionSpec,LingBotVisionViTS16,LingBotVisionViTB16,LingBotVisionViTL16,LingBotVisionViTG16 | S:统一512输入、16 patch、4个storage token；ViTG16启用8对齐SplitSwiGLU
@@ -433,10 +436,13 @@ MobileNet.hpp[MA5S]: F:声明MobileNet家族基类及V2、V3Large、V3Small内�
 ModelFeatures.cpp[CA5S]: F:按model_key前缀与关键字映射ResNet、MobileNet、ViT与DINOv2/v3常用特征名 | R:code:src/model/include/inferrt/model/ModelFeatures.hpp | A:modelFeatureNames | S:小写匹配；"vit"特指ViTBasePatch16_224，未知模型返回空向量
 ONNXModel.cpp[MR7M]: F:实现ONNX文件通过TensorRT ONNXParser解析构建、加载及图I/O元数据反向同步 | R:code:src/model/priv/ONNXModel.hpp,code:src/model/priv/IModelImpl.hpp | A:ONNXModel::build,ONNXModel::load,ONNXModel::buildOrLoad,ONNXModel::buildNetwork | S:非TRT后端委托IModelImpl；TRT模式禁featureOnly与中间特征并强制4D正shape
 ONNXModel.hpp[MR5T]: F:声明通用ONNX模型包装类与.onnx扩展名契约 | R:code:src/model/priv/ONNXModel.cpp,code:src/model/priv/IModelImpl.hpp | A:ONNXModel | S:禁手工buildNetwork，仅用于外部图解析或转发至ORT/OpenVINO后端
-ONNXRuntimeBackend.cpp[RR8L]: F:实现基于ONNX Runtime的CPU/CUDA模型加载、推理、独立Session及I/O形状同步 | R:code:src/model/include/inferrt/model/BackendRuntime.hpp,code:src/model/priv/BackendUtils.hpp | A:CreateONNXRuntimeBackend | S:CUDA Provider显式关闭TF32；允许配置自定义input/output名但须存在于图签名中
-OpenVINOBackend.cpp[RR8L]: F:实现基于OpenVINO Core的模型编译、CPU/GPU推理与CompiledModel隔离会话 | R:code:src/model/include/inferrt/model/BackendRuntime.hpp,code:src/model/priv/BackendUtils.hpp | A:CreateOpenVINOBackend | S:不支持动态rank张量；GPU除deviceId 0外映射为GPU.<id>
-RFDETR.cpp[MA8L]: F:构建 RF-DETR 的 DINOv2 主干、多尺度投影、两阶段解码与可选分割头，并注册原生模型 | R:code:src/model/priv/RFDETR.hpp,code:src/model/priv/Layers.hpp | A:RFDETRModel::buildNetwork | S:训练检查点的查询和参考点必须同组且各组完整；推理只借用第一组，已裁成单组的 WTS 仍有效。TopK 用微小偏移消除平局
-RFDETR.hpp[MA7S]: F:定义RF-DETR静态变体规格RFDETRSpec与原生TensorRT模型类 | R:code:src/model/priv/RFDETR.cpp,code:src/model/priv/IModelImpl.hpp | A:RFDETRSpec,RFDETRModel | S:声明动态batch及缓存版本rfdetr-v5；图结构变更须递增以防错用旧engine
+ONNXRuntimeBackend.cpp[RR8L]: F:为文件图或内存 ONNX 创建 CPU 或 CUDA 推理会话，管理输入形状与模型执行 | R:code:src/model/priv/BackendRuntime.hpp,code:src/model/priv/BackendUtils.hpp | A:CreateONNXRuntimeBackend | S:CUDA 提供器关闭 TF32；输入输出绑定须与图签名一致
+OnnxGraph.cpp[ID8M]: F:将节点、值、属性和权重编码为独立标准 ONNX 模型，校验并重排需要转置的常量矩阵 | R:code:src/model/priv/OnnxGraph.hpp | A:OnnxGraph::serialize | S:图包含权重，不要求 Python 导出或额外的数据文件
+OnnxGraph.hpp[DD7T]: F:定义可移植图的张量类型、形状、节点、属性与借用权重的初始化器 | R:code:src/model/priv/OnnxGraph.cpp | A:OnnxGraph,OnnxType,OnnxValue,OnnxInitializer,OnnxAttr,OnnxNode | S:初始化器持有字节视图，在序列化结束前不可释放或移动底层数据
+OpenVINOBackend.cpp[RR8L]: F:从文件或内存 ONNX 读取模型，按目标设备和精度提示编译并创建执行会话 | R:code:src/model/priv/BackendRuntime.hpp,code:src/model/priv/BackendUtils.hpp | A:CreateOpenVINOBackend | S:执行精度提示与用户张量端口类型不同，不可由 FP32 输出类型推断内部精度
+RFDETR.cpp[MA8M]: F:注册检测与分割变体，规范化 RF-DETR 配置并向共享拓扑提供模型参数 | R:code:src/model/priv/RFDETRGraph.cpp,code:src/model/priv/RFDETR.hpp | A:RFDETRModel | S:检测和分割输出契约依变体而定
+RFDETR.hpp[MA7S]: F:声明 RF-DETR 架构规格、模型变体与可移植网络构建扩展点 | R:code:src/model/priv/RFDETR.cpp,code:src/model/priv/RFDETRGraph.cpp | A:RFDETRModel,RFDETRSpec | S:缓存版本须对应网络结构
+RFDETRGraph.cpp[KA8L]: F:实现检测和分割共享的视觉骨干、特征投影与解码器，按配置构建分割头 | R:code:src/model/priv/GraphBuilder.hpp,code:src/model/priv/RFDETR.hpp | A:RFDETRModel | S:推理选用训练权重首组查询；候选按 TopK 排列，低精度的分数扰动可能改变行顺序
 ResNet.cpp[MA6M]: F:构建torchvision风格ResNet-18/34/50/101/152及WideResNet主干与Basic/Bottleneck残差块 | R:code:src/model/priv/ResNet.hpp,code:src/model/priv/BatchNorm.hpp | A:ResNet18::buildNetwork,ResNet50::buildNetwork,WideResNet101_2::buildNetwork | S:采用ResNet V1.5将stride置于Bottleneck 3x3卷积；全局池化假设固定正方形末端尺寸，支持featureOnly
 ResNet.hpp[MA5M]: F:声明ResNet家族基类及7个标准与WideResNet变体模型类 | R:code:src/model/priv/ResNet.cpp,code:src/model/priv/IModelImpl.hpp | A:ResNet,ResNet18,ResNet34,ResNet50,ResNet152,WideResNet101_2 | S:支持仅batch维动态的TensorRT profile
 SAM.cpp[MC8L]: F:SAM/EdgeSAM/SAM2/SAM3分割模型实现及16个变体注册，负责输入输出规范化与TensorRT网络组装 | R:code:src/model/priv/SAM.hpp,code:src/model/priv/SAMCommon.hpp,code:src/model/priv/SAMEncoders.hpp,code:src/model/priv/SAMDecoders.hpp | A:SAMSegmentationModel,SAMSegmentationModel::normalizeModelConfig,SAMSegmentationModel::buildNetwork,SAM::key,SAM2::key,SAM3::key | S:默认单输入输出配置自动扩为5输入(image/point_coords/point_labels/mask_input/has_mask_input)与3输出；输入须为1024正方形且被16整除；low_res_masks由masks克隆；SAM3建图抛ERROR_NOT_IMPLEMENTED
@@ -473,7 +479,7 @@ BSplineInterp.cpp[LM8L]: F:实现一维B-spline插值makeInterpSpline、带平�
 BezierFit.cpp[LM7M]: F:实现弦长参数化chordLengthParameters、最小二乘Bezier曲线拟合fitBezierCurve及Bernstein基函数求值 | R:code:src/ops/include/inferrt/ops/BezierFit.hpp,code:src/core/include/inferrt/core/Exception.hpp | A:chordLengthParameters,fitBezierCurve,evaluateBezierCurve | S:fitBezierCurve要求degree>=1且样本数>=degree+1，法方程奇异时抛ERROR_INVALID_ARGUMENT；evaluateBezierCurve要求控制点数>=2且参数在[0,1]
 CMakeLists.txt[ZB3T]: F:定义ops插件库目标，通过add_plugin_library构建并公开链接inferrt_core | R:code:cmake/AddPluginLibrary.cmake | A:ops,inferrt_core | S:-
 DBSCAN.cpp[LO7M]: F:实现DBSCAN密度聚类算子，含Brute全量配对与KD/Ball树索引两种半径邻域求解路径及并查集连通分量归并 | R:code:src/ops/include/inferrt/ops/DBSCAN.hpp,code:src/ops/priv/ClusteringNeighborhood.hpp,code:src/core/include/inferrt/core/Exception.hpp | A:dbscan | S:eps必须有限正数且min_samples>=1；Brute路径在邻接位图<=256MiB时启用PairAdjacencyCache；边界点取邻域核心点最小簇标签，噪声点标记-1
-HDBSCAN.cpp[LO8L]: F:实现HDBSCAN层次密度聚类算子，含核心距与最小生成树构建、单链接凝聚树压缩、EOM/Leaf选簇及概率打分 | R:code:src/ops/include/inferrt/ops/HDBSCAN.hpp,code:src/ops/priv/ClusteringNeighborhood.hpp,code:src/core/include/inferrt/core/Exception.hpp | A:hdbscan | S:要求num_samples>1、min_cluster_size>=2、alpha>0且min_samples(0默认取min_cluster_size)<=num_samples；支持Brute与索引两路及Eom/Leaf剪枝策略，噪声标记-1
+HDBSCAN.cpp[KA8L]: F:从样本特征或压缩对称距离建立最小生成树，以共享的凝聚树与选簇过程计算标签和概率 | R:code:src/ops/include/inferrt/ops/HDBSCAN.hpp,code:src/ops/priv/ClusteringNeighborhood.hpp | A:hdbscan,hdbscanPrecomputed | S:预计算输入必须逐行给出严格上三角、长度准确且全部非负有限
 NMS.cpp[LO5S]: F:实现二维轴对齐边界框的非极大值抑制(NMS)，按分数降序稳定排序并按IoU阈值贪心过滤重叠框 | R:code:src/ops/include/inferrt/ops/NMS.hpp,code:src/core/include/inferrt/core/Exception.hpp | A:nms | S:stable_sort保同分序，仅IoU严格大于阈值时抑制，校验有限性
 RoIAlign.cpp[LO7M]: F:实现NCHW特征图上的RoIAlign区域双线性插值池化算子，支持自适应采样网格与aligned半像素对齐模式 | R:code:src/ops/include/inferrt/ops/RoIAlign.hpp,code:src/core/include/inferrt/core/Tensor.hpp,code:src/core/include/inferrt/core/Exception.hpp | A:RoIAlign::RoIAlign,RoIAlign::forward,RoIAlign::outputSize,RoIAlign::spatialScale,RoIAlign::samplingRatio,RoIAlign::aligned | S:RoI为5元(batch_ind,x1,y1,x2,y2)并校验batch_ind越界与有限性；aligned=false时无-0.5偏移且宽高下限1.0；sampling_ratio<=0启用自适应网格
 
@@ -482,7 +488,7 @@ BSplineInterp.hpp[LI4T]: F:声明B-spline插值与拟合结果结构BSplineInter
 BezierFit.hpp[LA6T]: F:声明贝塞尔曲线弦长参数化、最小二乘拟合与采样求值接口 | R:code:src/ops/BezierFit.cpp | A:BezierFitResult,chordLengthParameters,fitBezierCurve,evaluateBezierCurve | S:节点与结果按[N,D]行主序展开;parameters为空时自动弦长归一化到[0,1];输出控制点尺寸为[degree+1,D]
 Clustering.hpp[CA6T]: F:定义聚类近邻搜索算法枚举与距离度量枚举 | R:code:src/ops/include/inferrt/ops/DBSCAN.hpp,code:src/ops/include/inferrt/ops/HDBSCAN.hpp,code:src/ops/priv/ClusteringDistance.hpp,code:src/ops/priv/ClusteringTrees.hpp | A:ClusteringAlgorithm,ClusteringMetric | S:注释约定Cosine仅支持Brute算法,KDTree与BallTree不支持余弦距离
 DBSCAN.hpp[LA6T]: F:声明DBSCAN密度聚类配置、结果结构与主计算接口 | R:code:src/ops/DBSCAN.cpp,code:src/ops/include/inferrt/ops/Clustering.hpp | A:DBSCANConfig,DBSCANResult,dbscan | S:样本按[num_samples,num_features]行主序布局;labels中-1表示噪声点
-HDBSCAN.hpp[LA6T]: F:声明HDBSCAN层次密度聚类配置、簇选择策略与主计算接口 | R:code:src/ops/HDBSCAN.cpp,code:src/ops/include/inferrt/ops/Clustering.hpp | A:kDefaultHDBSCANMetric,HDBSCANClusterSelectionMethod,HDBSCANConfig,HDBSCANResult,hdbscan | S:min_samples<=0时自动回退为min_cluster_size;max_cluster_size<=0表示不限制簇大小;labels中-1表示噪声
+HDBSCAN.hpp[LA6T]: F:公开特征矩阵和预计算距离两种 HDBSCAN 入口以及共有的参数、标签与成员概率 | R:code:src/ops/HDBSCAN.cpp | A:HDBSCANConfig,HDBSCANResult,hdbscan,hdbscanPrecomputed | S:度量和邻域算法只应用于原始特征；噪声标签为负一
 NMS.hpp[LA6T]: F:声明CPU端非极大值抑制(NMS)算法公开接口 | R:code:src/ops/NMS.cpp | A:nms | S:输入boxes为[num_boxes,4]行主序[x1,y1,x2,y2];返回按score降序排列的保留索引
 RoIAlign.hpp[LA6S]: F:声明RoIAlign算子配置类及其双重载前向计算接口 | R:code:src/ops/RoIAlign.cpp | A:RoIAlign,RoIAlign::forward,RoIAlign::outputHeight,RoIAlign::outputWidth,RoIAlign::spatialScale,RoIAlign::samplingRatio | S:input需为NCHW四维布局;rois为[num_rois,5]且首列为batch_idx;sampling_ratio<=0时自适应采样点数
 
@@ -526,7 +532,7 @@ Timing.hpp[CC5T]: F:声明steady_clock毫秒耗时计算、统计摘要与统一
 Buffers.cpp[DH4T]: F:实现CUDA设备、普通主机与页锁定内存分配释放仿函数 | R:code:src/model/include/inferrt/model/Buffers.hpp | A:DeviceAllocator::operator(),DeviceFree::operator(),HostAllocator::operator(),HostFree::operator(),PinnedHostAllocator::operator(),PinnedHostFree::operator() | S:分配0字节直接返回空指针true；非零失败返回false并由cudaFreeHost与cudaFree释放
 CMakeLists.txt[FV7T]: F:构建模型插件，按开关选择图后端，并私有链接 TensorRT、miniz 与 JSON 读取依赖 | R:code:src/CMakeLists.txt,code:3rdparty/miniz/miniz.c,code:3rdparty/miniz/LICENSE | A:inferrt_model,inferrt_miniz_internal,inferrt_json_internal | S:miniz 以对象编入模型库并单独安装许可；内部 JSON 头不导出给 SDK 消费者。可选 OpenVINO 插件有构建顺序要求
 IModel.cpp[IR7M]: F:转发IModel公共契约至内部Implementation并校验指针有效性 | R:code:src/model/include/inferrt/model/IModel.hpp,code:src/model/priv/IModelImpl.hpp | A:IModel::build,IModel::save,IModel::load,IModel::buildOrLoad,IModel::infer,IModel::execute | S:impl_为空抛INVALID_OPERATION；setStream/clearStream与执行流解析透传内部实现
-ModelFactory.cpp[RM8S]: F:维护线程安全全局模型注册表与按归一化名称创建模型实例 | R:code:src/model/include/inferrt/model/ModelFactory.hpp,code:src/model/include/inferrt/model/ModelFactory.h | A:RegisterModel,CreateModel,isSupportedModel,getRegisteredModelNames,describePatchTokens | S:shared_mutex保护静态map；名称去空白转小写；patch_size或channels<=0抛异常
+ModelFactory.cpp[RM8S]: F:维护按名称创建模型的注册表并集中识别原生张量权重后缀 | R:code:src/model/include/inferrt/model/ModelFactory.hpp | A:RegisterModel,CreateModel,isModelWeightsFile,describePatchTokens | S:后缀判断只决定走哪个入口，不证明权重布局匹配注册模型
 ModelRuntime.cpp[RD7M]: F:解析并校验<backend>:<device>运行目标与设备序号规整 | R:code:src/model/include/inferrt/model/ModelRuntime.hpp | A:ModelRuntime::parse,ModelRuntime::validate,ModelRuntime::deviceName,ModelRuntime::toString | S:裸GPU默认TensorRT、裸CPU默认ONNXRuntime；CPU deviceId规整为0；TRT+CPU抛NOT_IMPLEMENTED
 Utils.cpp[CC6M]: F:实现张量元素统计、维度文本格式化、标签读取与ImageNet图像预处理 | R:code:src/model/include/inferrt/model/Utils.hpp | A:elementCount,dataTypeToString,readImagenetLabels,ImageNetUtil::preprocessWithGeometry,ImageNetUtil::imageToTensorCHW | S:标签读取固定1000行；preprocess输入需CV_8U且CHW转换需CV_32F，支持pad_after_normalize
 
@@ -539,7 +545,7 @@ IModelConfig.hpp[DM8M]: F:定义模型构建运行配置及正shape、命名唯�
 IParams.hpp[IH3T]: F:定义后端无关执行流句柄别名StreamHandle | R:code:src/model/include/inferrt/model/IModel.hpp | A:StreamHandle | S:-
 Logging.hpp[CL4T]: F:定义独立于日志后端的LogLevel枚举与Logger分级接口 | R:code:src/model/priv/IModelImpl.cpp | A:LogLevel,Logger | S:-
 ModelFactory.h[IM5T]: F:提供静态模型自动注册宏与patchTokenSpec编译期探测 | R:code:src/model/ModelFactory.cpp,code:src/model/include/inferrt/model/ModelFactory.hpp | A:INFERRT_REGISTER_MODEL | S:通过requires探测patchTokenSpec，无需实例化即可提取patch规格
-ModelFactory.hpp[IM6T]: F:声明模型工厂注册、按名创建及ViT patch token元数据查询接口 | R:code:src/model/ModelFactory.cpp,code:src/model/include/inferrt/model/ModelFactory.h | A:ModelCreator,PatchTokenMetadata,ModelRegistrar,RegisterModel,CreateModel,describePatchTokens | S:ModelRegistrar构造时注册工厂，支持传入可选IModelConfig注入运行配置
+ModelFactory.hpp[IM6T]: F:公开模型注册、按名创建、权重文件识别与 patch 元数据查询接口 | R:code:src/model/ModelFactory.cpp | A:ModelRegistrar,RegisterModel,CreateModel,isModelWeightsFile,describePatchTokens | S:查询 patch 元数据无需构建模型
 ModelFeatures.hpp[IA5T]: F:声明按模型key查询内置骨干常用中间特征张量名列表的接口 | R:code:src/model/priv/ModelFeatures.cpp | A:modelFeatureNames | S:返回值可直接用于IModelConfig::setFeatureTensorNames
 ModelRuntime.hpp[RD7S]: F:定义ModelRuntime后端枚举、计算设备与运行时字符串互转模型 | R:code:src/model/ModelRuntime.cpp | A:ModelRuntime,ModelRuntime::Backend,ModelRuntime::Device | S:默认TensorRT配GPU:0；TensorRT+CPU不合法须经validate或parse拦截
 Utils.hpp[CC5T]: F:声明CUDA错误检查、张量维度格式化与ImageNet图像预处理工具 | R:code:src/model/Utils.cpp | A:checkCuda,setCudaDevice,readImagenetLabels,ImageNetUtil | S:-
@@ -611,7 +617,7 @@ dinov2_vits14_reg4.json[FC5T]: F:为 DINOv2 ViT-S/14 reg4 区域检索指定骨�
 dinov3_vits16.json[FC5T]: F:为 DINOv3 ViT-S/16 配置权重、图库分片、描述子、检索与运行参数 | R:code:samples/features/dino_region_search/SampleDinoRegionSearch.cpp | A:- | S:编码边长 512，粗描述维度 96，默认不开启判定阈值
 
 ===/<repository>/samples/search/===
-CMakeLists.txt[FV4T]: F:选择整图、ROI 与 ROI 检索性能三个 Faiss 示例子目录 | R:code:samples/CMakeLists.txt | A:- | S:-
+CMakeLists.txt[FV4T]: F:注册整图与 ROI 的检索示例及两种 GPU 路径的评测程序 | R:code:samples/search/roi_patch_eval/CMakeLists.txt | A:- | S:-
 LabelMe.hpp[IA5T]: F:按文件名顺序将 LabelMe 标注读取为带标签的 ROI 特征输入 | R:code:src/internal/JsonHelpers.hpp,code:src/features/include/inferrt/features/RoiFeature.hpp | A:LabelMeRoi,loadLabelMeRois | S:两个点作为矩形对角点，其余非退化轮廓保留多边形；读取的 ROI 顺序决定编号
 
 ===/<repository>/samples/search/benchmark_roi_search/===
@@ -646,7 +652,7 @@ CMakeLists.txt[FV7T]: F:构建 search 共享库，向调用方传递 core、util
 ImageSearch.cpp[EA6S]: F:实现整图检索公共门面，转交建库、装载与查询，并复用 features 的图库文件操作 | R:code:src/search/priv/ImageSearchImpl.hpp,code:src/features/include/inferrt/features/FeatureConfig.hpp | A:ImageSearch,ImageSearch::buildOrLoad,ImageSearch::search | S:既支持图库目录也支持带显式 ID 的图像集合
 ImageSearchFLow.md[SA5S]: F:说明整图特征提取、索引构建或复用和查询流程，以及 RAM 与磁盘索引旁路文件 | R:code:src/search/priv/ImageSearchImpl.cpp,code:src/search/priv/ImageSearchFaissIndex.cpp | A:- | S:磁盘倒排列表仅用于 CPU Faiss；GPU 使用内存索引
 RoiSearch.cpp[EA6T]: F:公开 ROI 索引构建与装载、区域查询、按 ID 检索与复用上一查询向量的操作 | R:code:src/search/priv/RoiSearchImpl.hpp | A:RoiSearch,RoiSearch::search,RoiSearch::searchByRoiId,RoiSearch::repeatSearch | S:-
-RoiSearchFlow.md[SA5T]: F:说明 ROI 特征构建、精确内积检索、按区域身份查询与调整结果数的调用方式 | R:code:src/search/priv/RoiSearchImpl.cpp,code:src/features/include/inferrt/features/RoiFeatureEncoder.hpp | A:- | S:repeatSearch 复用上次查询向量，不重复执行模型推理
+RoiSearchFlow.md[SA5T]: F:指引使用持久化 Faiss 或已解码帧的 GPU patch 库进行 ROI 搜索 | R:code:src/search/priv/RoiSearchImpl.cpp,code:samples/search/roi_patch_eval/README.md | A:- | S:复用上一查询向量的功能属于 Faiss 路径
 
 ===/<repository>/src/search/include/inferrt/search/===
 ImageSearch.h[LA4T]: F:提供 search 命名空间下整图检索的公共包含入口 | R:code:src/search/include/inferrt/search/ImageSearch.hpp | A:- | S:-
@@ -697,3 +703,15 @@ PoseSearch.hpp[LA7T]: F:定义模型域、层、角度尺度区间和位姿候�
 LICENSE[SV4T]: F:记录 miniz 随源码和二进制分发时须附带的版权及许可声明 | R:code:src/model/CMakeLists.txt | A:- | S:安装包将此文件重命名为 miniz-LICENSE
 miniz.c[LD6L]: F:提供内嵌 ZIP 档案索引、解压与回调读取的上游 miniz 实现，供读取 PyTorch 检查点 | R:code:3rdparty/miniz/miniz.h,code:src/model/CMakeLists.txt,code:src/model/priv/WeightLoader.cpp | A:mz_zip_reader_init,mz_zip_reader_file_stat,mz_zip_reader_end | S:通过模型库私有对象编入；启用的 API 子集由构建定义决定，安装包无需额外的 miniz 动态库
 miniz.h[LD6L]: F:定义上游 miniz 档案结构、读回调、解压入口及编译特性开关 | R:code:3rdparty/miniz/miniz.c,code:src/model/CMakeLists.txt,code:src/model/priv/WeightLoader.cpp | A:mz_zip_archive,mz_zip_archive_file_stat,mz_zip_reader_init,mz_zip_reader_end | S:使用方与对象库须取得相同的 MINIZ_NO_* 编译定义；头文件不进入 SDK 公共接口
+
+===/<repository>/samples/search/roi_patch_eval/===
+CMakeLists.txt[FV4T]: F:链接 ROI 特征、Faiss GPU 与内部划分文件读取依赖构建评测程序 | R:code:samples/search/roi_patch_eval/Evaluate.cpp | A:roi_patch_eval | S:-
+Evaluate.cpp[TP6M]: F:在同一图库与留出集对比 patch 特征库和旧 GPU 精确检索，或对同序特征执行聚类 | R:code:src/features/include/inferrt/features/RoiPatchLibrary.hpp,code:src/features/include/inferrt/features/RoiFeatureEncoder.hpp | A:main | S:补足五十个 ROI 仅用于计时，不进入标注命中统计；聚类计时剔除编码
+README.md[SP5T]: F:记录 NXNY 固定划分的检索质量、图库构建与查询时间以及聚类对照口径 | R:code:samples/search/roi_patch_eval/Evaluate.cpp | A:- | S:没有独立簇真值，簇数及噪声数不能当作质量排名
+
+===/<repository>/src/features/priv/patch/===
+Crop.cu[KH7S]: F:在 CUDA 流上裁剪图像、转换编码器输入布局并计算区域覆盖权重 | R:code:src/features/priv/patch/Crop.cuh | A:cropDirect,convertHalf | S:缩放策略与编码器输入格式分开选择；多边形掩膜影响有效空间权重
+Crop.cuh[IH5T]: F:定义图像与 ROI 坐标映射、掩膜位置及设备预处理调用参数 | R:code:src/features/priv/patch/Crop.cu | A:Meta,cropDirect,convertHalf | S:-
+PatchSearch.cu[KH8M]: F:实现空间单元池化与编码、粗排候选选择和局部 patch 匹配重排 | R:code:src/features/priv/patch/Vectors.cuh | A:poolNative,rankPatches,mergeCandidates | S:匹配有方向性，聚类需要合并双向评分；无效单元不作为目标证据
+RoiPatchLibrary.cpp[AA8L]: F:管理 TensorRT 编码器与显存特征库，批量追加、查询并生成用于密度聚类的距离 | R:code:src/features/priv/patch/Vectors.cuh,code:src/ops/include/inferrt/ops/HDBSCAN.hpp | A:RoiPatchLibrary::append,RoiPatchLibrary::search,RoiPatchLibrary::cluster | S:搜索映射回调用方的 ROI 标识，聚类遍历图库对而非复用粗排候选
+Vectors.cuh[CH7T]: F:定义图库行视图、按存储精度的指针寻址、粗排与空间匹配核的内部调用契约 | R:code:src/features/priv/patch/PatchSearch.cu | A:Vectors,Hit,poolNative,rankPatches | S:行跨度有填充，特征与有效位按不同步长定位

@@ -713,11 +713,6 @@ Arguments parseArguments(int argc, char *argv[])
     args.repeat              = timing.repeat;
     args.family              = modelFamily(args.model_name);
 
-    if (args.runtime.backend() != irt::model::ModelRuntime::Backend::TensorRT || !args.runtime.isGpu())
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "Segmentation sample currently requires TensorRT/GPU");
-    }
     if (args.input_size_explicit && args.input_size <= 0)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "--input-size must be positive");
@@ -773,7 +768,8 @@ int main(int argc, char *argv[])
             config->setNumClasses(args.num_classes);
         }
 
-        auto model = irt::model::CreateModel(args.model_name, std::move(config));
+        auto model = irt::model::CreateModel(
+            irt::model::isModelWeightsFile(args.weights_file) ? args.model_name : "onnx", std::move(config));
         if (!model)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to create model: %s",
@@ -836,8 +832,9 @@ int main(int argc, char *argv[])
                                                                static_cast<int>(input_dims[2]), letterbox);
         const auto    preprocess_end = Clock::now();
 
-        const cudaStream_t stream = reinterpret_cast<cudaStream_t>(model->resolveExecutionStream());
-        DeviceBuffer device_input(elementCount(input_dims), irt::TensorDataType::F32);
+        const bool         native = args.runtime.backend() == irt::model::ModelRuntime::Backend::TensorRT;
+        const cudaStream_t stream = native ? reinterpret_cast<cudaStream_t>(model->resolveExecutionStream()) : nullptr;
+        DeviceBuffer       device_input(native ? elementCount(input_dims) : 0, irt::TensorDataType::F32);
 
         std::vector<irt::Shape> output_dims;
         std::vector<DeviceBuffer>   device_outputs;
@@ -855,25 +852,43 @@ int main(int argc, char *argv[])
                                      "Segmentation sample expects float32 outputs");
             }
             output_dims.push_back(dims);
-            device_outputs.emplace_back(elementCount(dims), type);
+            if (native)
+                device_outputs.emplace_back(elementCount(dims), type);
             host_outputs.emplace_back(elementCount(dims), type);
             std::cout << "Output " << output_name << " dims=[" << dimsToCsv(dims) << "]" << std::endl;
         }
 
         std::vector<irt::BufferView> buffers;
         buffers.reserve(1 + output_names.size());
-        buffers.push_back(irt::BufferView::fromBytes(device_input.data(), device_input.sizeBytes(),
-                                                     irt::MemoryKind::DEVICE, input_names.front()));
-        for (size_t index = 0; index < device_outputs.size(); ++index)
+        if (native)
+            buffers.push_back(irt::BufferView::fromBytes(device_input.data(), device_input.sizeBytes(),
+                                                         irt::MemoryKind::DEVICE, input_names.front()));
+        else
+            buffers.push_back(irt::BufferView::fromBytes(input_tensor.data(), input_tensor.size() * sizeof(float),
+                                                         irt::MemoryKind::HOST, input_names.front()));
+        for (size_t index = 0; index < host_outputs.size(); ++index)
         {
-            buffers.push_back(irt::BufferView::fromBytes(device_outputs[index].data(), device_outputs[index].sizeBytes(),
-                                                         irt::MemoryKind::DEVICE, output_names[index]));
+            if (!native)
+                buffers.push_back(irt::BufferView::fromBytes(host_outputs[index].data(),
+                                                             host_outputs[index].sizeBytes(), irt::MemoryKind::HOST,
+                                                             output_names[index]));
+            else
+                buffers.push_back(irt::BufferView::fromBytes(device_outputs[index].data(),
+                                                             device_outputs[index].sizeBytes(), irt::MemoryKind::DEVICE,
+                                                             output_names[index]));
         }
 
         auto run_inference_once = [&]() -> IterationTiming
         {
             IterationTiming timing;
 
+            if (!native)
+            {
+                const auto start = Clock::now();
+                model->infer(buffers);
+                timing.inference_ms = elapsedMs(start, Clock::now());
+                return timing;
+            }
             const auto h2d_start = Clock::now();
             checkCuda(cudaMemcpyAsync(device_input.data(), input_tensor.data(), device_input.sizeBytes(),
                                       cudaMemcpyHostToDevice, stream),

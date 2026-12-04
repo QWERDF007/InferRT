@@ -108,8 +108,7 @@ TEST(HDBSCANTest, TreeAlgorithmsMatchBruteForSupportedNonEuclideanMetrics)
         brute_config.metric           = metric_case.metric;
         brute_config.minkowski_p      = metric_case.minkowski_p;
 
-        const auto expected
-            = irt::ops::hdbscan(data.samples.data(), data.num_samples, data.num_features, brute_config);
+        const auto expected = irt::ops::hdbscan(data.samples.data(), data.num_samples, data.num_features, brute_config);
 
         for (const auto algorithm : {irt::ops::ClusteringAlgorithm::KDTree, irt::ops::ClusteringAlgorithm::BallTree})
         {
@@ -167,4 +166,25 @@ TEST(HDBSCANTest, RejectsInvalidArguments)
     config.alpha     = 1.0;
     config.leaf_size = 0;
     EXPECT_THROW((void)irt::ops::hdbscan(samples.data(), 2, 2, config), irt::Exception);
+}
+
+TEST(HDBSCANTest, CondensedDistancesMatchFeatureClustering)
+{
+    const std::vector<float> x{0, 1, 3, 20, 21, 23};
+    std::vector<float>       distances;
+    for (size_t i = 0; i < x.size(); ++i)
+        for (size_t j = i + 1; j < x.size(); ++j) distances.push_back(x[j] - x[i]);
+    irt::ops::HDBSCANConfig config;
+    config.min_cluster_size = 2;
+    config.algorithm        = irt::ops::ClusteringAlgorithm::Brute;
+    config.metric           = irt::ops::ClusteringMetric::Manhattan;
+    config.alpha            = 1.5;
+    const auto expected     = irt::ops::hdbscan(x.data(), x.size(), 1, config);
+    const auto actual       = irt::ops::hdbscanPrecomputed(distances, x.size(), config);
+    EXPECT_EQ(expected.labels, actual.labels);
+    EXPECT_EQ(expected.probabilities, actual.probabilities);
+    distances[0] = -1;
+    EXPECT_THROW(irt::ops::hdbscanPrecomputed(distances, x.size(), config), irt::Exception);
+    distances.pop_back();
+    EXPECT_THROW(irt::ops::hdbscanPrecomputed(distances, x.size(), config), irt::Exception);
 }

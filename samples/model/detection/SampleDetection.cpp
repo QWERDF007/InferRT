@@ -824,14 +824,7 @@ int main(int argc, char *argv[])
             std::cerr << "Unsupported model: " << args.model_name << std::endl;
             return -1;
         }
-        const bool onnx_weights = isOnnxWeightsFile(args.weights_file);
-        if (args.family == DetectionFamily::RFDETR && !onnx_weights
-            && args.runtime.backend() != irt::model::ModelRuntime::Backend::TensorRT)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "RF-DETR native weight path in the detection sample requires TensorRT backend; .onnx "
-                                 "weights can run on any backend");
-        }
+        const bool native_weights = irt::model::isModelWeightsFile(args.weights_file);
 
         fs::path project_root = irt::util::findProjectRoot(argv[0], {kDefaultImagePath, kDefaultLabelPath}, __FILE__);
         fs::path image_path   = args.image_path.empty() ? project_root / kDefaultImagePath : args.image_path;
@@ -840,7 +833,7 @@ int main(int argc, char *argv[])
         auto config = std::make_unique<irt::model::IModelConfig>();
         config->setRuntime(args.runtime);
         config->setPrecision(args.precision);
-        if (args.runtime.backend() == irt::model::ModelRuntime::Backend::TensorRT)
+        if (native_weights)
         {
             if (args.family == DetectionFamily::YOLO)
             {
@@ -856,7 +849,7 @@ int main(int argc, char *argv[])
             {
                 config->setNumClasses(args.num_classes);
             }
-            if (args.family == DetectionFamily::RFDETR && !onnx_weights && args.input_size_explicit)
+            if (args.family == DetectionFamily::RFDETR && args.input_size_explicit)
             {
                 config->setInputShape(irt::Shape{args.batch_max, 3, args.input_size, args.input_size});
                 if (args.batch_max > 1)
@@ -867,9 +860,7 @@ int main(int argc, char *argv[])
         }
 
         const std::string runtime_model_name
-            = args.runtime.backend() == irt::model::ModelRuntime::Backend::TensorRT
-                  ? (onnx_weights ? "onnx" : args.model_name)
-                  : "onnx";
+            = native_weights ? args.model_name : "onnx";
         auto model = irt::model::CreateModel(runtime_model_name, std::move(config));
         if (!model)
         {

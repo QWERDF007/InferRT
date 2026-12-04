@@ -4,6 +4,7 @@
 
 #include <memory>
 #include <string>
+#include <filesystem>
 #include <vector>
 
 namespace irt::model {
@@ -56,6 +57,9 @@ INFERRT_MODEL_API bool RegisterModel(const std::string &name, ModelCreator creat
  * @return 已注册返回 true，否则返回 false。
  */
 INFERRT_MODEL_API bool isSupportedModel(const std::string &name);
+
+/** @brief Whether the artifact needs the registered network to interpret its weights. */
+INFERRT_MODEL_API bool isModelWeightsFile(const std::filesystem::path &path);
 
 /**
  * @brief 获取当前全局模型注册表中的模型名称。

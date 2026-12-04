@@ -1,4 +1,4 @@
-#include <inferrt/model/BackendRuntime.hpp>
+#include "BackendRuntime.hpp"
 #include "BackendUtils.hpp"
 
 #include <inferrt/core/Exception.hpp>
@@ -115,11 +115,14 @@ ov::Shape CoreShapeToSizeTShape(const irt::Shape &shape, const std::string &tens
     return result;
 }
 
-std::string PortName(const ov::Output<const ov::Node> &port)
+std::string PortName(const ov::Output<const ov::Node> &port, const std::vector<std::string> &preferred)
 {
     const auto &tensor = port.get_tensor();
     if (!tensor.get_names().empty())
     {
+        for (const auto &name : preferred)
+            if (tensor.get_names().count(name))
+                return name;
         return tensor.get_any_name();
     }
     return port.get_node()->get_friendly_name();
@@ -268,7 +271,7 @@ private:
     std::unordered_map<std::string, TensorInfo> output_info_;
 };
 
-class OpenVINOBackend final : public irt::model::IBackendRuntime
+class OpenVINOBackend final : public OnnxMemoryRuntime
 {
 public:
     ModelRuntime::Backend backend() const noexcept override
@@ -286,11 +289,28 @@ public:
                                  model_file.c_str());
         }
 
+        loadProgram(config, model_file, {}, [&] { return core_.read_model(model_path); });
+    }
+
+    void loadOnnx(const std::shared_ptr<const std::string> &graph, const IModelConfig &config,
+                  const std::string &model_name, const std::filesystem::path &cache_dir) override
+    {
+        loadProgram(config, model_name, cache_dir, [&] { return core_.read_model(*graph, ov::Tensor{}); });
+    }
+
+private:
+    template<class Read>
+    void loadProgram(const IModelConfig &config, const std::string &model_file, const std::filesystem::path &cache_dir,
+                     Read read)
+    {
         try
         {
-            auto new_model = core_.read_model(model_path);
-            auto new_compiled_model = core_.compile_model(new_model, DeviceName(config.runtime()),
-                                                          ov::hint::inference_precision(ov::element::f32));
+            auto       new_model = read();
+            ov::AnyMap properties{ov::hint::inference_precision(
+                config.precision() == ModelPrecision::FP16 ? ov::element::f16 : ov::element::f32)};
+            if (!cache_dir.empty())
+                properties.emplace(ov::cache_dir(cache_dir.string()));
+            auto new_compiled_model = core_.compile_model(new_model, DeviceName(config.runtime()), properties);
             auto new_infer_request = new_compiled_model.create_infer_request();
             std::vector<std::string>                    new_input_names;
             std::vector<std::string>                    new_output_names;
@@ -438,7 +458,7 @@ private:
 
         for (const auto &input : inputs)
         {
-            auto name = PortName(input);
+            auto name = PortName(input, config.inputTensorNames());
             input_names.push_back(name);
             auto dims         = PartialShapeToCoreShape(input.get_partial_shape());
             input_info[name]  = TensorInfo{dims, dims, input.get_element_type(),
@@ -448,7 +468,7 @@ private:
         std::vector<std::string> graph_output_names;
         for (const auto &output : outputs)
         {
-            auto name = PortName(output);
+            auto name = PortName(output, config.outputTensorNames());
             graph_output_names.push_back(name);
             auto dims          = PartialShapeToCoreShape(output.get_partial_shape());
             output_info[name]  = TensorInfo{dims, dims, output.get_element_type(),

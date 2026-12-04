@@ -87,7 +87,12 @@ public:
      * @param network TensorRT 网络定义。
      * @param weights_map 从 `.wts` 读取的权重表。
      */
-    void buildNetwork(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map) override;
+    bool supportsPortableGraph() const noexcept override
+    {
+        return true;
+    }
+
+    void buildGraph(priv::GraphBuilder &graph, const WeightsMap &weights_map) override;
 
 protected:
     /**

@@ -195,11 +195,8 @@ private:
     int64_t              first_{-1};
 };
 
-void validateInputs(const float *samples, int64_t num_samples, int64_t num_features, const HDBSCANConfig &config)
+void validateClusterConfig(int64_t num_samples, const HDBSCANConfig &config)
 {
-    detail::validateSampleMatrix(samples, num_samples, num_features);
-    detail::validateNeighborSearchConfig(config.algorithm, config.leaf_size);
-    detail::validateMetricConfig(config.metric, config.minkowski_p);
     if (num_samples <= 1)
     {
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "HDBSCAN requires more than one sample, got %lld",
@@ -1355,7 +1352,10 @@ HDBSCANResult getClusters(const std::vector<CondensedNode> &condensed_tree, cons
 
 HDBSCANResult hdbscan(const float *samples, int64_t num_samples, int64_t num_features, const HDBSCANConfig &config)
 {
-    validateInputs(samples, num_samples, num_features, config);
+    detail::validateSampleMatrix(samples, num_samples, num_features);
+    detail::validateNeighborSearchConfig(config.algorithm, config.leaf_size);
+    detail::validateMetricConfig(config.metric, config.minkowski_p);
+    validateClusterConfig(num_samples, config);
 
     const int64_t min_samples = config.min_samples == 0 ? config.min_cluster_size : config.min_samples;
     if (config.algorithm == ClusteringAlgorithm::Brute)
@@ -1411,6 +1411,27 @@ HDBSCANResult hdbscan(const float *samples, int64_t num_samples, int64_t num_fea
     const auto linkage        = makeSingleLinkage(mst, num_samples);
     const auto condensed_tree = condenseTree(linkage, config.min_cluster_size);
     return getClusters(condensed_tree, config);
+}
+
+HDBSCANResult hdbscanPrecomputed(std::span<const float> distances, int64_t num_samples, const HDBSCANConfig &config)
+{
+    validateClusterConfig(num_samples, config);
+    const auto n = static_cast<size_t>(num_samples);
+    if (n > std::numeric_limits<size_t>::max() / (n - 1) || distances.size() != n * (n - 1) / 2
+        || std::any_of(distances.begin(), distances.end(), [](float d) { return !std::isfinite(d) || d < 0; }))
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid condensed distance matrix");
+    const auto distance = [&](size_t i, size_t j) -> double
+    {
+        if (i > j)
+            std::swap(i, j);
+        return i == j ? 0.0 : distances[distances.size() - (n - i) * (n - i - 1) / 2 + j - i - 1];
+    };
+    const auto k    = config.min_samples ? config.min_samples : config.min_cluster_size;
+    const auto core = bruteCoreSearchDistancesWithDistance(num_samples, k, config.alpha, distance);
+    // Distances are already in output units; Manhattan uses the identity reachability transform.
+    const auto mst
+        = minimumSpanningTreeWithDistance(num_samples, config.alpha, ClusteringMetric::Manhattan, 1.0, core, distance);
+    return getClusters(condenseTree(makeSingleLinkage(mst, num_samples), config.min_cluster_size), config);
 }
 
 } // namespace irt::ops

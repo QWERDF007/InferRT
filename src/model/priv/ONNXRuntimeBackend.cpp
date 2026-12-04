@@ -1,4 +1,4 @@
-#include <inferrt/model/BackendRuntime.hpp>
+#include "BackendRuntime.hpp"
 #include "BackendUtils.hpp"
 
 #include <inferrt/core/Exception.hpp>
@@ -7,8 +7,8 @@
 
 #include <filesystem>
 #include <memory>
-#include <string>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -80,18 +80,6 @@ Ort::SessionOptions MakeSessionOptions(const bool use_gpu, const int device_id)
         session_options.AppendExecutionProvider_CUDA_V2(*cuda_options);
     }
     return session_options;
-}
-
-std::unique_ptr<Ort::Session> CreateOrtSession(const std::shared_ptr<Ort::Env> &env,
-                                               const std::filesystem::path &model_path, const bool use_gpu,
-                                               const int device_id)
-{
-    if (!env)
-    {
-        throw irt::Exception(Status::ERROR_INTERNAL, "ONNX Runtime environment is not initialized");
-    }
-    auto session_options = MakeSessionOptions(use_gpu, device_id);
-    return std::make_unique<Ort::Session>(*env, model_path.c_str(), session_options);
 }
 
 void ValidateOrtBuffer(const irt::BufferView &view, const TensorInfo &info, const std::string &tensor_name,
@@ -189,7 +177,7 @@ void ExecuteOrt(Ort::Session &session, const std::vector<std::string> &input_nam
 class ONNXRuntimeSession final : public irt::ITensorRuntimeSession
 {
 public:
-    ONNXRuntimeSession(std::shared_ptr<Ort::Env> env, std::unique_ptr<Ort::Session> session,
+    ONNXRuntimeSession(std::shared_ptr<Ort::Env> env, std::shared_ptr<Ort::Session> session,
                        std::vector<std::string> input_names, std::vector<std::string> output_names,
                        std::unordered_map<std::string, TensorInfo> input_info,
                        std::unordered_map<std::string, TensorInfo> output_info)
@@ -255,14 +243,14 @@ public:
 
 private:
     std::shared_ptr<Ort::Env>                      env_;
-    std::unique_ptr<Ort::Session>                 session_;
+    std::shared_ptr<Ort::Session>                  session_;
     std::vector<std::string>                      input_names_;
     std::vector<std::string>                      output_names_;
     std::unordered_map<std::string, TensorInfo>   input_info_;
     std::unordered_map<std::string, TensorInfo>   output_info_;
 };
 
-class ONNXRuntimeBackend final : public irt::model::IBackendRuntime
+class ONNXRuntimeBackend final : public OnnxMemoryRuntime
 {
 public:
     ModelRuntime::Backend backend() const noexcept override
@@ -279,11 +267,26 @@ public:
                                  model_file.c_str());
         }
 
+        loadProgram(config, model_name, [&](auto &env, auto &options)
+                    { return std::make_shared<Ort::Session>(env, model_path.c_str(), options); });
+    }
+
+    void loadOnnx(const std::shared_ptr<const std::string> &graph, const IModelConfig &config,
+                  const std::string &model_name, const std::filesystem::path &) override
+    {
+        loadProgram(config, model_name, [&](auto &env, auto &options)
+                    { return std::make_shared<Ort::Session>(env, graph->data(), graph->size(), options); });
+    }
+
+private:
+    template<class Load>
+    void loadProgram(const IModelConfig &config, const std::string &model_name, Load load)
+    {
         try
         {
             auto new_env = std::make_shared<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, model_name.c_str());
-            auto new_session = CreateOrtSession(new_env, model_path, config.runtime().isGpu(),
-                                                config.runtime().deviceId());
+            auto options     = MakeSessionOptions(config.runtime().isGpu(), config.runtime().deviceId());
+            auto new_session = load(*new_env, options);
             std::vector<std::string>                    new_input_names;
             std::vector<std::string>                    new_output_names;
             std::unordered_map<std::string, TensorInfo> new_input_info;
@@ -292,9 +295,6 @@ public:
 
             env_.swap(new_env);
             session_.swap(new_session);
-            model_path_.swap(model_path);
-            use_gpu_   = config.runtime().isGpu();
-            device_id_ = config.runtime().deviceId();
             input_names_.swap(new_input_names);
             output_names_.swap(new_output_names);
             input_info_.swap(new_input_info);
@@ -306,12 +306,12 @@ public:
         }
         catch (const Ort::Exception &e)
         {
-            throw irt::Exception(Status::ERROR_INTERNAL, "ONNX Runtime error while loading %s: %s", model_file.c_str(),
+            throw irt::Exception(Status::ERROR_INTERNAL, "ONNX Runtime error while loading %s: %s", model_name.c_str(),
                                  e.what());
         }
         catch (const std::exception &e)
         {
-            throw irt::Exception(Status::ERROR_INTERNAL, "ONNX Runtime error while loading %s: %s", model_file.c_str(),
+            throw irt::Exception(Status::ERROR_INTERNAL, "ONNX Runtime error while loading %s: %s", model_name.c_str(),
                                  e.what());
         }
     }
@@ -400,9 +400,8 @@ public:
         ensureLoaded();
         try
         {
-            auto session = CreateOrtSession(env_, model_path_, use_gpu_, device_id_);
-            return std::make_unique<ONNXRuntimeSession>(env_, std::move(session), input_names_, output_names_,
-                                                        input_info_, output_info_);
+            return std::make_unique<ONNXRuntimeSession>(env_, session_, input_names_, output_names_, input_info_,
+                                                        output_info_);
         }
         catch (const irt::Exception &)
         {
@@ -483,10 +482,7 @@ private:
     }
 
     std::shared_ptr<Ort::Env>      env_;
-    std::unique_ptr<Ort::Session>  session_;
-    std::filesystem::path          model_path_;
-    bool                            use_gpu_{false};
-    int                             device_id_{0};
+    std::shared_ptr<Ort::Session>  session_;
 
     std::vector<std::string>                    input_names_;
     std::vector<std::string>                    output_names_;

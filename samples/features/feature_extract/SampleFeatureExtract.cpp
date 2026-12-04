@@ -246,7 +246,7 @@ int main(int argc, char *argv[])
         config->setRuntime(cli.runtime);
 
         const std::string runtime_model_name
-            = cli.runtime.backend() == irt::model::ModelRuntime::Backend::TensorRT ? cli.model_name : "onnx";
+            = irt::model::isModelWeightsFile(cli.weights_file) ? cli.model_name : "onnx";
         auto model = irt::model::CreateModel(runtime_model_name, std::move(config));
         if (!model)
         {

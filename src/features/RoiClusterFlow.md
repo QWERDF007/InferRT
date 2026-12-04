@@ -49,3 +49,5 @@ for (const auto &assignment : result.assignments)
 ```
 
 内部自动完成跨图像合批、单图按需解码、DINO 特征提取与流式 HDBSCAN 密度聚类全流程。
+
+已解码图像可使用驻 GPU 的 [ROI patch 特征库](../../samples/search/roi_patch_eval/README.md)，同一图库支持搜索和聚类。

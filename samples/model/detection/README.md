@@ -110,7 +110,7 @@ Runtime options:
 - `--batch-size`: inference batch. For native RF-DETR it must be `<= --batch-max`; one dynamic engine (profile `1..batch-max`) serves runs at `1, 2, 4, ...` (e.g. `--batch-min 1 --batch-opt 8 --batch-max 8 --batch-size 2`). For RF-DETR ONNX the graph is static, so export one `.onnx` per batch size and pass `--batch-size` matching the graph; `--batch-size > 1` prints an extra `Per-image` timing line.
 - `--precision`: `fp32` (default) or `fp16`; enables TensorRT FP16 tactics (applies to native and ONNX paths, engine cache keyed by precision).
 
-ONNX Runtime and OpenVINO use graph inputs and outputs directly for YOLO. The graph must expose one image input and the same three YOLO output tensors expected by this sample. RF-DETR native weights require the TensorRT backend; RF-DETR `.onnx` graphs run on any backend through `ONNXModel`.
+ONNX Runtime and OpenVINO use graph inputs and outputs directly for YOLO. The graph must expose one image input and the same three YOLO output tensors expected by this sample. RF-DETR checkpoints use the registered model on all three backends. Existing `.onnx` graphs use `ONNXModel`.
 
 For legacy YOLOv5 weights with `model.24.m.*` outputs, the sample uses the standard COCO anchors by default. Custom anchors can be supplied as 18 comma-separated numbers:
 

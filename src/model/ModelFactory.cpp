@@ -10,11 +10,19 @@
 
 namespace irt::model {
 
+bool isModelWeightsFile(const std::filesystem::path &path)
+{
+    auto ext = path.extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return ext == ".pt" || ext == ".pth" || ext == ".wts" || ext == ".safetensors";
+}
+
 namespace {
 
 struct ModelRegistration
 {
-    ModelCreator creator;
+    ModelCreator       creator;
     PatchTokenMetadata patch_tokens;
 };
 
@@ -39,7 +47,7 @@ std::string normalizeModelName(const std::string &name)
     {
         return "";
     }
-    const auto last = name.find_last_not_of(" \t\n\r");
+    const auto  last    = name.find_last_not_of(" \t\n\r");
     std::string trimmed = name.substr(first, last - first + 1);
     std::transform(trimmed.begin(), trimmed.end(), trimmed.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
@@ -66,7 +74,7 @@ bool RegisterModel(const std::string &name, ModelCreator creator, PatchTokenMeta
         return false;
     }
 
-    auto &holder = GetRegistryHolder();
+    auto                               &holder = GetRegistryHolder();
     std::unique_lock<std::shared_mutex> lock(holder.mutex);
     return holder.registry.emplace(normalized, ModelRegistration{creator, patch_tokens}).second;
 }
@@ -78,15 +86,15 @@ bool isSupportedModel(const std::string &name)
         return false;
     }
 
-    const std::string normalized = normalizeModelName(name);
-    auto &holder = GetRegistryHolder();
+    const std::string                   normalized = normalizeModelName(name);
+    auto                               &holder     = GetRegistryHolder();
     std::shared_lock<std::shared_mutex> lock(holder.mutex);
     return holder.registry.find(normalized) != holder.registry.end();
 }
 
 std::vector<std::string> getRegisteredModelNames()
 {
-    auto &holder = GetRegistryHolder();
+    auto                               &holder = GetRegistryHolder();
     std::shared_lock<std::shared_mutex> lock(holder.mutex);
 
     std::vector<std::string> names;
@@ -101,10 +109,10 @@ std::vector<std::string> getRegisteredModelNames()
 
 PatchTokenMetadata describePatchTokens(const std::string &name)
 {
-    const std::string normalized = normalizeModelName(name);
-    auto &holder = GetRegistryHolder();
+    const std::string                   normalized = normalizeModelName(name);
+    auto                               &holder     = GetRegistryHolder();
     std::shared_lock<std::shared_mutex> lock(holder.mutex);
-    const auto it = holder.registry.find(normalized);
+    const auto                          it = holder.registry.find(normalized);
     if (it == holder.registry.end())
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unknown backbone model: %s", name.c_str());
@@ -112,8 +120,8 @@ PatchTokenMetadata describePatchTokens(const std::string &name)
     const auto metadata = it->second.patch_tokens;
     if (metadata.patch_size <= 0 || metadata.channels <= 0)
     {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "Model '%s' does not declare patch-token metadata", name.c_str());
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Model '%s' does not declare patch-token metadata",
+                             name.c_str());
     }
     return metadata;
 }
@@ -126,12 +134,12 @@ std::unique_ptr<IModel> CreateModel(const std::string &name, std::unique_ptr<IMo
     }
 
     const std::string normalized = normalizeModelName(name);
-    ModelCreator creator = nullptr;
+    ModelCreator      creator    = nullptr;
 
     {
-        auto &holder = GetRegistryHolder();
+        auto                               &holder = GetRegistryHolder();
         std::shared_lock<std::shared_mutex> lock(holder.mutex);
-        const auto it = holder.registry.find(normalized);
+        const auto                          it = holder.registry.find(normalized);
         if (it == holder.registry.end())
         {
             return nullptr;

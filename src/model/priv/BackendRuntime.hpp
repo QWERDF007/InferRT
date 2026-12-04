@@ -2,6 +2,8 @@
 
 #include <inferrt/model/BackendRuntime.hpp>
 
+#include <filesystem>
+
 #ifndef INFERRT_BUILD_ONNX
 #define INFERRT_BUILD_ONNX 0
 #endif
@@ -24,6 +26,15 @@ INFERRT_MODEL_API void SetBackendRuntimeFactoryOverride(
 }
 
 namespace irt::model::priv {
+
+/** Private capability for backends that compile a standard in-memory ONNX program. */
+class INFERRT_MODEL_API OnnxMemoryRuntime : public irt::model::IBackendRuntime
+{
+public:
+    virtual void loadOnnx(const std::shared_ptr<const std::string> &graph, const IModelConfig &config,
+                          const std::string &model_name, const std::filesystem::path &cache_dir)
+        = 0;
+};
 
 /**
  * @brief 创建 ONNX Runtime 后端实例。

@@ -1,14 +1,20 @@
 #include "IModelImpl.hpp"
-#include "WeightLoader.hpp"
+
+#include "BackendRuntime.hpp"
 #include "BackendUtils.hpp"
+#include "GraphBuilder.hpp"
+#include "WeightLoader.hpp"
 
 #include <inferrt/core/Exception.hpp>
+#include <inferrt/model/ModelFactory.hpp>
 #include <inferrt/util/FileManifest.hpp>
 
 #include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <optional>
 #include <sstream>
 #include <unordered_set>
 
@@ -334,6 +340,43 @@ bool engineManifestMatches(const IModelImpl &impl, const std::string &source_fil
     return irt::util::manifestMatches(manifest, entries);
 }
 
+irt::util::ManifestEntries portableManifest(const IModelImpl &impl, const std::string &source)
+{
+    std::ifstream in(std::filesystem::u8path(source), std::ios::binary);
+    if (!in)
+        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Cannot open weights: %s", source.c_str());
+    std::array<char, 65536> buffer;
+    uint64_t                hash = 14695981039346656037ULL;
+    while (in.read(buffer.data(), buffer.size()) || in.gcount())
+        for (std::streamsize i = 0; i < in.gcount(); ++i)
+        {
+            hash ^= static_cast<unsigned char>(buffer[size_t(i)]);
+            hash *= 1099511628211ULL;
+        }
+    if (!in.eof())
+        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Cannot read weights: %s", source.c_str());
+    const auto &c = impl.modelConfig();
+    return {
+        {           "kind",                           "inferrt_onnx"},
+        {         "schema", "1/opset17/" + impl.engineCacheVersion()},
+        {"weights_fnv1a64",                     std::to_string(hash)},
+        {          "model",                              impl.name()},
+        {    "num_classes",           std::to_string(c.numClasses())},
+        {   "input_shapes",        inputShapesValue(c.inputShapes())},
+        {         "inputs",        joinStrings(c.inputTensorNames())},
+        {        "outputs",       joinStrings(c.outputTensorNames())},
+        {       "features",      joinStrings(c.featureTensorNames())},
+        {   "feature_only",               boolValue(c.featureOnly())},
+        {  "dynamic_batch",              boolValue(c.dynamicBatch())}
+    };
+}
+
+std::filesystem::path portableSidecar(std::filesystem::path path)
+{
+    path += ".manifest.json";
+    return path;
+}
+
 } // namespace
 
 IModelImpl::~IModelImpl() = default;
@@ -375,6 +418,8 @@ void IModelImpl::setModelConfig(std::unique_ptr<IModelConfig> config)
     // 原子提交新状态
     config_          = std::move(new_config);
     backend_runtime_ = std::move(new_backend_runtime);
+    onnx_program_.reset();
+    onnx_manifest_.clear();
 }
 
 void IModelImpl::replaceModelConfigWithoutReset(std::unique_ptr<IModelConfig> config)
@@ -832,6 +877,8 @@ void IModelImpl::buildBackendRuntimeFromFile(const std::string &model_file)
 
     config_          = std::move(temp_config);
     backend_runtime_ = std::move(new_backend);
+    onnx_program_.reset();
+    onnx_manifest_.clear();
 }
 
 std::uintptr_t IModelImpl::resolveExecutionStream(const std::uintptr_t stream_override)
@@ -852,11 +899,64 @@ void IModelImpl::execute(std::span<const irt::BufferView> buffers, const irt::Ex
     backend_runtime_->execute(buffers, options);
 }
 
+void IModelImpl::buildNetwork(nvinfer1::INetworkDefinition *, const WeightsMap &)
+{
+    throw irt::Exception(Status::ERROR_NOT_IMPLEMENTED, "No TensorRT network definition for %s", name().c_str());
+}
+
+void IModelImpl::buildGraph(GraphBuilder &, const WeightsMap &)
+{
+    throw irt::Exception(Status::ERROR_NOT_IMPLEMENTED, "No portable graph definition for %s", name().c_str());
+}
+
+void IModelImpl::buildPortable(const std::string &weights_file, const std::filesystem::path &cache_dir,
+                               irt::util::ManifestEntries manifest)
+{
+    ValidateModelConfig(*this, modelConfig());
+    auto program = [&]
+    {
+        auto weights = loadWeightStore(std::u8string(weights_file.begin(), weights_file.end()));
+        normalizeWeights(weights);
+        GraphBuilder graph(name());
+        buildGraph(graph, weights.view());
+        return std::make_shared<const std::string>(graph.serialize());
+    }();
+    loadPortable(program, cache_dir);
+    onnx_program_  = std::move(program);
+    onnx_manifest_ = std::move(manifest);
+}
+
+void IModelImpl::loadPortable(const std::shared_ptr<const std::string> &program, const std::filesystem::path &cache_dir)
+{
+    auto backend = createBackendRuntime(modelConfig().runtime().backend());
+    backend->setLogLevel(logLevel());
+    auto  cfg     = std::make_unique<IModelConfig>(modelConfig());
+    auto *runtime = dynamic_cast<OnnxMemoryRuntime *>(backend.get());
+    if (!runtime)
+        throw irt::Exception(Status::ERROR_NOT_IMPLEMENTED, "Backend cannot load an in-memory ONNX graph");
+    runtime->loadOnnx(program, *cfg, name(), cache_dir);
+    for (size_t i = 0; i < cfg->inputShapes().size(); ++i)
+    {
+        const auto &key = cfg->inputTensorNames().at(i);
+        if (runtime->isInputBatchDynamic(key))
+            runtime->setTensorShape(key, cfg->inputShapes()[i]);
+    }
+    syncModelConfigFromBackendRuntime(*cfg, *runtime);
+    config_          = std::move(cfg);
+    backend_runtime_ = std::move(backend);
+}
 void IModelImpl::build(const std::string &weights_file)
 {
     if (!usesTensorRTBackend())
     {
-        buildBackendRuntimeFromFile(weights_file);
+        if (isModelWeightsFile(weights_file))
+        {
+            if (!supportsPortableGraph())
+                throw Exception(Status::ERROR_NOT_IMPLEMENTED, "No portable graph for %s", name().c_str());
+            buildPortable(weights_file, {}, portableManifest(*this, weights_file));
+        }
+        else
+            buildBackendRuntimeFromFile(weights_file);
         return;
     }
 
@@ -878,8 +978,15 @@ void IModelImpl::build(const std::string &weights_file)
     build_variant_                    = requested_build_variant;
     try
     {
+        std::optional<GraphBuilder> graph;
         buildRuntimeFromWeights(weights_file,
-                                [&](nvinfer1::INetworkDefinition *network) { buildNetwork(network, weights_map); });
+                                [&](nvinfer1::INetworkDefinition *network)
+                                {
+                                    if (supportsPortableGraph())
+                                        buildGraph(graph.emplace(name(), network), weights_map);
+                                    else
+                                        buildNetwork(network, weights_map);
+                                });
         tensorRTBackend().setFeatureOnly(requested_build_variant == BuildVariant::Feature);
     }
     catch (...)
@@ -894,7 +1001,30 @@ void IModelImpl::save(const std::string &engine_file)
 {
     if (!usesTensorRTBackend())
     {
-        throw irt::Exception(Status::ERROR_NOT_IMPLEMENTED, "save() is only supported for TensorRT serialized engines");
+        if (!onnx_program_)
+            throw irt::Exception(Status::INVALID_OPERATION, "No generated ONNX graph to save");
+        auto path = std::filesystem::u8path(engine_file);
+        if (path.extension() != ".onnx")
+            throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Expected .onnx output");
+        auto sidecar = portableSidecar(path);
+        if (std::filesystem::exists(path)
+            && !irt::util::manifestValueEquals(irt::util::loadJsonManifest(sidecar), "kind", "inferrt_onnx"))
+            throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Refusing to overwrite unowned ONNX: %s",
+                                 engine_file.c_str());
+        if (path.has_parent_path())
+            std::filesystem::create_directories(path.parent_path());
+        auto staged = path;
+        staged += ".tmp";
+        auto metadata = sidecar;
+        metadata += ".tmp";
+        std::ofstream file(staged, std::ios::binary);
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        file.write(onnx_program_->data(), onnx_program_->size());
+        file.close();
+        irt::util::writeJsonManifest(metadata, onnx_manifest_);
+        std::filesystem::rename(staged, path);
+        std::filesystem::rename(metadata, sidecar);
+        return;
     }
 
     auto &trt_params = trtParams();
@@ -935,7 +1065,42 @@ void IModelImpl::buildOrLoad(const std::string &weights_file)
 {
     if (!usesTensorRTBackend())
     {
-        buildBackendRuntimeFromFile(weights_file);
+        if (!isModelWeightsFile(weights_file))
+        {
+            buildBackendRuntimeFromFile(weights_file);
+            return;
+        }
+        if (!supportsPortableGraph())
+            throw Exception(Status::ERROR_NOT_IMPLEMENTED, "No portable graph for %s", name().c_str());
+        auto file = std::filesystem::u8path(weights_file);
+        file.replace_extension(".onnx");
+        auto manifest = portableManifest(*this, weights_file);
+        auto cache    = file.parent_path() / ".ov_cache";
+        auto stored   = irt::util::loadJsonManifest(portableSidecar(file));
+        if (std::filesystem::exists(file))
+        {
+            if (!irt::util::manifestValueEquals(stored, "kind", "inferrt_onnx"))
+                throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Unowned ONNX already exists: %s",
+                                     file.string().c_str());
+            if (irt::util::manifestMatches(stored, manifest))
+            {
+                std::ifstream f(file, std::ios::binary | std::ios::ate);
+                const auto    size = f.tellg();
+                if (size <= 0 || size > INT32_MAX)
+                    throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid cached ONNX size");
+                auto program = std::make_shared<std::string>(size_t(size), '\0');
+                f.seekg(0);
+                f.read(program->data(), size);
+                if (!f)
+                    throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Incomplete cached ONNX");
+                loadPortable(program, cache);
+                onnx_program_  = std::move(program);
+                onnx_manifest_ = std::move(manifest);
+                return;
+            }
+        }
+        buildPortable(weights_file, cache, std::move(manifest));
+        save(file.string());
         return;
     }
 

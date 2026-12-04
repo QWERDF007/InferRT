@@ -52,3 +52,5 @@ struct RoiFeatureItem
 3. **库内检索与调参重查**：
    - `searchByRoiId(roi_id, k)`：直接查找库内已有向量检索，无需图像解码与模型推理。
    - `repeatSearch(k)`：复用上一条查询向量（用于调整 Top-K），无需重新推理。
+
+已解码图像可使用驻 GPU 的 [ROI patch 特征库](../../samples/search/roi_patch_eval/README.md)，同一图库支持搜索和聚类。

@@ -79,15 +79,15 @@ public:
      */
     std::string engineCacheVersion() const noexcept override
     {
-        return "rfdetr-v5";
+        return "rfdetr-v6";
     }
 
-    /**
-     * @brief 构建 RF-DETR 原生 TensorRT 网络。
-     * @param network TensorRT 网络定义。
-     * @param weights_map `.wts` 权重表。
-     */
-    void buildNetwork(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map) override;
+    bool supportsPortableGraph() const noexcept override
+    {
+        return true;
+    }
+
+    void buildGraph(priv::GraphBuilder &, const WeightsMap &) override;
 
 protected:
     /**

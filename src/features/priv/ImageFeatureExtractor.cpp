@@ -190,7 +190,7 @@ ImageFeatureExtractor::ImageFeatureExtractor(FeatureExtractionConfig config, con
         model_config->setDynamicBatchRange(1, batch, batch);
     }
 
-    const std::string runtime_model_name = usesTensorRtModelBackend(config_) ? config_.model_name : "onnx";
+    const std::string runtime_model_name = irt::model::isModelWeightsFile(weights_file) ? config_.model_name : "onnx";
     model_                               = irt::model::CreateModel(runtime_model_name, std::move(model_config));
     if (!model_)
     {

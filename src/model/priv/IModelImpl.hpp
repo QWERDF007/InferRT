@@ -1,15 +1,16 @@
 #pragma once
 
-#include <inferrt/model/BackendRuntime.hpp>
-#include <inferrt/model/IModel.hpp>
-#include "TensorRTBackend.hpp"
 #include "TRTParams.hpp"
 #include "TRTUtils.hpp"
+#include "TensorRTBackend.hpp"
 
+#include <inferrt/model/BackendRuntime.hpp>
+#include <inferrt/model/IModel.hpp>
 #include <inferrt/model/IModelConfig.hpp>
 
-#include <functional>
 #include <cstdint>
+#include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -19,6 +20,7 @@
 namespace irt::model {
 namespace priv {
 class LoadedWeights;
+class GraphBuilder;
 }
 
 /**
@@ -160,7 +162,14 @@ public:
      * @param network TensorRT 网络定义。
      * @param weights_map 权重映射表。
      */
-    virtual void buildNetwork(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map) = 0;
+    virtual void buildNetwork(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map);
+
+    virtual bool supportsPortableGraph() const noexcept
+    {
+        return false;
+    }
+
+    virtual void buildGraph(GraphBuilder &, const WeightsMap &);
 
     virtual void normalizeWeights(LoadedWeights &) const {}
 
@@ -414,6 +423,11 @@ private:
     [[nodiscard]] std::unique_ptr<irt::model::IBackendRuntime> createBackendRuntime(ModelRuntime::Backend backend) const;
 
     void buildBackendRuntimeFromFile(const std::string &model_file);
+    void loadPortable(const std::shared_ptr<const std::string> &program, const std::filesystem::path &cache_dir);
+    void buildPortable(const std::string &weights_file, const std::filesystem::path &cache_dir,
+                       std::vector<std::pair<std::string, std::string>> manifest);
+    std::shared_ptr<const std::string>               onnx_program_;
+    std::vector<std::pair<std::string, std::string>> onnx_manifest_;
 
     void syncModelConfigFromBackendRuntime(IModelConfig &config, const irt::model::IBackendRuntime &backend);
 
