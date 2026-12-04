@@ -3,7 +3,6 @@
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/Tensor.hpp>
 
-#include <charconv>
 #include <cstdint>
 #include <fstream>
 #include <limits>
@@ -86,88 +85,6 @@ createTensorRTExecutionContext(const std::shared_ptr<nvinfer1::ICudaEngine> &eng
 }
 
 } // namespace priv
-
-WeightsMap loadWeights(const std::string &file)
-{
-    WeightsMap weights_map;
-    struct WeightsMapGuard
-    {
-        WeightsMap &map;
-        bool        committed{false};
-
-        ~WeightsMapGuard()
-        {
-            if (committed)
-            {
-                return;
-            }
-            for (auto &entry : map)
-            {
-                delete[] static_cast<const uint32_t *>(entry.second.values);
-            }
-        }
-    } guard{weights_map};
-
-    std::ifstream input(file);
-    if (!input.is_open())
-    {
-        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to open weights file: %s", file.c_str());
-    }
-
-    int32_t count;
-    if (!(input >> count) || count <= 0)
-    {
-        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to read valid count of weights from file: %s",
-                             file.c_str());
-    }
-
-    while (count--)
-    {
-        std::string name;
-        int64_t     raw_element_count{0};
-        if (!(input >> name >> std::dec >> raw_element_count) || name.empty() || raw_element_count < 0)
-        {
-            throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid weight header in file: %s", file.c_str());
-        }
-
-        const size_t element_count = irt::checkedInt64ToSize(raw_element_count, "Weight element count");
-        (void)irt::checkedSizeMul(element_count, sizeof(uint32_t), "Weight bytes");
-        auto values = std::make_unique<uint32_t[]>(element_count);
-        input >> std::hex;
-        for (size_t index = 0; index < element_count; ++index)
-        {
-            std::string token;
-            if (!(input >> token))
-            {
-                throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
-                                     "Truncated weight data for '%s' at element %zu in file: %s", name.c_str(),
-                                     index, file.c_str());
-            }
-
-            uint64_t parsed{0};
-            const auto [end, error] = std::from_chars(token.data(), token.data() + token.size(), parsed, 16);
-            if (error != std::errc{} || end != token.data() + token.size()
-                || parsed > (std::numeric_limits<uint32_t>::max)())
-            {
-                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                     "Invalid hexadecimal weight data for '%s' at element %zu in file: %s",
-                                     name.c_str(), index, file.c_str());
-            }
-            values[index] = static_cast<uint32_t>(parsed);
-        }
-
-        const nvinfer1::Weights weight{nvinfer1::DataType::kFLOAT, values.get(), raw_element_count};
-        if (!weights_map.emplace(name, weight).second)
-        {
-            throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Duplicate weight name '%s' in file: %s",
-                                 name.c_str(), file.c_str());
-        }
-        values.release();
-    }
-
-    guard.committed = true;
-    return weights_map;
-}
 
 size_t elementCount(const nvinfer1::Dims &dims)
 {

@@ -1011,7 +1011,7 @@ void addTwoStageQueries(nvinfer1::INetworkDefinition *network, const WeightsMap 
         throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
                              "RF-DETR encoder scores must have shape [batch, proposals]");
     }
-    const int proposal_count = score_dims.d[1];
+    const int proposal_count = irt::checkedSizeToInt(static_cast<size_t>(score_dims.d[1]), "RF-DETR proposal count");
     std::vector<float> tie_break(static_cast<size_t>(proposal_count));
     for (int proposal = 0; proposal < proposal_count; ++proposal)
     {
@@ -1048,20 +1048,25 @@ void addTwoStageQueries(nvinfer1::INetworkDefinition *network, const WeightsMap 
     refpoints                         = gatherBatchSequence(network, *enc_boxes, *topk->getOutput(1));
     named_tensors["refpoints.enc"]    = refpoints;
 
+    // Training stores several decoder groups; inference uses group zero from both tensors.
+    auto       queries = requireWeight(weights_map, "query_feat.weight", "RF-DETR query feature");
+    auto       refs    = requireWeight(weights_map, "refpoint_embed.weight", "RF-DETR refpoint embed");
+    const auto q_count = checkedWeightProduct({spec.num_queries, spec.hidden_dim}, "RF-DETR query group");
+    const auto r_count = checkedWeightProduct({spec.num_queries, 4}, "RF-DETR reference group");
+    if (queries.count < q_count || queries.count % q_count || refs.count % r_count
+        || queries.count / q_count != refs.count / r_count)
+    {
+        throw Exception(Status::ERROR_INVALID_ARGUMENT,
+                        "RF-DETR query and reference point weights need matching whole groups");
+    }
+    queries.count = q_count;
+    refs.count    = r_count;
     auto *query_const
-        = requireLayer(network->addConstant(nvinfer1::Dims3{1, spec.num_queries, spec.hidden_dim},
-                                            requireWeight(weights_map, "query_feat.weight", "RF-DETR query feature",
-                                                          checkedWeightProduct({spec.num_queries, spec.hidden_dim},
-                                                                               "RF-DETR query feature weight"))),
+        = requireLayer(network->addConstant(nvinfer1::Dims3{1, spec.num_queries, spec.hidden_dim}, queries),
                        "Failed RF-DETR query feature")
               ->getOutput(0);
-    query = broadcastFirstDimLike(network, *query_const, memory);
-
-    auto *base_ref = requireLayer(network->addConstant(
-                                      nvinfer1::Dims3{1, spec.num_queries, 4},
-                                      requireWeight(weights_map, "refpoint_embed.weight", "RF-DETR refpoint embed",
-                                                    checkedWeightProduct({spec.num_queries, 4},
-                                                                         "RF-DETR reference point weight"))),
+    query          = broadcastFirstDimLike(network, *query_const, memory);
+    auto *base_ref = requireLayer(network->addConstant(nvinfer1::Dims3{1, spec.num_queries, 4}, refs),
                                   "Failed RF-DETR base refpoint")
                          ->getOutput(0);
     base_ref                        = broadcastFirstDimLike(network, *base_ref, memory);

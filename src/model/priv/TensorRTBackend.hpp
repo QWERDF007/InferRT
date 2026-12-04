@@ -44,7 +44,7 @@ public:
     void initLogger(const std::string &model_name);
 
     void buildFromNetwork(const std::string &source_file, const std::string &model_name, const IModelConfig &config,
-                          NetworkBuildFn build_fn);
+                          NetworkBuildFn build_fn, const TensorRTBackend &previous);
 
     /** Mark whether this engine exposes feature outputs instead of primary outputs. */
     void setFeatureOnly(bool feature_only) noexcept;
@@ -54,6 +54,7 @@ protected:
 
 private:
     TRTParams params_;
+    std::unique_ptr<nvinfer1::IHostMemory> build_timings_;
     int       device_id_{0};
 };
 

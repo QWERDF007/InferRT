@@ -13,7 +13,7 @@ cmake --build build --config Release --target inferrt_sample_segmentation
 
 ## Export Weights
 
-Use the shared RF-DETR exporter:
+RF-DETR-Seg accepts its upstream tensor checkpoint directly. To produce a text weight file instead:
 
 ```bash
 python samples/model/python/rfdetr_gen_wts.py -m rfdetr_seg_nano -c F:/models/rfdetr/rf-detr-seg-nano.pt --rfdetr-root F:/Github/CV/rf-detr -o build/python_test_artifacts/rfdetr/rfdetr_seg_nano.wts --quiet
@@ -27,10 +27,13 @@ python samples/model/python/detection_gen_wts.py -m yolov8n_seg -w F:/models/yol
 
 ## Run
 
-```bash
+The sample caches its engine beside the weights. To keep the source directory read-only:
+
+```bat
+copy F:\models\rfdetr\rf-detr-seg-nano.pt build\
 build/bin/inferrt_sample_segmentation.exe ^
   -m rfdetr_seg_nano ^
-  -w build/python_test_artifacts/rfdetr/rfdetr_seg_nano.wts ^
+  -w build/rf-detr-seg-nano.pt ^
   -i assets/pics/dog.jpg ^
   -o build/rfdetr_seg_nano_result.jpg ^
   --runtime tensorrt:0 ^

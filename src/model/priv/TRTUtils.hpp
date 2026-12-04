@@ -18,13 +18,6 @@ namespace irt::model {
  */
 using WeightsMap = std::map<std::string, nvinfer1::Weights>;
 
-/**
- * @brief 从文本格式 .wts 文件加载权重。
- * @param file 权重文件路径。
- * @return 解析后的权重映射表。
- */
-INFERRT_MODEL_API WeightsMap loadWeights(const std::string &file);
-
 namespace priv {
 
 /**

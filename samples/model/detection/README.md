@@ -1,8 +1,7 @@
 # Detection
 
 This directory contains the InferRT native YOLOv5, YOLOv8, and RF-DETR detection C++ sample.
-YOLO weights are exported by `samples/model/python/detection_gen_wts.py`; RF-DETR weights are exported by
-`samples/model/python/rfdetr_gen_wts.py`.
+RF-DETR accepts the upstream tensor checkpoint directly. For YOLO checkpoints containing a Python model object, use the [YOLO exporter](../python/detection_gen_wts.py).
 
 ## Export Weights
 
@@ -20,7 +19,7 @@ python samples/model/python/detection_gen_wts.py -m yolov8s --weights D:/models/
 python samples/model/python/detection_gen_wts.py -l
 ```
 
-Export RF-DETR weights from the upstream checkpoint:
+To produce a portable text weight file instead, use the [RF-DETR exporter](../python/rfdetr_gen_wts.py):
 
 ```bash
 python samples/model/python/rfdetr_gen_wts.py -m rfdetr_nano -c F:/models/rfdetr/rf-detr-nano.pth --rfdetr-root F:/Github/CV/rf-detr -o build/python_test_artifacts/rfdetr/rfdetr_nano.wts --quiet
@@ -62,12 +61,13 @@ build/bin/inferrt_sample_detection.exe ^
   --nms-threshold 0.45
 ```
 
-Run RF-DETR weights through the same detection sample:
+Run RF-DETR directly from the upstream checkpoint. The sample caches its engine next to the weights, so copy read-only model inputs to the build directory first:
 
-```bash
+```bat
+copy F:\models\rfdetr\rf-detr-nano.pth build\
 build/bin/inferrt_sample_detection.exe ^
   -m rfdetr_nano ^
-  -w build/python_test_artifacts/rfdetr/rfdetr_nano.wts ^
+  -w build/rf-detr-nano.pth ^
   -i assets/pics/dog.jpg ^
   -l assets/coco80.names ^
   -o build/rfdetr_nano_result.jpg ^
@@ -76,7 +76,7 @@ build/bin/inferrt_sample_detection.exe ^
   --repeat 20
 ```
 
-Run RF-DETR through the ONNX graph (onnx -> TensorRT parser, `ONNXModel`) instead of the native `.wts` builder.
+Run RF-DETR through the ONNX graph (onnx -> TensorRT parser, `ONNXModel`) instead of the native weights builder.
 The ONNX graph must expose one `images` input and `dets`/`labels` float outputs (official `rf-detr` `exporter.py`
 outputs). The sample routes `.onnx` weights to `ONNXModel` for any backend:
 
@@ -110,7 +110,7 @@ Runtime options:
 - `--batch-size`: inference batch. For native RF-DETR it must be `<= --batch-max`; one dynamic engine (profile `1..batch-max`) serves runs at `1, 2, 4, ...` (e.g. `--batch-min 1 --batch-opt 8 --batch-max 8 --batch-size 2`). For RF-DETR ONNX the graph is static, so export one `.onnx` per batch size and pass `--batch-size` matching the graph; `--batch-size > 1` prints an extra `Per-image` timing line.
 - `--precision`: `fp32` (default) or `fp16`; enables TensorRT FP16 tactics (applies to native and ONNX paths, engine cache keyed by precision).
 
-ONNX Runtime and OpenVINO use graph inputs and outputs directly for YOLO. The graph must expose one image input and the same three YOLO output tensors expected by this sample. RF-DETR native `.wts` weights require the TensorRT backend; RF-DETR `.onnx` graphs run on any backend through `ONNXModel`.
+ONNX Runtime and OpenVINO use graph inputs and outputs directly for YOLO. The graph must expose one image input and the same three YOLO output tensors expected by this sample. RF-DETR native weights require the TensorRT backend; RF-DETR `.onnx` graphs run on any backend through `ONNXModel`.
 
 For legacy YOLOv5 weights with `model.24.m.*` outputs, the sample uses the standard COCO anchors by default. Custom anchors can be supplied as 18 comma-separated numbers:
 

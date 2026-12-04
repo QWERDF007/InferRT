@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+from helpers.checkpoint import compare_checkpoint_outputs, run_checkpoint_pair
 from helpers.model_integration import ensure_rfdetr_wts
 from helpers.torch_precision import strict_fp32_reference
 from helpers.vision import allocate_output_tensors, preprocess_image
@@ -37,6 +38,7 @@ def _assert_mean_abs_below(reference: np.ndarray, actual: np.ndarray, *, atol: f
     act = np.asarray(actual, dtype=np.float32)
     if ref.shape != act.shape:
         raise AssertionError(f"Shape mismatch for {name}: reference={ref.shape}, actual={act.shape}")
+    assert np.isfinite(ref).all() and np.isfinite(act).all(), name
     diff = np.abs(act - ref)
     mean_abs = float(diff.mean())
     if mean_abs > atol:
@@ -57,6 +59,7 @@ def _assert_max_mean_abs_below(
     act = np.asarray(actual, dtype=np.float32)
     if ref.shape != act.shape:
         raise AssertionError(f"Shape mismatch for {name}: reference={ref.shape}, actual={act.shape}")
+    assert np.isfinite(ref).all() and np.isfinite(act).all(), name
     diff = np.abs(act - ref)
     max_abs = float(diff.max())
     mean_abs = float(diff.mean())
@@ -113,28 +116,18 @@ def _torch_device() -> Any:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-def _run_torch_rfdetr(*, rfdetr_root: Path, checkpoint: Path, input_tensor: np.ndarray) -> dict[str, np.ndarray]:
-    """运行上游 RF-DETR PyTorch export 前向，返回原始 boxes/logits 输出。"""
+def _run_torch_rfdetr(
+    *, model_name: str, rfdetr_root: Path, checkpoint: Path, input_tensor: np.ndarray,
+) -> dict[str, np.ndarray]:
+    """运行上游 export 前向，保留检测框、类别和可选的分割 logits。"""
 
     torch = pytest.importorskip("torch")
     with strict_fp32_reference(torch) as reapply_precision:
-        from rfdetr_compat import configure_rfdetr_import
-        from rfdetr_gen_wts import infer_checkpoint_num_classes
-
-        configure_rfdetr_import(rfdetr_root)
-        try:
-            from rfdetr import from_checkpoint  # type: ignore
-        except ImportError as exc:
-            pytest.skip(f"RF-DETR import failed: {exc}")
+        from rfdetr_gen_wts import infer_checkpoint_num_classes, load_export_model
 
         device = _torch_device()
-        kwargs: dict[str, object] = {"device": str(device)}
-        num_classes = infer_checkpoint_num_classes(checkpoint)
-        if num_classes is not None:
-            kwargs["num_classes"] = num_classes
-        wrapper = from_checkpoint(checkpoint, **kwargs)
-        model = wrapper.model.model.eval().to(device)
-        model.export()
+        model = load_export_model(checkpoint, model_name=model_name, rfdetr_root=rfdetr_root,
+                                  device=str(device), num_classes=infer_checkpoint_num_classes(checkpoint)).to(device)
         reapply_precision()
 
         batch = torch.from_numpy(np.ascontiguousarray(input_tensor, dtype=np.float32)).to(device=device)
@@ -143,18 +136,9 @@ def _run_torch_rfdetr(*, rfdetr_root: Path, checkpoint: Path, input_tensor: np.n
         if torch.cuda.is_available():
             torch.cuda.synchronize()
 
-        if not isinstance(outputs, (tuple, list)) or len(outputs) != 2:
-            raise AssertionError(f"Unexpected RF-DETR PyTorch output type: {type(outputs)!r}")
-
-        boxes, logits = outputs
-        result = {
-            "dets": boxes.detach().cpu().numpy().astype(np.float32, copy=False),
-            "labels": logits.detach().cpu().numpy().astype(np.float32, copy=False),
-        }
-        # TensorRT builds that follow the PyTorch reference in the same process
-        # must see the same available workspace. Release the reference model and
-        # allocator cache before constructing the native engine.
-        del outputs, boxes, logits, batch, model, wrapper
+        names = ("dets", "labels", "masks") if model_name.startswith("rfdetr_seg_") else ("dets", "labels")
+        result = {name: tensor.detach().cpu().numpy() for name, tensor in zip(names, outputs, strict=True)}
+        del outputs, batch, model
         if device.type == "cuda":
             torch.cuda.empty_cache()
         return result
@@ -180,7 +164,7 @@ def _run_inferrt_rfdetr(
     input_names = list(model.input_tensor_names())
     output_names = list(model.output_tensor_names())
     assert input_names == ["input"]
-    assert output_names == ["dets", "labels"]
+    assert output_names == (["dets", "labels", "masks"] if model_name.startswith("rfdetr_seg_") else ["dets", "labels"])
 
     outputs = allocate_output_tensors(model, output_names)
     model.infer({input_names[0]: np.ascontiguousarray(input_tensor, dtype=np.float32)}, outputs)
@@ -215,7 +199,7 @@ def test_rfdetr_native_tensorrt_matches_pytorch_export(
     )
     input_tensor = preprocess_image(default_image, image_size=(resolution, resolution))
 
-    torch_outputs = _run_torch_rfdetr(rfdetr_root=rfdetr_root, checkpoint=checkpoint, input_tensor=input_tensor)
+    torch_outputs = _run_torch_rfdetr(model_name=model_name, rfdetr_root=rfdetr_root, checkpoint=checkpoint, input_tensor=input_tensor)
     inferrt_outputs = _run_inferrt_rfdetr(
         irt_module,
         model_name=model_name,
@@ -240,6 +224,12 @@ def test_rfdetr_native_tensorrt_matches_pytorch_export(
     )
     _assert_exact_repeat(inferrt_outputs, repeated_outputs, name=model_name)
 
+    _assert_rfdetr_reference(torch_outputs, inferrt_outputs, model_name)
+
+
+def _assert_rfdetr_reference(
+    torch_outputs: dict[str, np.ndarray], inferrt_outputs: dict[str, np.ndarray], model_name: str,
+) -> None:
     # RF-DETR 的 DINO backbone 在 PyTorch SDPA 与 TensorRT 展开图之间存在逐层数值累积；
     # 低置信候选的 two-stage TopK 顺序会因此漂移。检测语义更关注排序稳定的前缀候选，
     # 同时用全量平均误差约束尾部候选没有整体跑偏。
@@ -269,3 +259,28 @@ def test_rfdetr_native_tensorrt_matches_pytorch_export(
         atol=RFDETR_FULL_LOGITS_MEAN_ATOL,
         name=f"{model_name}.labels.full",
     )
+    if "masks" in torch_outputs:
+        # Measured on the pre-existing .wts engine: prefix max/mean 4.0663/0.0931, full mean 0.3352.
+        _assert_max_mean_abs_below(torch_outputs["masks"][:, :RFDETR_STABLE_PREFIX],
+                                   inferrt_outputs["masks"][:, :RFDETR_STABLE_PREFIX],
+                                   max_atol=5.0, mean_atol=0.12, name=f"{model_name}.masks.prefix")
+        _assert_mean_abs_below(torch_outputs["masks"], inferrt_outputs["masks"], atol=0.40, name=f"{model_name}.masks.full")
+
+
+@pytest.mark.parametrize(("model_name", "checkpoint_name", "resolution"),
+                         (*RFDETR_CASES, ("rfdetr_seg_nano", "rf-detr-seg-nano.pt", 312)))
+def test_rfdetr_direct_checkpoint_matches_wts_and_pytorch(
+    repo_root: Path, build_dir: Path, model_root: Path, rfdetr_root: Path, default_image: Path, irt_module: Any,
+    compare_runtimes: list[str], compare_devices: list[str], model_name: str, checkpoint_name: str, resolution: int,
+) -> None:
+    if "TENSORRT" not in compare_runtimes or "gpu" not in compare_devices:
+        pytest.skip("Direct checkpoint builds require TensorRT/GPU")
+    checkpoint = model_root / "rfdetr" / checkpoint_name
+    wts = ensure_rfdetr_wts(repo_root=repo_root, build_dir=build_dir, model_name=model_name,
+                            checkpoint=checkpoint, rfdetr_root=rfdetr_root)
+    image = preprocess_image(default_image, image_size=(resolution, resolution))
+    reference = _run_torch_rfdetr(model_name=model_name, rfdetr_root=rfdetr_root, checkpoint=checkpoint, input_tensor=image)
+    outputs = run_checkpoint_pair(irt_module, model_name, (checkpoint, wts), image, tuple(reference))
+    compare_checkpoint_outputs(*outputs, reference, label=model_name)
+    for tensors in outputs:
+        _assert_rfdetr_reference(reference, tensors, model_name)

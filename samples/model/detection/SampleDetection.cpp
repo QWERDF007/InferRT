@@ -1,4 +1,4 @@
-#include <SampleSupport.hpp>
+#include "../CocoLabels.hpp"
 #include <cuda_runtime_api.h>
 #include <cxxopts.hpp>
 #include <inferrt/core/Exception.hpp>
@@ -235,7 +235,7 @@ cxxopts::Options makeOptions(const char *program_name)
     cxxopts::Options options(program_name, "Run InferRT YOLO/RF-DETR detection models on a single image");
     options.add_options()("model,m", "Detection model name, e.g. yolov8n or rfdetr_nano (required)",
                           cxxopts::value<std::string>())(
-        "weights-file,w", "Weights/model file (.wts, .onnx or OpenVINO IR) (required)", cxxopts::value<std::string>())(
+        "weights-file,w", "Weights/model file (.wts, RF-DETR .pt/.pth, .onnx or OpenVINO IR) (required)", cxxopts::value<std::string>())(
         "image-path,i", "Input image path", cxxopts::value<std::string>()->default_value(""))(
         "label-file,l", "Class label file", cxxopts::value<std::string>()->default_value(""))(
         "output-image,o", "Optional path to save image with boxes", cxxopts::value<std::string>()->default_value(""))(
@@ -829,7 +829,7 @@ int main(int argc, char *argv[])
             && args.runtime.backend() != irt::model::ModelRuntime::Backend::TensorRT)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "RF-DETR native .wts path in the detection sample requires TensorRT backend; .onnx "
+                                 "RF-DETR native weight path in the detection sample requires TensorRT backend; .onnx "
                                  "weights can run on any backend");
         }
 
@@ -1058,12 +1058,13 @@ int main(int argc, char *argv[])
         const auto infer_end = Clock::now();
 
         const auto postprocess_start = Clock::now();
-        const auto labels            = irt::samples::readLabelNames(label_path);
         auto       detections        = args.family == DetectionFamily::RFDETR
                                          ? postprocessRFDETROutputs(host_outputs, output_dims, args, image.size())
                                          : postprocessYoloOutputs(host_outputs, output_dims, args, letterbox);
         const auto postprocess_end   = Clock::now();
 
+        const auto labels = irt::samples::readDetectionLabels(
+            label_path, args.family == DetectionFamily::RFDETR && output_dims[1][2] == 91);
         printDetections(detections, labels);
         drawDetections(image, detections, labels, args.output_image);
 

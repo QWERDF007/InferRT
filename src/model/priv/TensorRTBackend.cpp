@@ -765,14 +765,16 @@ void TensorRTBackend::initLogger(const std::string &model_name)
 }
 
 void TensorRTBackend::buildFromNetwork(const std::string &source_file, const std::string &model_name,
-                                       const IModelConfig &model_config, NetworkBuildFn build_fn)
+                                       const IModelConfig &model_config, NetworkBuildFn build_fn,
+                                       const TensorRTBackend &previous)
 {
     using namespace nvinfer1;
     const int requested_device_id = model_config.runtime().deviceId();
     setCudaDevice(requested_device_id);
-    auto new_logger = ResolveLogger(params_, model_name);
+    auto new_logger = ResolveLogger(previous.params_, model_name);
 
-    auto builder = std::unique_ptr<IBuilder>(createInferBuilder(*new_logger));
+    std::unique_ptr<ITimingCache> timings;
+    auto                          builder = std::unique_ptr<IBuilder>(createInferBuilder(*new_logger));
     if (!builder)
     {
         throw irt::Exception(Status::ERROR_INTERNAL, "Failed to create InferBuilder");
@@ -794,6 +796,12 @@ void TensorRTBackend::buildFromNetwork(const std::string &source_file, const std
     {
         throw irt::Exception(Status::ERROR_INTERNAL, "Failed to create BuilderConfig");
     }
+
+    // Rebuilding the same model reuses measured tactics, never its previous engine or weights.
+    const auto *prior = previous.device_id_ == requested_device_id ? previous.build_timings_.get() : nullptr;
+    timings.reset(builder_config->createTimingCache(prior ? prior->data() : nullptr, prior ? prior->size() : 0));
+    if (!timings || !builder_config->setTimingCache(*timings, false))
+        throw irt::Exception(Status::ERROR_INTERNAL, "Cannot initialize TensorRT build timing cache");
 
     if (use_fp16)
     {
@@ -824,6 +832,9 @@ void TensorRTBackend::buildFromNetwork(const std::string &source_file, const std
 
     SetConfiguredInputShapes(*new_engine, *new_context, model_config);
 
+    build_timings_.reset(timings->serialize());
+    if (!build_timings_)
+        throw irt::Exception(Status::ERROR_INTERNAL, "Cannot retain TensorRT build timings");
     params_.context = std::move(new_context);
     params_.engine  = std::move(new_engine);
     params_.logger  = std::move(new_logger);

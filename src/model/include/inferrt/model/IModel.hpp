@@ -116,7 +116,7 @@ public:
 
     /**
      * @brief 从权重文件构建 TensorRT engine。
-     * @param weights_file 权重文件路径。
+     * @param weights_file 原生 TensorRT 接受 .wts 或与已注册网络匹配的 PyTorch 张量 state_dict；不执行 Python 模型对象。
      */
     virtual void build(const std::string &weights_file);
 

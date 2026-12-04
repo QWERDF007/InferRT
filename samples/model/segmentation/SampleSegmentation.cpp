@@ -1,4 +1,4 @@
-#include <SampleSupport.hpp>
+#include "../CocoLabels.hpp"
 
 #include <cuda_runtime_api.h>
 #include <cxxopts.hpp>
@@ -659,7 +659,7 @@ cxxopts::Options makeOptions(const char *program_name)
 {
     cxxopts::Options options(program_name, "Run image-only instance segmentation models");
     options.add_options()("model,m", "Model key, e.g. rfdetr_seg_nano or yolov8n_seg (required)",
-                          cxxopts::value<std::string>())("weights-file,w", "Native .wts file (required)",
+                          cxxopts::value<std::string>())("weights-file,w", "Native weights (.wts or RF-DETR-Seg .pt/.pth)",
                                                          cxxopts::value<std::string>())(
         "image-path,i", "Input image path", cxxopts::value<std::string>()->default_value(""))(
         "label-file,l", "Optional class label file", cxxopts::value<std::string>()->default_value(""))(
@@ -927,7 +927,6 @@ int main(int argc, char *argv[])
         const auto infer_end = Clock::now();
 
         const auto            post_start = Clock::now();
-        const auto            labels     = irt::samples::readLabelNames(label_path);
         std::vector<Instance> instances;
         if (args.family == SegmentationFamily::RFDETR)
         {
@@ -939,6 +938,8 @@ int main(int argc, char *argv[])
         {
             instances = decodeYoloV8SegOutputs(host_outputs, output_dims, yolo_branch_indices, args, letterbox);
         }
+        const auto labels = irt::samples::readDetectionLabels(
+            label_path, args.family == SegmentationFamily::RFDETR && output_dims[labels_index][2] == 91);
         printInstances(instances, labels);
         if (args.family == SegmentationFamily::RFDETR)
         {

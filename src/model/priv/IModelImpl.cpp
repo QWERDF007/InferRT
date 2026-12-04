@@ -1,4 +1,5 @@
 #include "IModelImpl.hpp"
+#include "WeightLoader.hpp"
 #include "BackendUtils.hpp"
 
 #include <inferrt/core/Exception.hpp>
@@ -681,7 +682,7 @@ void IModelImpl::buildRuntimeFromWeights(const std::string                      
     {
         throw irt::Exception(Status::INVALID_OPERATION, "TensorRT backend runtime is not initialized");
     }
-    trt_backend->buildFromNetwork(weights_file, name(), modelConfig(), build_fn);
+    trt_backend->buildFromNetwork(weights_file, name(), modelConfig(), build_fn, tensorRTBackend());
     backend_runtime_ = std::move(new_backend);
 }
 
@@ -868,18 +869,8 @@ void IModelImpl::build(const std::string &weights_file)
     }
 
     LOG_INFO(*trt_params.logger) << "Loading weights file: " << weights_file << std::endl;
-    auto weights_map = loadWeights(weights_file);
-    struct WeightsGuard
-    {
-        std::map<std::string, nvinfer1::Weights> &map;
-        ~WeightsGuard()
-        {
-            for (auto &wt : map)
-            {
-                delete[] static_cast<const uint32_t *>(wt.second.values);
-            }
-        }
-    } guard{weights_map};
+    const auto weights = priv::loadWeightStore(std::u8string(weights_file.begin(), weights_file.end()));
+    const auto weights_map = weights.view();
 
     const auto previous_build_variant = build_variant_;
     const auto requested_build_variant = isFeatureOnlyConfig() ? BuildVariant::Feature : BuildVariant::Primary;

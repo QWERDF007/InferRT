@@ -1,3 +1,11 @@
+# miniz 3.1.2 release archive SHA-256: f0446d863f9c19926ad9483c523fdc42e42b8d4a6a431d27e09d49c79a140d9a
+add_library(inferrt_miniz_internal OBJECT ../../3rdparty/miniz/miniz.c)
+target_compile_definitions(inferrt_miniz_internal PUBLIC MINIZ_NO_STDIO MINIZ_NO_TIME MINIZ_NO_ZLIB_APIS MINIZ_NO_DEFLATE_APIS)
+set_target_properties(inferrt_miniz_internal PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
+target_include_directories(inferrt_miniz_internal SYSTEM PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/miniz>")
+
+install(FILES ../../3rdparty/miniz/LICENSE DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/InferRT" RENAME miniz-LICENSE)
+
 set(_INFERRT_MODEL_PUBLIC_LIBS
     opencv_core opencv_imgproc
     CUDA::cudart
@@ -6,6 +14,7 @@ set(_INFERRT_MODEL_PUBLIC_LIBS
 )
 set(_INFERRT_MODEL_PRIVATE_LIBS
     TensorRT::TensorRT
+    inferrt_miniz_internal
 )
 set(_INFERRT_MODEL_EXCLUDE_SOURCES)
 

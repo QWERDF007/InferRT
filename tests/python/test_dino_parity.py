@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from helpers.manifest import assert_tensors_close
+from helpers.checkpoint import compare_checkpoint_outputs, run_checkpoint_pair
 from test_model_dir_parity import (
     ModelDirCase,
     _assert_feature_outputs,
@@ -26,6 +27,8 @@ from test_model_dir_parity import (
     _torch_primary,
     discover_model_dir_cases,
 )
+from helpers.torch_precision import strict_fp32_reference
+from helpers.vision import preprocess_image
 from helpers.runtime import available_runtime_device_pairs
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
@@ -127,3 +130,41 @@ def test_dino_pybind_matches_pytorch_forward_and_features(
                 atol=feature_atol,
                 label=f"{label}.features",
             )
+
+
+@pytest.mark.parametrize("model_name", ["dinov2_vits14", "dinov2_vits14_reg4"])
+def test_dino_direct_pth_matches_wts_and_pytorch(
+    model_name: str, model_root: Path, build_dir: Path, pytestconfig: pytest.Config, irt_module: Any, default_image: Path,
+    compare_runtimes: list[str], compare_devices: list[str], tolerances: tuple[float, float],
+    feature_tolerances: tuple[float, float],
+) -> None:
+    if "TENSORRT" not in compare_runtimes or "gpu" not in compare_devices:
+        pytest.skip("Direct checkpoint builds require TensorRT/GPU")
+    torch = pytest.importorskip("torch")
+    checkpoint = model_root / "dinov2" / f"{model_name}_pretrain.pth"
+    assert checkpoint.is_file(), f"Missing required DINOv2 checkpoint: {checkpoint}"
+    case = ModelDirCase("dinov2", model_name, checkpoint, (checkpoint,), "torchhub_weights")
+    image = preprocess_image(default_image, image_size=(518, 518))
+    with strict_fp32_reference(torch) as reapply:
+        model = _load_case_model(case, pytestconfig)
+        wts = _ensure_wts(case, model, build_dir / "python_test_artifacts" / "dinov2")
+        model = model.eval().cuda()
+        reapply()
+        with torch.inference_mode():
+            batch = torch.from_numpy(image).cuda()
+            reference = {"output": model(batch).cpu().numpy()}
+            features = model.forward_features(batch)
+            reference.update({k: features[k].cpu().numpy() for k in case.feature_names})
+        del features, model, batch
+        torch.cuda.empty_cache()
+    files = (case.checkpoint, wts)
+    outputs = run_checkpoint_pair(irt_module, model_name, files, image, ["output"])
+    for primary, features in zip(outputs, run_checkpoint_pair(irt_module, model_name, files, image, case.feature_names,
+                                                              features=True), strict=True):
+        primary.update(features)
+    compare_checkpoint_outputs(*outputs, reference, label=model_name)
+    for tensors in outputs:
+        for name, value in tensors.items():
+            rtol, atol = (_primary_output_tolerances(case, "TENSORRT", tolerances, feature_tolerances) if name == "output"
+                          else _feature_output_tolerances(case, "TENSORRT", feature_tolerances))
+            assert_tensors_close(reference[name], value, rtol=rtol, atol=atol, name=f"{model_name}.{name}")

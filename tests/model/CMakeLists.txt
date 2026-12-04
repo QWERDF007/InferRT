@@ -4,6 +4,7 @@ add_inferrt_test(model
         GTest::gmock
         inferrt_core
         inferrt_model
+        opencv_imgcodecs
         CUDA::cudart
         TensorRT::TensorRT
 )

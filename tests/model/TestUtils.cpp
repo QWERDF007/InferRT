@@ -7,6 +7,7 @@
 #include <inferrt/model/Utils.hpp>
 
 #include "priv/TRTUtils.hpp"
+#include "priv/WeightLoader.hpp"
 #include "priv/Weights.hpp"
 
 #include <atomic>
@@ -81,7 +82,8 @@ TEST(LoadWeightsTest, SingleWeightEntryParsedCorrectly)
 {
     TempTextFile tmp(".wts", "1\nconv.weight 2 3F800000 40000000\n");
 
-    auto weights = irt::model::loadWeights(tmp.path().string());
+    const auto store = irt::model::priv::loadWeightStore(tmp.path().string());
+    const auto weights = store.view();
 
     ASSERT_EQ(weights.size(), 1u);
     ASSERT_TRUE(weights.count("conv.weight") > 0);
@@ -105,7 +107,8 @@ TEST(LoadWeightsTest, MultipleWeightEntriesParsedCorrectly)
                      "conv1.bias 1 40000000\n"
                      "conv2.weight 3 3F800000 FF8800FF 80000000\n");
 
-    auto weights = irt::model::loadWeights(tmp.path().string());
+    const auto store = irt::model::priv::loadWeightStore(tmp.path().string());
+    const auto weights = store.view();
 
     ASSERT_EQ(weights.size(), 3u);
     EXPECT_EQ(weights.at("conv1.weight").count, 1);
@@ -130,7 +133,8 @@ TEST(LoadWeightsTest, ZeroCountWeightEntryIsValid)
 {
     TempTextFile tmp(".wts", "1\nempty.weight 0\n");
 
-    auto weights = irt::model::loadWeights(tmp.path().string());
+    const auto store = irt::model::priv::loadWeightStore(tmp.path().string());
+    const auto weights = store.view();
 
     ASSERT_EQ(weights.size(), 1u);
     EXPECT_EQ(weights.at("empty.weight").count, 0);
@@ -140,7 +144,7 @@ TEST(LoadWeightsTest, TruncatedWeightDataThrowsInvalidArgument)
 {
     TempTextFile tmp(".wts", "2\nfirst.weight 2 3F800000\nsecond.weight 1\n");
 
-    ExpectIrtExceptionCode([&] { irt::model::loadWeights(tmp.path().string()); },
+    ExpectIrtExceptionCode([&] { irt::model::priv::loadWeightStore(tmp.path().string()); },
                            irt::Status::ERROR_INVALID_ARGUMENT);
 }
 
@@ -148,7 +152,7 @@ TEST(LoadWeightsTest, DuplicateWeightNamesThrowInvalidArgument)
 {
     TempTextFile tmp(".wts", "2\nshared.weight 1 3F800000\nshared.weight 1 40000000\n");
 
-    ExpectIrtExceptionCode([&] { irt::model::loadWeights(tmp.path().string()); },
+    ExpectIrtExceptionCode([&] { irt::model::priv::loadWeightStore(tmp.path().string()); },
                            irt::Status::ERROR_INVALID_ARGUMENT);
 }
 
@@ -157,7 +161,7 @@ TEST(LoadWeightsTest, DuplicateWeightNamesThrowInvalidArgument)
  */
 TEST(LoadWeightsTest, NonExistentFileThrowsInvalidArgument)
 {
-    ExpectIrtExceptionCode([&] { irt::model::loadWeights("/non/existent/path/weights.wts"); },
+    ExpectIrtExceptionCode([&] { irt::model::priv::loadWeightStore("/non/existent/path/weights.wts"); },
                            irt::Status::ERROR_INVALID_ARGUMENT);
 }
 
@@ -169,8 +173,8 @@ TEST(LoadWeightsTest, NonPositiveEntryCountThrowsInvalidArgument)
     TempTextFile zero(".wts", "0\n");
     TempTextFile negative(".wts", "-1\n");
 
-    EXPECT_THROW({ irt::model::loadWeights(zero.path().string()); }, irt::Exception);
-    EXPECT_THROW({ irt::model::loadWeights(negative.path().string()); }, irt::Exception);
+    EXPECT_THROW({ irt::model::priv::loadWeightStore(zero.path().string()); }, irt::Exception);
+    EXPECT_THROW({ irt::model::priv::loadWeightStore(negative.path().string()); }, irt::Exception);
 }
 
 /**
@@ -179,7 +183,7 @@ TEST(LoadWeightsTest, NonPositiveEntryCountThrowsInvalidArgument)
 TEST(LoadWeightsTest, EmptyFileThrowsInvalidArgument)
 {
     TempTextFile tmp(".wts", "");
-    EXPECT_THROW({ irt::model::loadWeights(tmp.path().string()); }, irt::Exception);
+    EXPECT_THROW({ irt::model::priv::loadWeightStore(tmp.path().string()); }, irt::Exception);
 }
 
 /**

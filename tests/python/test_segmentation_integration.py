@@ -65,6 +65,7 @@ def test_rfdetr_seg_sample_runs_with_models_root(
     assert "Output labels dims=" in output
     assert "Output masks dims=" in output
     assert "Instances:" in output
+    assert "class=18 (dog)" in output
     assert_output_image(output_image)
 
 
