@@ -9,7 +9,7 @@ AGENTS.md[SG7S]: F:定义 InferRT 开发原则、TDD/文档/WORKLOG 规范与 AO
 CMakeLists.txt[FV9S]: F:统一定义 InferRT 的项目版本与构建能力，按需发现依赖并组织模块、安装导出、测试、样例和基准 | R:code:src/CMakeLists.txt,code:CMakePresets.json,code:cmake/ConfigInstallPrefix.cmake,code:cmake/ConfigCMakePackage.cmake | A:InferRT,INFERRT_ENABLE_OPENCV,INFERRT_ENABLE_CUDA,INFERRT_BUILD_TENSORRT,INFERRT_BUILD_SEARCH | S:项目版本同时驱动运行时版本接口、默认安装前缀和包版本；CPU vision 不要求 CUDA，只有启用 search 才发现 Faiss
 CMakePresets.json[FV7S]: F:为 core-only、cpu-vision、cuda、full 定义配套配置和 Release 构建预设 | R:code:CMakeLists.txt,code:src/CMakeLists.txt | A:core-only,cpu-vision,cuda,full | S:cpu-vision 构建 OpenCV 视觉及示例基准，同时关闭 CUDA、TensorRT、Faiss 检索和 Python
 LICENSE[SM3M]: F:项目 Apache License 2.0 开源许可证全文 | R:- | A:- | S:-
-WORKLOG.md[SG6L]: F:记录任务目标、用户裁决、实际状态、验证结果与下一步，链接相应代码、命令和测量证据 | R:code:AGENTS.md,code:.codex/hooks/worklog_reminder.py | A:- | S:顶部只列尚需裁决的事项；真实日志在固定示例之后按最新在前排列，先看最新决定再续接历史工作
+WORKLOG.md[SG6L]: F:维护任务、待裁决事项与实际验收记录，给出证据位置和继续工作的入口 | R:code:AGENTS.md,code:.codex/hooks/worklog_reminder.py | A:- | S:待裁决项置顶；真实日志按时间倒序放在固定示例之后，未运行的检查须标明未验证
 
 ===/<repository>/.codex/===
 hooks.json[XG5T]: F:配置 Codex Stop 钩子，在回合结束前触发 WORKLOG 同步检查 | R:code:.codex/hooks/worklog_reminder.py | A:hooks.Stop | S:-
@@ -93,11 +93,11 @@ VersionDef.h.in[CV6S]: F:InferRT 版本宏与 API 版本条件编译头文件模
 VersionUtils.h.in[CV3T]: F:内部版本辅助头文件模板，注入仓库 Git commit 与分支宏 | R:code:cmake/ConfigVersion.cmake | A:@LIBPREFIX@_COMMIT,@LIBPREFIX@_BRANCH | S:仅供内部使用，ConfigVersion.cmake未将其安装到dev头文件目录
 
 ===/<repository>/docs/===
-InferRT系统架构图.html[SG5L]: F:展示交互式组件图，可按基础契约、推理或特征检索查看相关模块 | R:code:docs/InferRT系统架构图.json | A:- | S:静态渲染产物，组件和连线从同名 JSON 维护
-InferRT系统架构图.json[SG6M]: F:定义架构图的视图、组件、布局与连线，区分 CPU 视觉、特征工作流和可选向量检索 | R:code:docs/InferRT系统架构图.html,code:docs/项目架构图谱.md | A:foundation,inference,features | S:带版本的来源链接仅指向该 Git 版本确实含有的源码
+InferRT系统架构图.html[SG5L]: F:展示历史版本的交互式组件图，按基础契约、推理与特征检索浏览源码 | R:code:docs/InferRT系统架构图.json | A:- | S:快照与其源码链接绑定同一提交；当前组件依赖查组件构建定义
+InferRT系统架构图.json[SG6M]: F:定义历史架构图的视图、组件、布局和连接，以及展示文件与源码引用的版本 | R:code:docs/InferRT系统架构图.html,code:docs/项目架构图谱.md | A:foundation,inference,features | S:源码锚点绑定快照提交；不能仅以当前工作树的行号替换
 公共接口与消费者.md[SG7T]: F:索引安装导出清单、SDK 公共契约、组件消费者、验证入口与迁移决策 | R:code:cmake/ConfigCMakePackage.cmake,code:cmake/InferRTConfig.cmake.in,code:tests/packaging/verify_relocation.cmake | A:- | S:审查既有公共入口须核实安装树和真实下游，不能仅根据主仓调用情况判断
-分析.md[SG6M]: F:索引模块依赖、安装消费和 DINO 数据流，列出风险及验证依据，并指向实际 CI 工作流和相应测试 | R:code:docs/公共接口与消费者.md,code:src/features/DinoRegionSearchFlow.md,code:.github/workflows/ci.yml,code:WORKLOG.md | A:- | S:已观测结果与静态风险分开；局部标注图库不能证明独立验证集上的检索精度
-项目总览.md[SG6S]: F:索引模块定位、源码与样例目录、安装和验证入口，说明视觉、特征与检索的职责 | R:code:docs/公共接口与消费者.md,code:CMakePresets.json | A:- | S:部署第三方运行库由工具显式执行，安装组件列表以包配置为准
+分析.md[SG6M]: F:串联组件边界、推理与检索数据流、下游安装和测试入口，说明各类证据能回答的问题 | R:code:docs/公共接口与消费者.md,code:src/features/DinoRegionSearchFlow.md,code:tools/evaluate_region_search.py,code:.github/workflows/ci.yml | A:- | S:GPU 数值对照不能验证检索生产阈值；缺少完整标注或可判定负例时不能由召回率推算误报率
+项目总览.md[SG6T]: F:按开发任务导航 CPU 测量与匹配、GPU 推理、特征检索及 Python 接口，并指向构建与验收入口 | R:code:src/CMakeLists.txt,code:CMakePresets.json,code:docs/公共接口与消费者.md,code:.github/workflows/ci.yml | A:- | S:组件可用性由安装包配置决定；特定构建的验证证据查任务账本
 项目架构图谱.md[SG6M]: F:通过组件依赖图、调度时序与张量类图导航 InferRT 核心架构 | R:code:cmake/InferRTConfig.cmake.in,code:src/engine/InferenceEngine.cpp,code:docs/项目总览.md | A:- | S:组件图描述职责与调用关系；安装时实际可发现的组件以配置模板为准
 
 ===/<repository>/samples/===

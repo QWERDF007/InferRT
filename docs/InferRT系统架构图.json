@@ -2,7 +2,7 @@
   "schema_version": 1,
   "diagram_type": "architecture",
   "meta": {
-    "title": "InferRT 当前代码系统架构",
+    "title": "InferRT 系统架构快照（1b1e0c5）",
     "locale": "zh-CN",
     "output": "docs/InferRT系统架构图.html",
     "quality_profile": "showcase",
