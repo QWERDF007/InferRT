@@ -13,7 +13,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("torchvision")
 
 from classification_model_zoo import (  # noqa: E402
-    convert_transformers_dinov3_state_dict,
+    TransformersDINOv3Model,
     create_model,
     export_model_state_dict,
     list_supported_models,
@@ -390,116 +390,16 @@ def test_create_transformers_dinov3_supports_model_id_override(monkeypatch: pyte
     assert captured["local_files_only"] is True
 
 
-def _make_transformers_dinov3_state_dict(*, gated_mlp: bool = False) -> dict[str, torch.Tensor]:
-    """构造最小 HF DINOv3 权重表，复用标准 MLP 与拆分 SwiGLU 转换测试数据。
-
-    Args:
-        gated_mlp: 为 true 时生成 DINOv3 Plus/7B 使用的 ``gate/up/down`` 三分支 MLP。
-
-    Returns:
-        可传入 ``convert_transformers_dinov3_state_dict`` 的伪 HF 权重表。
-    """
-
-    state_dict = {
-        "embeddings.cls_token": torch.arange(4.0).reshape(1, 1, 4),
-        "embeddings.register_tokens": torch.arange(16.0).reshape(1, 4, 4),
-        "embeddings.patch_embeddings.weight": torch.zeros((4, 3, 16, 16)),
-        "embeddings.patch_embeddings.bias": torch.zeros(4),
-        "norm.weight": torch.ones(4),
-        "norm.bias": torch.zeros(4),
-        "model.layer.0.norm1.weight": torch.ones(4),
-        "model.layer.0.norm1.bias": torch.zeros(4),
-        "model.layer.0.norm2.weight": torch.ones(4),
-        "model.layer.0.norm2.bias": torch.zeros(4),
-        "model.layer.0.attention.q_proj.weight": torch.full((4, 4), 1.0),
-        "model.layer.0.attention.k_proj.weight": torch.full((4, 4), 2.0),
-        "model.layer.0.attention.v_proj.weight": torch.full((4, 4), 3.0),
-        "model.layer.0.attention.q_proj.bias": torch.full((4,), 4.0),
-        "model.layer.0.attention.v_proj.bias": torch.full((4,), 5.0),
-        "model.layer.0.attention.o_proj.weight": torch.full((4, 4), 6.0),
-        "model.layer.0.attention.o_proj.bias": torch.full((4,), 7.0),
-        "model.layer.0.layer_scale1.lambda1": torch.full((4,), 8.0),
-        "model.layer.0.layer_scale2.lambda1": torch.full((4,), 9.0),
-    }
-    if gated_mlp:
-        state_dict.update(
-            {
-                "model.layer.0.mlp.gate_proj.weight": torch.full((8, 4), 14.0),
-                "model.layer.0.mlp.gate_proj.bias": torch.full((8,), 15.0),
-                "model.layer.0.mlp.up_proj.weight": torch.full((8, 4), 10.0),
-                "model.layer.0.mlp.up_proj.bias": torch.full((8,), 11.0),
-                "model.layer.0.mlp.down_proj.weight": torch.full((4, 8), 12.0),
-                "model.layer.0.mlp.down_proj.bias": torch.full((4,), 13.0),
-            }
-        )
-    else:
-        state_dict.update(
-            {
-                "model.layer.0.mlp.up_proj.weight": torch.full((8, 4), 10.0),
-                "model.layer.0.mlp.up_proj.bias": torch.full((8,), 11.0),
-                "model.layer.0.mlp.down_proj.weight": torch.full((4, 8), 12.0),
-                "model.layer.0.mlp.down_proj.bias": torch.full((4,), 13.0),
-            }
-        )
-    return state_dict
-
-
-def test_transformers_dinov3_export_state_dict_packs_hf_keys() -> None:
-    """HF DINOv3 拆分权重应转换为 TensorRT DINO 构建器使用的 qkv/blocks 命名。"""
-
-    config = SimpleNamespace(hidden_size=4, num_attention_heads=2, num_hidden_layers=1, rope_theta=100.0)
-    state_dict = _make_transformers_dinov3_state_dict()
-
-    converted = convert_transformers_dinov3_state_dict(state_dict, config)
-
-    assert torch.equal(
-        converted["blocks.0.attn.qkv.weight"],
-        torch.cat(
-            (
-                state_dict["model.layer.0.attention.q_proj.weight"],
-                state_dict["model.layer.0.attention.k_proj.weight"],
-                state_dict["model.layer.0.attention.v_proj.weight"],
-            ),
-            dim=0,
-        ),
-    )
-    assert torch.equal(
-        converted["blocks.0.attn.qkv.bias"],
-        torch.cat((torch.full((4,), 4.0), torch.zeros(4), torch.full((4,), 5.0)), dim=0),
-    )
-    assert converted["patch_embed.proj.weight"].shape == (4, 3, 16, 16)
-    assert torch.equal(converted["blocks.0.mlp.fc1.weight"], state_dict["model.layer.0.mlp.up_proj.weight"])
-    assert torch.equal(converted["blocks.0.ls1.gamma"], state_dict["model.layer.0.layer_scale1.lambda1"])
-
-
-def test_transformers_dinov3_export_state_dict_accepts_unwrapped_layer_keys() -> None:
-    """Transformers DINOv3 新版 state_dict 使用无 ``model.`` 前缀的 ``layer.*`` 键名。"""
-
-    config = SimpleNamespace(hidden_size=4, num_attention_heads=2, num_hidden_layers=1, rope_theta=100.0)
-    legacy_state_dict = _make_transformers_dinov3_state_dict()
-    state_dict = {
-        key.removeprefix("model."): value for key, value in legacy_state_dict.items()
-    }
-
-    converted = convert_transformers_dinov3_state_dict(state_dict, config)
-
-    assert torch.equal(converted["blocks.0.attn.proj.weight"], state_dict["layer.0.attention.o_proj.weight"])
-    assert torch.equal(converted["blocks.0.mlp.fc1.weight"], state_dict["layer.0.mlp.up_proj.weight"])
-    assert torch.equal(converted["blocks.0.ls1.gamma"], state_dict["layer.0.layer_scale1.lambda1"])
-
-
-def test_transformers_dinov3_export_state_dict_maps_gated_mlp() -> None:
-    """DINOv3 Plus/7B 的拆分 SwiGLU MLP 应映射到 C++ 侧的 ``w1/w2/w3`` 命名。"""
-
-    config = SimpleNamespace(hidden_size=4, num_attention_heads=2, num_hidden_layers=1, rope_theta=100.0)
-    state_dict = _make_transformers_dinov3_state_dict(gated_mlp=True)
-
-    converted = convert_transformers_dinov3_state_dict(state_dict, config)
-
-    assert torch.equal(converted["blocks.0.mlp.w1.weight"], state_dict["model.layer.0.mlp.gate_proj.weight"])
-    assert torch.equal(converted["blocks.0.mlp.w2.weight"], state_dict["model.layer.0.mlp.up_proj.weight"])
-    assert torch.equal(converted["blocks.0.mlp.w3.weight"], state_dict["model.layer.0.mlp.down_proj.weight"])
-    assert "blocks.0.mlp.fc1.weight" not in converted
+@pytest.mark.parametrize("theta", [100.0, 256.0])
+def test_transformers_export_preserves_original_tensor_names(theta: float) -> None:
+    module = torch.nn.Linear(4, 3)
+    module.config = SimpleNamespace(image_size=224, rope_theta=theta, hidden_size=8, num_attention_heads=1)
+    adapter = TransformersDINOv3Model(SimpleNamespace(model=module), "dinov3", "offline")
+    result = adapter.export_state_dict()
+    if theta != 100.0:
+        torch.testing.assert_close(result.pop("rope_embed.periods"), torch.tensor([1.0, 16.0]))
+    assert set(result) == {"weight", "bias"}
+    torch.testing.assert_close(result["weight"], module.weight)
 
 
 def test_export_model_state_dict_uses_adapter_export() -> None:

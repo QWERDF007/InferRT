@@ -48,6 +48,66 @@ TEST(WeightLoaderTest, ConvertsEveryNumericStorageInBigEndianDeflatedArchive)
     EXPECT_EQ(v.at("parameter"), (std::vector<float>{13.5f}));
 }
 
+TEST(WeightLoaderTest, ReadsSingleFileSafetensorsWithoutItsExtension)
+{
+    const auto store = loadWeightStore(fixtures / "safetensors.fixture");
+    const auto &v = store.tensors();
+    ASSERT_EQ(v.size(), 12u);
+    for (auto name : {"torch.float64", "torch.float32", "torch.float16", "torch.bfloat16", "torch.int64", "torch.int32",
+                      "torch.int16", "torch.int8"})
+        EXPECT_EQ(v.at(name), (std::vector<float>{-3, 7})) << name;
+    EXPECT_EQ(v.at("byte"), (std::vector<float>{0, 255}));
+    EXPECT_EQ(v.at("flag"), (std::vector<float>{0, 1}));
+    EXPECT_TRUE(v.at("empty").empty());
+    ASSERT_EQ(v.at("scalar").size(), 1u);
+    EXPECT_TRUE(std::signbit(v.at("scalar").front()));
+}
+
+TEST(WeightLoaderTest, RejectsInvalidSafetensorsWithoutFallingBackToWts)
+{
+    test::model::TempWeightsFile file("inferrt_safe_", ".safetensors");
+    struct InvalidFile
+    {
+        const char *header;
+        size_t payload;
+        const char *reason;
+    };
+    for (
+        const auto &c : std::initializer_list<InvalidFile>{
+            {"not-json", 0, "JSON header"},
+            {R"({"__metadata__":{"x":1}})", 0, "metadata"},
+            {R"({"a":{"dtype":"U16","shape":[1],"data_offsets":[0,2]}})", 2, "tensor 'a' has unsupported dtype 'U16'"},
+            {R"({"a":{},"a":{}})", 0, "duplicate"},
+            {R"({"a":{"shape":[],"shape":[]}})", 0, "duplicate"},
+            {R"({"a":{"dtype":"F32","shape":[-1],"data_offsets":[0,4]}})", 4, "dimension"},
+            {R"({"a":{"dtype":"F32","shape":[2],"data_offsets":[0,4]}})", 4, "size"},
+            {R"({"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}})", 3, "outside payload"},
+            {R"({"a":{"dtype":"I8","shape":[1],"data_offsets":[1,2]}})", 2, "gap"},
+            {R"({"a":{"dtype":"I8","shape":[1],"data_offsets":[0,1]},"b":{"dtype":"I8","shape":[1],"data_offsets":[0,1]}})",
+             1, "overlap"},
+            {"{}", 1, "trailing"}})
+    {
+        SCOPED_TRACE(c.header);
+        std::ofstream f(file.path(), std::ios::binary);
+        const auto len = uint64_t(std::char_traits<char>::length(c.header));
+        for (int i = 0; i < 8; ++i)
+            f.put(static_cast<char>(len >> (8 * i)));
+        f << c.header << std::string(c.payload, '\0');
+        f.close();
+        try
+        {
+            (void)loadWeightStore(file.path());
+            FAIL() << "accepted invalid safetensors";
+        }
+        catch (const irt::Exception &e)
+        {
+            EXPECT_NE(std::string(e.what()).find(c.reason), std::string::npos) << e.what();
+        }
+    }
+    std::ofstream(file.path(), std::ios::binary).write("PK", 2);
+    test::model::ExpectIrtExceptionCode([&] { loadWeightStore(file.path()); }, irt::Status::ERROR_INVALID_ARGUMENT);
+}
+
 TEST(WeightLoaderTest, ExplicitStateDictionarySelectsOnlyItsTensors)
 {
     for (auto file : {"torch4.zip.fixture", "legacy.fixture"})

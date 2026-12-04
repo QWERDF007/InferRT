@@ -11,6 +11,7 @@ class INFERRT_MODEL_API LoadedWeights
 {
 public:
     void                     add(std::string name, std::vector<float> values);
+    std::vector<float>       take(const std::string &name);
     [[nodiscard]] WeightsMap view() const &;
     WeightsMap               view() const               && = delete;
 

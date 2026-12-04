@@ -197,12 +197,12 @@ public:
     /**
      * @brief 创建一个合法但不完整的 `.wts` 文件。
      */
-    explicit TempWeightsFile(std::string prefix = "inferrt_model_test_")
+    explicit TempWeightsFile(std::string prefix = "inferrt_model_test_", std::string suffix = ".wts")
     {
         static std::atomic<int> counter{0};
         path_ = std::filesystem::temp_directory_path()
               / std::filesystem::path(std::move(prefix)
-                                      + std::to_string(counter.fetch_add(1, std::memory_order_relaxed)) + ".wts");
+                                      + std::to_string(counter.fetch_add(1, std::memory_order_relaxed)) + suffix);
         std::ofstream(path_) << "1\nplaceholder 0\n";
     }
 

@@ -869,7 +869,8 @@ void IModelImpl::build(const std::string &weights_file)
     }
 
     LOG_INFO(*trt_params.logger) << "Loading weights file: " << weights_file << std::endl;
-    const auto weights = priv::loadWeightStore(std::u8string(weights_file.begin(), weights_file.end()));
+    auto weights = priv::loadWeightStore(std::u8string(weights_file.begin(), weights_file.end()));
+    normalizeWeights(weights);
     const auto weights_map = weights.view();
 
     const auto previous_build_variant = build_variant_;

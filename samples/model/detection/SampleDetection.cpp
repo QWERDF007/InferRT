@@ -235,7 +235,7 @@ cxxopts::Options makeOptions(const char *program_name)
     cxxopts::Options options(program_name, "Run InferRT YOLO/RF-DETR detection models on a single image");
     options.add_options()("model,m", "Detection model name, e.g. yolov8n or rfdetr_nano (required)",
                           cxxopts::value<std::string>())(
-        "weights-file,w", "Weights/model file (.wts, RF-DETR .pt/.pth, .onnx or OpenVINO IR) (required)", cxxopts::value<std::string>())(
+        "weights-file,w", "Weights/model file (.safetensors, .wts, RF-DETR .pt/.pth, .onnx or OpenVINO IR) (required)", cxxopts::value<std::string>())(
         "image-path,i", "Input image path", cxxopts::value<std::string>()->default_value(""))(
         "label-file,l", "Class label file", cxxopts::value<std::string>()->default_value(""))(
         "output-image,o", "Optional path to save image with boxes", cxxopts::value<std::string>()->default_value(""))(

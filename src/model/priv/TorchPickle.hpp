@@ -1,5 +1,7 @@
 #pragma once
 
+#include "WeightScalar.hpp"
+
 #include <cstdint>
 #include <istream>
 #include <map>
@@ -8,31 +10,16 @@
 
 namespace irt::model::priv {
 
-enum class TorchDType
-{
-    F32,
-    F64,
-    F16,
-    BF16,
-    I64,
-    I32,
-    I16,
-    I8,
-    U8,
-    Bool,
-    Untyped
-};
-
 struct TorchStorage
 {
-    TorchDType type;
+    WeightScalar type;
     uint64_t   count;
 };
 
 struct TorchTensor
 {
     std::string           storage;
-    TorchDType            type;
+    WeightScalar            type;
     uint64_t              offset;
     std::vector<uint64_t> shape, strides;
 };

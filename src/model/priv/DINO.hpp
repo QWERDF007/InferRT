@@ -95,6 +95,7 @@ protected:
      * @param config 待规整的模型配置。
      */
     void normalizeModelConfig(IModelConfig &config) const override;
+    void normalizeWeights(priv::LoadedWeights &weights) const override;
 
 private:
     DINOTransformerSpec spec_; ///< 当前 DINO 变体的结构参数。

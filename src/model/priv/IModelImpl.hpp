@@ -17,6 +17,9 @@
 #include <vector>
 
 namespace irt::model {
+namespace priv {
+class LoadedWeights;
+}
 
 /**
  * @brief Private implementation interface behind the public IModel wrapper.
@@ -158,6 +161,8 @@ public:
      * @param weights_map 权重映射表。
      */
     virtual void buildNetwork(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map) = 0;
+
+    virtual void normalizeWeights(LoadedWeights &) const {}
 
     /**
      * @brief 查询当前手写 TensorRT 网络是否支持动态 batch。

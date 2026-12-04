@@ -659,7 +659,7 @@ cxxopts::Options makeOptions(const char *program_name)
 {
     cxxopts::Options options(program_name, "Run image-only instance segmentation models");
     options.add_options()("model,m", "Model key, e.g. rfdetr_seg_nano or yolov8n_seg (required)",
-                          cxxopts::value<std::string>())("weights-file,w", "Native weights (.wts or RF-DETR-Seg .pt/.pth)",
+                          cxxopts::value<std::string>())("weights-file,w", "Native weights (.safetensors, .wts or RF-DETR-Seg .pt/.pth)",
                                                          cxxopts::value<std::string>())(
         "image-path,i", "Input image path", cxxopts::value<std::string>()->default_value(""))(
         "label-file,l", "Optional class label file", cxxopts::value<std::string>()->default_value(""))(

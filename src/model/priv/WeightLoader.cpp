@@ -1,6 +1,7 @@
 #include "WeightLoader.hpp"
 
 #include "TorchPickle.hpp"
+#include "Safetensors.hpp"
 
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/Tensor.hpp>
@@ -23,80 +24,6 @@ namespace {
     throw Exception(Status::ERROR_INVALID_ARGUMENT, "Weights: %s", s);
 }
 
-size_t width(TorchDType t)
-{
-    switch (t)
-    {
-    case TorchDType::F64:
-    case TorchDType::I64:
-        return 8;
-    case TorchDType::F32:
-    case TorchDType::I32:
-        return 4;
-    case TorchDType::F16:
-    case TorchDType::BF16:
-    case TorchDType::I16:
-        return 2;
-    default:
-        return 1;
-    }
-}
-
-uint64_t bits(const char *p, size_t n, bool big)
-{
-    uint64_t v = 0;
-    for (size_t i = 0; i < n; ++i)
-        v |= static_cast<uint64_t>(static_cast<unsigned char>(p[big ? n - i - 1 : i])) << (8 * i);
-    return v;
-}
-
-float decode(uint64_t b, TorchDType t)
-{
-    switch (t)
-    {
-    case TorchDType::F32:
-        return std::bit_cast<float>(static_cast<uint32_t>(b));
-    case TorchDType::F64:
-        return static_cast<float>(std::bit_cast<double>(b));
-    case TorchDType::BF16:
-        return std::bit_cast<float>(static_cast<uint32_t>(b << 16));
-    case TorchDType::F16:
-    {
-        uint32_t sign = static_cast<uint32_t>(b & 0x8000) << 16, mant = static_cast<uint32_t>(b & 1023),
-                 exp = static_cast<uint32_t>((b >> 10) & 31);
-        if (exp == 0 && mant)
-        {
-            exp = 113;
-            while (!(mant & 1024))
-            {
-                mant <<= 1;
-                --exp;
-            }
-            mant &= 1023;
-        }
-        else if (exp == 31)
-            exp = 255;
-        else if (exp)
-            exp += 112;
-        return std::bit_cast<float>(sign | (exp << 23) | (mant << 13));
-    }
-    case TorchDType::I64:
-        return static_cast<float>(std::bit_cast<int64_t>(b));
-    case TorchDType::I32:
-        return static_cast<float>(std::bit_cast<int32_t>(static_cast<uint32_t>(b)));
-    case TorchDType::I16:
-        return static_cast<float>(std::bit_cast<int16_t>(static_cast<uint16_t>(b)));
-    case TorchDType::I8:
-        return static_cast<float>(std::bit_cast<int8_t>(static_cast<uint8_t>(b)));
-    case TorchDType::U8:
-        return static_cast<float>(b);
-    case TorchDType::Bool:
-        return b ? 1.f : 0.f;
-    default:
-        invalid("missing tensor dtype");
-    }
-}
-
 using Views = std::map<std::string, std::vector<std::pair<std::string, const TorchTensor *>>>;
 
 Views groupViews(const TorchState &state)
@@ -113,7 +40,7 @@ void materialize(LoadedWeights &out, const Views::mapped_type &views, std::span<
         const auto &t = *ptr;
         size_t      n = 1, maxOffset = t.offset;
         bool        contiguous = true;
-        const auto  unit = width(t.type), capacity = data.size() / unit;
+        const auto  unit = scalarWidth(t.type), capacity = data.size() / unit;
         if (data.size() % unit)
             invalid("unaligned tensor storage");
         if (std::find(t.shape.begin(), t.shape.end(), 0) != t.shape.end())
@@ -134,29 +61,19 @@ void materialize(LoadedWeights &out, const Views::mapped_type &views, std::span<
         if (n > (uint64_t{1} << 30))
             invalid("weight tensor exceeds 4 GiB");
         std::vector<float> values(n);
-        if (contiguous && t.type == TorchDType::F32 && big == (std::endian::native == std::endian::big))
-        {
-            std::memcpy(values.data(), data.data() + t.offset * unit, n * sizeof(float));
-        }
+        if (contiguous)
+            decodeContiguous(values, data.data() + t.offset * unit, t.type, big);
         else
-        {
             for (size_t j = 0; j < n; ++j)
             {
-                size_t off = t.offset;
-                if (contiguous)
-                    off += j;
-                else
+                size_t off = t.offset, idx = j;
+                for (size_t i = t.shape.size(); i-- > 0;)
                 {
-                    size_t idx = j;
-                    for (size_t i = t.shape.size(); i-- > 0;)
-                    {
-                        off += (idx % t.shape[i]) * t.strides[i];
-                        idx /= t.shape[i];
-                    }
+                    off += (idx % t.shape[i]) * t.strides[i];
+                    idx /= t.shape[i];
                 }
-                values[j] = decode(bits(data.data() + off * unit, unit, big), t.type);
+                values[j] = decodeScalar(readBits(data.data() + off * unit, unit, big), t.type);
             }
-        }
         out.add(name, std::move(values));
     }
 }
@@ -250,7 +167,7 @@ LoadedWeights loadTorchZip(std::istream &in, uint64_t size, const std::string &k
     for (auto &[id, views] : groupViews(state))
     {
         auto s      = state.storages.at(id);
-        auto length = irt::checkedSizeMul(s.count, width(s.type), "storage bytes");
+        auto length = irt::checkedSizeMul(s.count, scalarWidth(s.type), "storage bytes");
         if (length > (uint64_t{4} << 30))
             invalid("weight storage exceeds 4 GiB");
         auto bytes = zip.extract(zip.locate(prefix + "data/" + id), length, true);
@@ -272,9 +189,9 @@ LoadedWeights loadLegacy(std::istream &in, uint64_t size, const std::string &key
         if (it == state.storages.end())
             invalid("unknown or duplicate legacy storage key");
         std::array<char, 8> header{};
-        if (!in.read(header.data(), header.size()) || bits(header.data(), 8, false) != it->second.count)
+        if (!in.read(header.data(), header.size()) || readBits(header.data(), 8, false) != it->second.count)
             invalid("invalid legacy storage count");
-        auto length = irt::checkedSizeMul(it->second.count, width(it->second.type), "storage bytes");
+        auto length = irt::checkedSizeMul(it->second.count, scalarWidth(it->second.type), "storage bytes");
         auto pos    = static_cast<uint64_t>(in.tellg());
         if (pos > size || length > size - pos)
             invalid("truncated legacy storage");
@@ -303,6 +220,13 @@ void LoadedWeights::add(std::string name, std::vector<float> values)
         invalid("empty or duplicate weight name");
 }
 
+std::vector<float> LoadedWeights::take(const std::string &name)
+{
+    auto node = tensors_.extract(name);
+    if (node.empty()) throw Exception(Status::ERROR_INVALID_ARGUMENT, "Missing model weight: %s", name.c_str());
+    return std::move(node.mapped());
+}
+
 WeightsMap LoadedWeights::view() const &
 {
     WeightsMap map;
@@ -322,10 +246,17 @@ LoadedWeights loadWeightStore(const std::filesystem::path &path, const std::stri
         invalid("empty weights file");
     auto size = static_cast<uint64_t>(end);
     input.seekg(0);
-    std::array<char, 4> sig{};
+    std::array<char, 9> sig{};
     input.read(sig.data(), sig.size());
     input.clear();
     input.seekg(0);
+    // The length prefix has no fixed magic; the ninth byte starts the JSON object.
+    if (path.extension() == ".safetensors" || (size >= sig.size() && sig[8] == '{' && readBits(sig.data(), 8, false) <= size - 8))
+    {
+        if (!key.empty())
+            invalid("safetensors files have no nested state dictionary");
+        return readSafetensors(input, size);
+    }
     if (std::memcmp(sig.data(), "PK\x03\x04", 4) == 0)
         return loadTorchZip(input, size, key);
     if (static_cast<unsigned char>(sig[0]) == 0x80)

@@ -149,144 +149,6 @@ def _get_image_processor_size(image_processor: Any) -> tuple[int, int] | None:
     return None
 
 
-def _require_key(state_dict: Mapping[str, torch.Tensor], key: str) -> torch.Tensor:
-    """读取 state_dict 中的必需权重，缺失时给出明确错误。
-
-    Args:
-        state_dict: PyTorch 权重表。
-        key: 待读取的权重名。
-
-    Returns:
-        对应的张量。
-
-    Raises:
-        KeyError: 权重不存在时抛出。
-    """
-
-    try:
-        return state_dict[key]
-    except KeyError as exc:
-        raise KeyError(f"Missing DINOv3 Transformers weight: {key}") from exc
-
-
-def _optional_key(state_dict: Mapping[str, torch.Tensor], key: str) -> torch.Tensor | None:
-    """读取可选权重，缺失时返回 ``None``。"""
-
-    return state_dict.get(key)
-
-
-def _transformers_dinov3_layer_prefix(state_dict: Mapping[str, torch.Tensor], index: int) -> str:
-    """解析 Transformers DINOv3 各层的 state_dict 前缀。
-
-    不同版本的 Hugging Face 权重命名不一致：
-    - 新版：``layer.{i}.attention.*``（无 ``model.`` 包裹）
-    - 旧版：``model.layer.{i}.attention.*``（顶层带 ``model.``）
-
-    用 ``norm1.weight`` 探测前缀，供 ``convert_transformers_dinov3_state_dict`` 统一读取。
-
-    Args:
-        state_dict: Hugging Face ``DINOv3ViTModel`` 的原始 ``state_dict``。
-        index: Transformer 层索引（从 0 开始）。
-
-    Returns:
-        该层权重在 ``state_dict`` 中的前缀，形如 ``layer.{index}`` 或 ``model.layer.{index}``。
-    """
-
-    direct_prefix = f"layer.{index}"  # 新版 Transformers 命名
-    legacy_prefix = f"model.layer.{index}"  # 旧版带 model. 包裹
-    if f"{direct_prefix}.norm1.weight" in state_dict:
-        return direct_prefix
-    return legacy_prefix
-
-
-def convert_transformers_dinov3_state_dict(
-    state_dict: Mapping[str, torch.Tensor],
-    config: Any,
-) -> dict[str, torch.Tensor]:
-    """将 Transformers DINOv3 权重转换为 InferRT DINOv3 构建器使用的 key。
-
-    Args:
-        state_dict: Hugging Face ``DINOv3ViTModel`` 的原始 ``state_dict``。
-        config: Hugging Face DINOv3 配置对象。
-
-    Returns:
-        转换后的权重表，key 与 ``src/model/priv/DINO.cpp`` 的读取逻辑一致。
-
-    Transformers 使用拆分的 ``q_proj/k_proj/v_proj`` 和 ``embeddings.*`` 命名；
-    当前 TensorRT DINO 实现复用官方/timm 风格的 ``blocks.*.attn.qkv``、
-    ``patch_embed.proj``、``cls_token`` 等命名。本函数只在导出阶段做一次机械映射，
-    避免 C++ 侧同时维护多套权重命名分支。
-    """
-
-    converted: dict[str, torch.Tensor] = {}
-    hidden_size = int(getattr(config, "hidden_size"))
-    num_heads = int(getattr(config, "num_attention_heads"))
-    depth = int(getattr(config, "num_hidden_layers"))
-    head_dim = hidden_size // num_heads
-
-    converted["cls_token"] = _require_key(state_dict, "embeddings.cls_token")
-    converted["storage_tokens"] = _require_key(state_dict, "embeddings.register_tokens")
-    converted["patch_embed.proj.weight"] = _require_key(state_dict, "embeddings.patch_embeddings.weight")
-    converted["patch_embed.proj.bias"] = _require_key(state_dict, "embeddings.patch_embeddings.bias")
-    converted["norm.weight"] = _require_key(state_dict, "norm.weight")
-    converted["norm.bias"] = _require_key(state_dict, "norm.bias")
-
-    rope_theta = float(getattr(config, "rope_theta", 100.0))
-    converted["rope_embed.periods"] = torch.pow(
-        torch.tensor(rope_theta, dtype=torch.float32),
-        torch.arange(0, head_dim // 4, dtype=torch.float32) * (4.0 / float(head_dim)),
-    )
-
-    for index in range(depth):
-        src = _transformers_dinov3_layer_prefix(state_dict, index)
-        dst = f"blocks.{index}"
-
-        for norm_name in ("norm1", "norm2"):
-            converted[f"{dst}.{norm_name}.weight"] = _require_key(state_dict, f"{src}.{norm_name}.weight")
-            converted[f"{dst}.{norm_name}.bias"] = _require_key(state_dict, f"{src}.{norm_name}.bias")
-
-        q_weight = _require_key(state_dict, f"{src}.attention.q_proj.weight")
-        k_weight = _require_key(state_dict, f"{src}.attention.k_proj.weight")
-        v_weight = _require_key(state_dict, f"{src}.attention.v_proj.weight")
-        converted[f"{dst}.attn.qkv.weight"] = torch.cat((q_weight, k_weight, v_weight), dim=0)
-
-        q_bias = _optional_key(state_dict, f"{src}.attention.q_proj.bias")
-        k_bias = _optional_key(state_dict, f"{src}.attention.k_proj.bias")
-        v_bias = _optional_key(state_dict, f"{src}.attention.v_proj.bias")
-        if q_bias is not None or k_bias is not None or v_bias is not None:
-            reference = q_bias if q_bias is not None else v_bias if v_bias is not None else k_bias
-            assert reference is not None
-            zero_bias = torch.zeros_like(reference)
-            converted[f"{dst}.attn.qkv.bias"] = torch.cat(
-                (
-                    q_bias if q_bias is not None else zero_bias,
-                    k_bias if k_bias is not None else zero_bias,
-                    v_bias if v_bias is not None else zero_bias,
-                ),
-                dim=0,
-            )
-
-        converted[f"{dst}.attn.proj.weight"] = _require_key(state_dict, f"{src}.attention.o_proj.weight")
-        converted[f"{dst}.attn.proj.bias"] = _require_key(state_dict, f"{src}.attention.o_proj.bias")
-        converted[f"{dst}.ls1.gamma"] = _require_key(state_dict, f"{src}.layer_scale1.lambda1")
-        converted[f"{dst}.ls2.gamma"] = _require_key(state_dict, f"{src}.layer_scale2.lambda1")
-
-        if f"{src}.mlp.gate_proj.weight" in state_dict:
-            converted[f"{dst}.mlp.w1.weight"] = _require_key(state_dict, f"{src}.mlp.gate_proj.weight")
-            converted[f"{dst}.mlp.w1.bias"] = _require_key(state_dict, f"{src}.mlp.gate_proj.bias")
-            converted[f"{dst}.mlp.w2.weight"] = _require_key(state_dict, f"{src}.mlp.up_proj.weight")
-            converted[f"{dst}.mlp.w2.bias"] = _require_key(state_dict, f"{src}.mlp.up_proj.bias")
-            converted[f"{dst}.mlp.w3.weight"] = _require_key(state_dict, f"{src}.mlp.down_proj.weight")
-            converted[f"{dst}.mlp.w3.bias"] = _require_key(state_dict, f"{src}.mlp.down_proj.bias")
-        else:
-            converted[f"{dst}.mlp.fc1.weight"] = _require_key(state_dict, f"{src}.mlp.up_proj.weight")
-            converted[f"{dst}.mlp.fc1.bias"] = _require_key(state_dict, f"{src}.mlp.up_proj.bias")
-            converted[f"{dst}.mlp.fc2.weight"] = _require_key(state_dict, f"{src}.mlp.down_proj.weight")
-            converted[f"{dst}.mlp.fc2.bias"] = _require_key(state_dict, f"{src}.mlp.down_proj.bias")
-
-    return converted
-
-
 class TransformersDINOv3Model(torch.nn.Module):
     """基于 Hugging Face pipeline 的 DINOv3 导出适配器。
 
@@ -340,7 +202,13 @@ class TransformersDINOv3Model(torch.nn.Module):
     def export_state_dict(self) -> dict[str, torch.Tensor]:
         """导出 InferRT DINOv3 构建器可读取的权重表。"""
 
-        return convert_transformers_dinov3_state_dict(self.hf_model.state_dict(), self.config)
+        weights = self.hf_model.state_dict()
+        # Nonstandard RoPE periods are architecture metadata, absent from the upstream weights.
+        theta = float(getattr(self.config, "rope_theta", 100.0))
+        if theta != 100.0:
+            head_dim = self.config.hidden_size // self.config.num_attention_heads
+            weights["rope_embed.periods"] = theta ** (torch.arange(head_dim // 4, dtype=torch.float32) * (4 / head_dim))
+        return weights
 
 
 def normalize_image_size(image_size: ImageSizeLike) -> tuple[int, int]:
@@ -467,7 +335,7 @@ def export_model_state_dict(model: torch.nn.Module) -> Mapping[str, torch.Tensor
         适合写入 InferRT ``.wts`` 的 state_dict。
 
     普通 torchvision/timm/torchhub 模型直接使用 ``state_dict``；Transformers DINOv3
-    通过 ``export_state_dict`` 做 key 转换后再导出。
+    通过 ``export_state_dict`` 保留上游权重名。
     """
 
     export_fn = getattr(model, "export_state_dict", None)

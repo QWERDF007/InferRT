@@ -15,6 +15,7 @@ set(_INFERRT_MODEL_PUBLIC_LIBS
 set(_INFERRT_MODEL_PRIVATE_LIBS
     TensorRT::TensorRT
     inferrt_miniz_internal
+    inferrt_json_internal
 )
 set(_INFERRT_MODEL_EXCLUDE_SOURCES)
 

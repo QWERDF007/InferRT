@@ -65,7 +65,7 @@ python samples/model/python/dino_gen_wts.py -b transformers -m dinov3_vitb16 --h
 python samples/model/python/dino_gen_wts.py -b transformers -m dinov3_vitb16 --local-files-only
 ```
 
-DINOv2 uses PyTorch Hub. DINOv3 uses Hugging Face `pipeline(model="facebook/dinov3-vitb16-pretrain-lvd1689m", task="image-feature-extraction")` by default and converts the Transformers state dict to the InferRT DINOv3 weight names during `.wts` export. In offline environments, use `--local-files-only` after the Hugging Face model is cached.
+For native TensorRT, pass a single `.safetensors` file directly as `--weights-file`. This includes timm ResNet-18/50 and the original Hugging Face DINOv3 ViT-S/16 and ViT-B/16 checkpoints; choose the matching `--model`. Sharded index files are not supported. The sample caches its engine next to the weights, so copy read-only checkpoints into a writable directory first. See the [GPU parity tests](../../../tests/python/test_safetensors_parity.py).
 
 DINO models export feature-vector backbones rather than 1000-class logits. Use `dino_gen_wts.py` and `dino_export_onnx.py` for DINO conversion.
 
@@ -87,6 +87,7 @@ build/bin/inferrt_sample_classification.exe --help
 Examples:
 
 ```bash
+build/bin/inferrt_sample_classification.exe --model dinov3_vits16 --weights-file build/model.safetensors --image-path assets/pics/dog.jpg --runtime tensorrt:0
 build/bin/inferrt_sample_classification.exe --model alexnet --weights-file assets/models/alexnet/alexnet.wts --image-path assets/pics/dog.jpg
 build/bin/inferrt_sample_classification.exe --model mobilenet_v2 --weights-file assets/models/mobilenet/mobilenet_v2.wts --image-path assets/pics/dog.jpg --label-file assets/imagenet1000_clsidx_to_labels.txt
 build/bin/inferrt_sample_classification.exe --model resnet50 --weights-file assets/models/resnet/resnet50.wts --image-path assets/pics/dog.jpg --label-file assets/imagenet1000_clsidx_to_labels.txt

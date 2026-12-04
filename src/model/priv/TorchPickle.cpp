@@ -52,31 +52,31 @@ struct Value
     }
 };
 
-TorchDType dtype(const std::string &global)
+WeightScalar dtype(const std::string &global)
 {
-    static const std::map<std::string, TorchDType> types = {
-        {          "torch.FloatStorage",     TorchDType::F32},
-        {               "torch.float32",     TorchDType::F32},
-        {         "torch.DoubleStorage",     TorchDType::F64},
-        {               "torch.float64",     TorchDType::F64},
-        {           "torch.HalfStorage",     TorchDType::F16},
-        {               "torch.float16",     TorchDType::F16},
-        {       "torch.BFloat16Storage",    TorchDType::BF16},
-        {              "torch.bfloat16",    TorchDType::BF16},
-        {           "torch.LongStorage",     TorchDType::I64},
-        {                 "torch.int64",     TorchDType::I64},
-        {            "torch.IntStorage",     TorchDType::I32},
-        {                 "torch.int32",     TorchDType::I32},
-        {          "torch.ShortStorage",     TorchDType::I16},
-        {                 "torch.int16",     TorchDType::I16},
-        {           "torch.CharStorage",      TorchDType::I8},
-        {                  "torch.int8",      TorchDType::I8},
-        {           "torch.ByteStorage",      TorchDType::U8},
-        {                 "torch.uint8",      TorchDType::U8},
-        {           "torch.BoolStorage",    TorchDType::Bool},
-        {                  "torch.bool",    TorchDType::Bool},
-        {"torch.storage.UntypedStorage", TorchDType::Untyped},
-        {        "torch.UntypedStorage", TorchDType::Untyped}
+    static const std::map<std::string, WeightScalar> types = {
+        {          "torch.FloatStorage",     WeightScalar::F32},
+        {               "torch.float32",     WeightScalar::F32},
+        {         "torch.DoubleStorage",     WeightScalar::F64},
+        {               "torch.float64",     WeightScalar::F64},
+        {           "torch.HalfStorage",     WeightScalar::F16},
+        {               "torch.float16",     WeightScalar::F16},
+        {       "torch.BFloat16Storage",    WeightScalar::BF16},
+        {              "torch.bfloat16",    WeightScalar::BF16},
+        {           "torch.LongStorage",     WeightScalar::I64},
+        {                 "torch.int64",     WeightScalar::I64},
+        {            "torch.IntStorage",     WeightScalar::I32},
+        {                 "torch.int32",     WeightScalar::I32},
+        {          "torch.ShortStorage",     WeightScalar::I16},
+        {                 "torch.int16",     WeightScalar::I16},
+        {           "torch.CharStorage",      WeightScalar::I8},
+        {                  "torch.int8",      WeightScalar::I8},
+        {           "torch.ByteStorage",      WeightScalar::U8},
+        {                 "torch.uint8",      WeightScalar::U8},
+        {           "torch.BoolStorage",    WeightScalar::Bool},
+        {                  "torch.bool",    WeightScalar::Bool},
+        {"torch.storage.UntypedStorage", WeightScalar::Untyped},
+        {        "torch.UntypedStorage", WeightScalar::Untyped}
     };
     const auto it = types.find(global);
     if (it == types.end())
@@ -325,7 +325,7 @@ Ref Pickle::reduce(Ref fn, Ref args)
             invalid("missing tensor dtype");
         type = dtype(at((*a)[6]).text);
     }
-    if (type == TorchDType::Untyped)
+    if (type == WeightScalar::Untyped)
         unsupported("untyped tensor without dtype");
     TorchTensor t{storage, type, natural((*a)[1]), dims((*a)[2]), dims((*a)[3])};
     if (t.shape.size() != t.strides.size())

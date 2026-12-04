@@ -18,7 +18,7 @@ FORBIDDEN = {
     "ops": BASELINE,
     "vision": GPU,
     "cvcuda": ("nvinfer",) + SEARCH_LIBS,
-    "model": SEARCH_LIBS + ("miniz", "torch", "libtorch", "c10", "python"),
+    "model": SEARCH_LIBS + ("miniz", "safetensors", "torch", "libtorch", "c10", "python"),
     "engine": SEARCH_LIBS,
     "features": SEARCH_LIBS,
     "search": (),

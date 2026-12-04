@@ -143,7 +143,7 @@ cxxopts::Options makeOptions(const char *program_name)
 {
     cxxopts::Options options(program_name, "Run InferRT classification models on one image or an image batch");
     options.add_options()("model,m", "Built-in model name (required)", cxxopts::value<std::string>())(
-        "weights-file,w", "Weights/model file (.wts, .onnx or OpenVINO IR) (required)", cxxopts::value<std::string>())(
+        "weights-file,w", "Weights/model file (.safetensors, .pt/.pth, .wts, .onnx or OpenVINO IR) (required)", cxxopts::value<std::string>())(
         "image-path,i", "Input image path, or comma/semicolon-separated image paths",
         cxxopts::value<std::string>()->default_value(""))("label-file,l", "ImageNet label file",
                                                           cxxopts::value<std::string>()->default_value(""))(
