@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-02T01:06:15Z",
-  "updated_at": "2026-12-04T07:45:20Z",
+  "updated_at": "2026-12-06T04:20:27Z",
   "files": {
     ".clang-format": {
       "role": "index",
@@ -329,15 +329,15 @@
     },
     "WORKLOG.md": {
       "role": "index",
-      "sha256": "8a03220d1190e2a0dd6c7f94ca4d7380a5006a7fcf503c68b1b6de520dc25f1f",
-      "size": 131047,
-      "normalized_sha256": "8a03220d1190e2a0dd6c7f94ca4d7380a5006a7fcf503c68b1b6de520dc25f1f"
+      "sha256": "93bbbfb1f5953b53d27335fbfd784d80743ccb03bf1c948527493ae6b1fb3510",
+      "size": 131674,
+      "normalized_sha256": "93bbbfb1f5953b53d27335fbfd784d80743ccb03bf1c948527493ae6b1fb3510"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "6570a97aed2de2e9a952d0041104fc9c479f4c6959dd52de8259785a8edddb98",
-      "size": 184919,
-      "normalized_sha256": "6570a97aed2de2e9a952d0041104fc9c479f4c6959dd52de8259785a8edddb98"
+      "sha256": "8da97df15973408e71f50990443ff3ea2409e6b47df5c59fd121be053289eed3",
+      "size": 185689,
+      "normalized_sha256": "8da97df15973408e71f50990443ff3ea2409e6b47df5c59fd121be053289eed3"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -713,9 +713,9 @@
     },
     "docs/项目总览.md": {
       "role": "index",
-      "sha256": "b0cd340dd3ff7f36feacbc883a22c95a760b5f0d9984c8a1fc029042711f4285",
-      "size": 3727,
-      "normalized_sha256": "b0cd340dd3ff7f36feacbc883a22c95a760b5f0d9984c8a1fc029042711f4285"
+      "sha256": "33cb9c0d1dd5cfc517028e044fc7b0aec1a65a0c37543d581fdbffc3e77db7a3",
+      "size": 3730,
+      "normalized_sha256": "33cb9c0d1dd5cfc517028e044fc7b0aec1a65a0c37543d581fdbffc3e77db7a3"
     },
     "docs/项目架构图谱.md": {
       "role": "index",
@@ -1223,15 +1223,15 @@
     },
     "samples/search/roi_patch_eval/Evaluate.cpp": {
       "role": "index",
-      "sha256": "fa92177cef38a35619d6387395de083ed6c6df1e5a3f8a1d87198146b36c4b6e",
-      "size": 7968,
-      "normalized_sha256": "fa92177cef38a35619d6387395de083ed6c6df1e5a3f8a1d87198146b36c4b6e"
+      "sha256": "f89dd73a09b24793614946b254b0953c95567a73460624f8479d5bca8f7958ff",
+      "size": 11980,
+      "normalized_sha256": "f89dd73a09b24793614946b254b0953c95567a73460624f8479d5bca8f7958ff"
     },
     "samples/search/roi_patch_eval/README.md": {
       "role": "index",
-      "sha256": "e738096adeaea0b6b9bab141021594f987657bf0567945c31a5f6fee48a232a4",
-      "size": 1878,
-      "normalized_sha256": "e738096adeaea0b6b9bab141021594f987657bf0567945c31a5f6fee48a232a4"
+      "sha256": "0e86c6fbb4db278db0d2d7f342b70dbd6325ffb5e840031e7294f409890d0b8a",
+      "size": 3326,
+      "normalized_sha256": "0e86c6fbb4db278db0d2d7f342b70dbd6325ffb5e840031e7294f409890d0b8a"
     },
     "samples/search/roi_search/CMakeLists.txt": {
       "role": "index",
@@ -1931,9 +1931,9 @@
     },
     "src/features/CMakeLists.txt": {
       "role": "index",
-      "sha256": "9d9937aff025bb6efbed3e0c7f629d29628cd5fced371455680d3f634810b9bb",
-      "size": 778,
-      "normalized_sha256": "9d9937aff025bb6efbed3e0c7f629d29628cd5fced371455680d3f634810b9bb"
+      "sha256": "80e1b307ab76b3e4ad8abad4a2768598235f99f79da03cff84952c982e12675c",
+      "size": 799,
+      "normalized_sha256": "80e1b307ab76b3e4ad8abad4a2768598235f99f79da03cff84952c982e12675c"
     },
     "src/features/DinoRegionSearch.cpp": {
       "role": "index",
@@ -2129,9 +2129,9 @@
     },
     "src/features/include/inferrt/features/RoiPatchLibrary.hpp": {
       "role": "index",
-      "sha256": "e48a0a7fb06ca8e17ae40ad390929bcef01231b096a4233ed0008f159dabc48e",
-      "size": 1571,
-      "normalized_sha256": "e48a0a7fb06ca8e17ae40ad390929bcef01231b096a4233ed0008f159dabc48e"
+      "sha256": "1d158275128b5430cefdf4470e8518a643fffb56eab048a749998debd54c4201",
+      "size": 1651,
+      "normalized_sha256": "1d158275128b5430cefdf4470e8518a643fffb56eab048a749998debd54c4201"
     },
     "src/features/include/inferrt/features/RoiSearch.h": {
       "role": "index",
@@ -2655,23 +2655,29 @@
       "size": 615,
       "normalized_sha256": "3ddb6da1d570cf82fe2c12c2bce2142dc1f52f1cf6c391280f170877f8312f5e"
     },
+    "src/features/priv/patch/PatchIndex.hpp": {
+      "role": "index",
+      "sha256": "14e5b31c4b0bae470464088039908fa9c66238499545e5b18c30a55d6a1ca291",
+      "size": 2990,
+      "normalized_sha256": "14e5b31c4b0bae470464088039908fa9c66238499545e5b18c30a55d6a1ca291"
+    },
     "src/features/priv/patch/PatchSearch.cu": {
       "role": "index",
-      "sha256": "7f29f2027d3f6e218932de309c70b4eac038cf22b183c3d907578a61ee2ac513",
-      "size": 7575,
-      "normalized_sha256": "7f29f2027d3f6e218932de309c70b4eac038cf22b183c3d907578a61ee2ac513"
+      "sha256": "e53985b63c786a783617b494cdb45b21949b48629b95a7e85711823bc1dcd1ac",
+      "size": 8529,
+      "normalized_sha256": "e53985b63c786a783617b494cdb45b21949b48629b95a7e85711823bc1dcd1ac"
     },
     "src/features/priv/patch/RoiPatchLibrary.cpp": {
       "role": "index",
-      "sha256": "60a2d8d9b0b24f17b418b9c629337f6fe7de4add9c86e6defd18266c601589d5",
-      "size": 23985,
-      "normalized_sha256": "60a2d8d9b0b24f17b418b9c629337f6fe7de4add9c86e6defd18266c601589d5"
+      "sha256": "709e82ee27337fb31c5bc90d15b11040a606abc6015c7339d272b69805274d85",
+      "size": 27439,
+      "normalized_sha256": "709e82ee27337fb31c5bc90d15b11040a606abc6015c7339d272b69805274d85"
     },
     "src/features/priv/patch/Vectors.cuh": {
       "role": "index",
-      "sha256": "329bfd5b0289eb547eb8ccfa919107b7a0b6f4ecd70996d2ab93c648ced62855",
-      "size": 1357,
-      "normalized_sha256": "329bfd5b0289eb547eb8ccfa919107b7a0b6f4ecd70996d2ab93c648ced62855"
+      "sha256": "9ee09c6f60b7ce90f678e2a4e0c244d6fac1d822a2b63d552d4529176ca87eb9",
+      "size": 1271,
+      "normalized_sha256": "9ee09c6f60b7ce90f678e2a4e0c244d6fac1d822a2b63d552d4529176ca87eb9"
     },
     "src/internal/FeatureBatches.hpp": {
       "role": "index",
@@ -3995,9 +4001,9 @@
     },
     "tests/features/TestRoiPatchLibrary.cpp": {
       "role": "observe",
-      "sha256": "bbcaae3eec582c9269b06c4c560d4aadda4b258fa13e338055723309058e0126",
-      "size": 1887,
-      "normalized_sha256": "bbcaae3eec582c9269b06c4c560d4aadda4b258fa13e338055723309058e0126"
+      "sha256": "27e05c190505239aac297643d7a4ccaac274df961c09505761b3fb2d9b7fd9d4",
+      "size": 4891,
+      "normalized_sha256": "27e05c190505239aac297643d7a4ccaac274df961c09505761b3fb2d9b7fd9d4"
     },
     "tests/features/TestRoiSemantic.cpp": {
       "role": "observe",

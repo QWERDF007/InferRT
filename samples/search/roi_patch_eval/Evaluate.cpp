@@ -28,18 +28,42 @@ cv::Mat readImage(const fs::path &p)
 {
     std::ifstream        stream(p, std::ios::binary);
     std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(stream)), {});
-    return cv::imdecode(bytes, cv::IMREAD_COLOR);
+    return cv::imdecode(bytes, cv::IMREAD_UNCHANGED);
+}
+
+void fillFrame(std::vector<RoiFeatureItem> &q, const cv::Mat &im)
+{
+    if (q.size() > 50)
+        throw std::runtime_error("More than 50 annotated ROIs");
+    for (int i = 0; q.size() < 50; ++i)
+    {
+        int   w = std::min(im.cols, 12 + i * 23 % 96), h = std::min(im.rows, 14 + i * 37 % 112);
+        float x = float((i * 197 + 13) % (im.cols - w + 1)), y = float((i * 131 + 7) % (im.rows - h + 1));
+        if (std::none_of(q.begin(), q.end(), [&](auto &b)
+                         { return b.roi.x1 == x && b.roi.y1 == y && b.roi.x2 == x + w && b.roi.y2 == y + h; }))
+            q.push_back({
+                -1,
+                {},
+                {x, y, x + w, y + h},
+                {}
+            });
+    }
 }
 int main(int argc, char **argv)
 try
 {
-    if (argc != 4 && argc != 5)
+    if (argc < 4 || argc > 6)
     {
-        std::cerr << "usage: roi_patch_eval patch16|patch8|crop112 ENGINE_OR_WEIGHTS NXNY_SPLIT.json [cluster_count]\n";
+        std::cerr << "usage: roi_patch_eval patch16|crop112 ENGINE_OR_WEIGHTS NXNY_SPLIT.json [cluster_count|fixed:K] "
+                     "[index_output]\n";
         return 2;
     }
-    const std::string mode = argv[1];
-    if (mode != "crop112" && mode != "patch16" && mode != "patch8")
+    const bool        fixed = argc >= 5 && std::string_view(argv[4]).starts_with("fixed:");
+    int               top   = fixed ? std::stoi(argv[4] + 6) : 1;
+    const std::string mode  = argv[1];
+    if (mode != "crop112" && mode != "patch16")
+        return 2;
+    if (((fixed || argc == 6) && mode != "patch16") || top < 1 || top > 50)
         return 2;
     auto                     doc = irt::internal::json::parseJsonFile(fs::u8path(argv[3]));
     std::vector<Frame>       frames;
@@ -83,11 +107,9 @@ try
     }
     else
     {
-        RoiPatchConfig c;
-        c.storage = mode == "patch8" ? PatchStorage::E4M3 : PatchStorage::Float16;
-        lib       = std::make_unique<RoiPatchLibrary>(fs::u8path(argv[2]), labels.size(), c);
+        lib = std::make_unique<RoiPatchLibrary>(fs::u8path(argv[2]));
     }
-    const size_t limit = argc == 5 ? std::stoul(argv[4]) : labels.size();
+    const size_t limit = argc >= 5 && !fixed ? std::stoul(argv[4]) : labels.size();
     if (limit < 2 || limit > labels.size())
         return 2;
     size_t             added = 0;
@@ -104,14 +126,40 @@ try
             else
             {
                 auto v = encoder->extract(boxes);
-                if (argc == 5)
+                if (argc >= 5 && !fixed)
                     clusterRows.insert(clusterRows.end(), v.begin(), v.end());
                 else
                     index->add(boxes.size(), v.data());
             }
         }
     auto seconds = std::chrono::duration<double>(Clock::now() - begin).count();
-    if (argc == 5)
+    if (argc == 6 && fixed)
+    {
+        lib->saveIndex(fs::u8path(argv[5]));
+        auto restored = std::make_unique<RoiPatchLibrary>(fs::u8path(argv[2]));
+        restored->loadIndex(fs::u8path(argv[5]));
+        if (top == 1)
+        {
+            size_t count = 0, correct = 0;
+            for (auto &f : frames)
+                if (!f.train)
+                {
+                    auto im     = readImage(f.file);
+                    auto before = lib->search(im, f.boxes);
+                    auto after  = restored->search(im, f.boxes);
+                    for (size_t i = 0; i < before.size(); ++i)
+                    {
+                        if (before[i][0].roi_id != after[i][0].roi_id || before[i][0].score != after[i][0].score)
+                            throw std::runtime_error("Search roundtrip mismatch");
+                        ++count;
+                        correct += f.labels[i] == labels.at(after[i][0].roi_id);
+                    }
+                }
+            std::cout << "natural_roundtrip=" << count << " correct=" << correct << std::endl;
+        }
+        lib = std::move(restored);
+    }
+    if (argc >= 5 && !fixed)
     {
         irt::ops::HDBSCANConfig config;
         config.algorithm = irt::ops::ClusteringAlgorithm::Brute;
@@ -119,9 +167,60 @@ try
         auto       result
             = lib ? lib->cluster(config) : irt::ops::hdbscan(clusterRows.data(), added, encoder->featureDim(), config);
         const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        if (argc == 6)
+        {
+            if (!lib)
+                throw std::runtime_error("Index reload requires patch gallery");
+            lib->saveIndex(fs::u8path(argv[5]));
+            RoiPatchLibrary loaded(fs::u8path(argv[2]));
+            loaded.loadIndex(fs::u8path(argv[5]));
+            auto replay = loaded.cluster(config);
+            if (result.labels != replay.labels || result.probabilities != replay.probabilities)
+                throw std::runtime_error("Cluster roundtrip mismatch");
+            std::cout << "roundtrip=exact ";
+        }
         std::cout << "mode=" << mode << " rows=" << added << " cluster_ms=" << ms
                   << " clusters=" << 1 + *std::max_element(result.labels.begin(), result.labels.end())
                   << " noise=" << std::count(result.labels.begin(), result.labels.end(), -1) << '\n';
+        return 0;
+    }
+    if (fixed)
+    {
+        if (!lib)
+            return 2;
+        for (int round = 0; round < (top == 1 ? 3 : 1); ++round)
+        {
+            std::vector<double> times;
+            size_t              correct = 0, total = 0;
+            for (auto &f : frames)
+                if (!f.train)
+                {
+                    auto im = readImage(f.file);
+                    auto q  = f.boxes;
+                    fillFrame(q, im);
+                    if (times.empty())
+                        for (int i = 0; i < 12; ++i) lib->search(im, q, top);
+                    auto start = Clock::now();
+                    auto rows  = lib->search(im, q, top);
+                    times.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+                    if (rows.size() != 50)
+                        throw std::runtime_error("Missing ROI results");
+                    for (auto &r : rows)
+                        if (r.size() != size_t(top)
+                            || !std::is_sorted(r.begin(), r.end(), [](auto a, auto b) { return a.score > b.score; }))
+                            throw std::runtime_error("Invalid ranks");
+                    for (size_t i = 0; i < f.labels.size(); ++i)
+                    {
+                        correct += labels.at(rows[i][0].roi_id) == f.labels[i];
+                        ++total;
+                    }
+                }
+            std::sort(times.begin(), times.end());
+            std::cout << "K=" << top << " n=" << times.size() << " correct=" << correct << " total=" << total
+                      << " p50=" << times[(times.size() - 1) / 2]
+                      << " p95=" << times[size_t(std::ceil(.95 * times.size())) - 1] << " max=" << times.back()
+                      << " misses=" << (times.end() - std::lower_bound(times.begin(), times.end(), 5.0)) << std::endl;
+        }
         return 0;
     }
     std::vector<double> times, modelTimes;
@@ -136,17 +235,7 @@ try
             {
                 ++next;
                 auto im = readImage(f.file);
-                for (int i = 0; queries.size() < 50; ++i)
-                {
-                    int   w = std::min(im.cols, 12 + i * 23 % 96), h = std::min(im.rows, 14 + i * 37 % 112);
-                    float x = float((i * 197 + 13) % (im.cols - w + 1)), y = float((i * 131 + 7) % (im.rows - h + 1));
-                    queries.push_back({
-                        -1,
-                        f.file,
-                        {x, y, x + w, y + h},
-                        {}
-                    });
-                }
+                fillFrame(queries, im);
             }
             auto query = [&]
             {

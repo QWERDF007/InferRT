@@ -1,23 +1,15 @@
 #include "Vectors.cuh"
 
 #include <cuda_fp16.h>
-#include <cuda_fp8.h>
+
+#include <cub/block/block_radix_sort.cuh>
 
 #include <cfloat>
 
 namespace irt::features::patch {
-__device__ float rd(const void *p, size_t i, bool f8)
+__device__ float rd(const void *p, size_t i)
 {
-    return f8 ? float(static_cast<const __nv_fp8_e4m3 *>(p)[i]) * (1.f / 256)
-              : __half2float(static_cast<const __half *>(p)[i]);
-}
-
-__device__ void wr(void *p, size_t i, float x, bool f8)
-{
-    if (f8)
-        static_cast<__nv_fp8_e4m3 *>(p)[i] = __nv_fp8_e4m3(x * 256);
-    else
-        static_cast<__half *>(p)[i] = __float2half(x);
+    return __half2float(static_cast<const __half *>(p)[i]);
 }
 
 __global__ void poolLow(const float *cls, const float *tokens, const float *weights, int grid, int d, int g,
@@ -72,7 +64,8 @@ __global__ void poolLow(const float *cls, const float *tokens, const float *weig
     float  inv = rsqrtf(fmaxf(sums[0], 1e-24f));
     size_t row = global ? b : size_t(b) * out.cells + j;
     for (int i = t; i < out.stride; i += 128)
-        wr(global ? out.cls : out.patch, row * out.stride + i, i < d ? vec[i] * inv : 0, out.fp8);
+        static_cast<__half *>(global ? out.cls : out.patch)[row * out.stride + i]
+            = __float2half(i < d ? vec[i] * inv : 0);
     if (!global && !t)
         out.valid[row] = ok;
 }
@@ -141,16 +134,47 @@ __global__ void mergeK(const float *a, int ld, const int *ids, int rows, int off
     }
 }
 
+// A single radix pass over a tile avoids rescanning every gallery row for each of 50 ranks.
+template<int Items>
+__global__ void sortTile(const float *scores, int rows, int k, float *best, int *ids)
+{
+    using Sort = cub::BlockRadixSort<float, 128, Items, int>;
+    __shared__ typename Sort::TempStorage storage;
+    float                                 keys[Items];
+    int                                   values[Items];
+    for (int j = 0; j < Items; ++j)
+    {
+        int i     = threadIdx.x * Items + j;
+        values[j] = i;
+        keys[j]   = i < rows ? scores[size_t(blockIdx.x) * rows + i] : -FLT_MAX;
+    }
+    Sort(storage).SortDescendingBlockedToStriped(keys, values);
+    if (threadIdx.x < k)
+    {
+        int at   = blockIdx.x * k + threadIdx.x;
+        ids[at]  = values[0];
+        best[at] = keys[0];
+    }
+}
+
 void mergeCandidates(const float *a, int ld, const int *i, int n, int rows, int off, int k, float *b, int *j, bool f,
                      cudaStream_t s)
 {
+    if (f && k >= 16 && rows >= k && rows <= 4096 && i == nullptr && off == 0)
+    {
+        if (rows <= 2048)
+            sortTile<16><<<n, 128, 0, s>>>(a, rows, k, b, j);
+        else
+            sortTile<32><<<n, 128, 0, s>>>(a, rows, k, b, j);
+        return;
+    }
     mergeK<<<n, 128, 0, s>>>(a, ld, i, rows, off, k, b, j, f);
 }
 
-__device__ float warpDot(const void *a, const void *b, size_t ia, size_t ib, int d, bool f8)
+__device__ float warpDot(const void *a, const void *b, size_t ia, size_t ib, int d)
 {
     float v = 0;
-    for (int x = threadIdx.x % 32; x < d; x += 32) v += rd(a, ia + x, f8) * rd(b, ib + x, f8);
+    for (int x = threadIdx.x % 32; x < d; x += 32) v += rd(a, ia + x) * rd(b, ib + x);
     for (int n = 16; n; n /= 2) v += __shfl_down_sync(0xffffffff, v, n);
     return v;
 }
@@ -171,8 +195,8 @@ __global__ void fineK(Vectors q, Vectors bank, int d, int g, int k, const int *i
                 {
                     size_t f = size_t(id) * cells + r * g + c;
                     if (bank.valid[f])
-                        best = fmaxf(best, warpDot(q.patch, bank.patch, (size_t(b) * cells + j) * q.stride,
-                                                   f * bank.stride, d, q.fp8));
+                        best = fmaxf(
+                            best, warpDot(q.patch, bank.patch, (size_t(b) * cells + j) * q.stride, f * bank.stride, d));
                 }
         if (t % 32 == 0)
             v[j] = best;
@@ -180,8 +204,8 @@ __global__ void fineK(Vectors q, Vectors bank, int d, int g, int k, const int *i
     __syncthreads();
     float fallback = 0;
     if (t < 32)
-        fallback = coarse ? coarse[b * k + h]
-                          : warpDot(q.cls, bank.cls, size_t(b) * q.stride, size_t(id) * bank.stride, d, q.fp8);
+        fallback
+            = coarse ? coarse[b * k + h] : warpDot(q.cls, bank.cls, size_t(b) * q.stride, size_t(id) * bank.stride, d);
     if (!t)
     {
         float sum = 0;
@@ -218,19 +242,26 @@ void rankPatches(Vectors q, Vectors b, int n, int d, int g, int k, const int *id
     fineK<<<dim3(k, n), 128, 0, s>>>(q, b, d, g, k, ids, coarse, first, a, r);
 }
 
-__global__ void scoreRows(Vectors q, Vectors bank, int rows, int dim, float *out)
+__global__ void selectRanks(const Hit *pairs, int k, int take, Hit *results)
 {
-    int r = blockIdx.x * 4 + threadIdx.x / 32, i = blockIdx.y;
-    if (r < rows)
-    {
-        float score = warpDot(q.cls, bank.cls, size_t(i) * q.stride, size_t(r) * bank.stride, dim, q.fp8);
-        if (threadIdx.x % 32 == 0)
-            out[size_t(i) * rows + r] = score;
-    }
+    const int i = threadIdx.x, b = blockIdx.x;
+    if (i >= k)
+        return;
+    const Hit *row  = pairs + b * k;
+    Hit        hit  = row[i];
+    int        rank = 0;
+    for (int j = 0; j < k; ++j)
+        if (row[j].score > hit.score || (row[j].score == hit.score && row[j].id < hit.id))
+        {
+            if (++rank >= take)
+                return;
+        }
+    hit.score                = fminf(1.f, fmaxf(0.f, hit.score));
+    results[b * take + rank] = hit;
 }
 
-void coarseScores(Vectors q, Vectors bank, int n, int rows, int dim, float *out, cudaStream_t stream)
+void selectRanked(const Hit *pairs, int n, int k, int take, Hit *results, cudaStream_t stream)
 {
-    scoreRows<<<dim3((rows + 3) / 4, n), 128, 0, stream>>>(q, bank, rows, dim, out);
+    selectRanks<<<n, 64, 0, stream>>>(pairs, k, take, results);
 }
 } // namespace irt::features::patch

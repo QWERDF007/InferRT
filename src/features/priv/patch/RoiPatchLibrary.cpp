@@ -1,7 +1,10 @@
+#include "PatchIndex.hpp"
+
 #include "Crop.cuh"
 #include "Vectors.cuh"
 
 #include <NvInfer.h>
+#include <cublas_v2.h>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/features/RoiPatchLibrary.hpp>
 #include <opencv2/imgproc.hpp>
@@ -69,6 +72,12 @@ struct Buffer
     {
         if (data)
             cudaFree(data);
+    }
+
+    void swap(Buffer &b) noexcept
+    {
+        std::swap(data, b.data);
+        std::swap(cap, b.cap);
     }
 
     void *need(size_t n)
@@ -149,7 +158,7 @@ struct Stream
     }
 };
 
-Meta geometry(const RoiFeatureItem &roi, cv::Size img, cv::Size dst, bool letterbox, std::vector<uint8_t> &masks)
+Meta geometry(const RoiFeatureItem &roi, cv::Size img, cv::Size dst, std::vector<uint8_t> &masks)
 {
     Meta        m{};
     float       w, h;
@@ -196,8 +205,6 @@ Meta geometry(const RoiFeatureItem &roi, cv::Size img, cv::Size dst, bool letter
     m.roiW   = w;
     m.roiH   = h;
     float sx = dst.width / w, sy = dst.height / h;
-    if (letterbox)
-        sx = sy = std::min(sx, sy);
     m.x0   = (dst.width - w * sx) * .5f;
     m.y0   = (dst.height - h * sy) * .5f;
     m.x1   = dst.width - m.x0;
@@ -236,14 +243,17 @@ struct RoiPatchLibrary::Impl
 
     std::map<int, std::unique_ptr<Frozen>> frozen;
     Stream                                 stream;
-    RoiPatchConfig                         config;
-    size_t                                 capacity;
+    uint64_t                               engineHash{};
+    cublasHandle_t                         blas{};
+    Buffer                                 finalHits, tileRows;
+    PinnedFrame                            download;
+    size_t                                 capacity = 0;
     std::vector<int64_t>                   ids;
     std::set<int64_t>                      known;
     Buffer                                 bankCls, bankPatch, bankValid, scores, best, indices, pairs;
     Vectors                                bank;
     PinnedFrame                            upload;
-    Buffer                                 src, meta, masks, weights, coarse, quant, scales, valid;
+    Buffer                                 src, weights, coarse, quant, valid;
     std::map<std::string, Buffer>          bindings, floats;
 
     ~Impl()
@@ -251,17 +261,22 @@ struct RoiPatchLibrary::Impl
         cudaSetDevice(device);
         if (stream.s)
             cudaStreamSynchronize(stream.s);
+        if (blas)
+            cublasDestroy(blas);
     }
 
-    void load(const fs::path &p, const RoiPatchConfig &c)
+    void load(const fs::path &p, int gpuId)
     {
-        device    = c.device;
+        device    = gpuId;
         int count = 0;
         gpu(cudaGetDeviceCount(&count));
         check(device >= 0 && device < count, Device, "无效 GPU 序号");
         gpu(cudaSetDevice(device));
         gpu(cudaStreamCreateWithFlags(&stream.s, cudaStreamNonBlocking));
-        auto blob = read(p);
+        auto blob  = read(p);
+        engineHash = fingerprint(blob);
+        check(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS && cublasSetStream(blas, stream.s) == CUBLAS_STATUS_SUCCESS,
+              Device, "Cannot initialize GPU similarity search");
         runtime.reset(createInferRuntime(log));
         check(bool(runtime), LoadFailed, "创建推理运行时失败");
         engine.reset(runtime->deserializeCudaEngine(blob.data(), blob.size()));
@@ -296,7 +311,8 @@ struct RoiPatchLibrary::Impl
                     return dynamic ? int(engine->getProfileShape(n.c_str(), 0, sel).d[0]) : int(sh.d[0]);
                 };
                 minBatch = prof(OptProfileSelector::kMIN);
-                maxBatch = std::max(minBatch, std::min(c.batch, prof(OptProfileSelector::kMAX)));
+                check(minBatch <= 50, Unsupported, "Engine minimum batch exceeds 50");
+                maxBatch = std::max(minBatch, std::min(50, prof(OptProfileSelector::kMAX)));
             }
             else if (sh.nbDims == 3 && n.find("patch") != std::string::npos)
                 patch = n;
@@ -421,7 +437,7 @@ struct RoiPatchLibrary::Impl
         std::vector<Meta>    descriptors;
         std::vector<uint8_t> mask;
         descriptors.reserve(items.size());
-        for (auto &item : items) descriptors.push_back(geometry(item, im.size(), {w, h}, config.letterbox, mask));
+        for (auto &item : items) descriptors.push_back(geometry(item, im.size(), {w, h}, mask));
         const size_t metaBytes = descriptors.size() * sizeof(Meta), offset = metaBytes + mask.size(),
                      pitch = size_t(im.cols) * im.channels(), bytes = offset + pitch * im.rows;
         std::vector<uint8_t> pageable;
@@ -431,9 +447,12 @@ struct RoiPatchLibrary::Impl
         {
             cudaStream_t s;
 
+            bool pending = true;
+
             ~Fence()
             {
-                cudaStreamSynchronize(s);
+                if (pending)
+                    cudaStreamSynchronize(s);
             }
         } fence{s};
 
@@ -458,10 +477,8 @@ struct RoiPatchLibrary::Impl
         size_t plane = size_t(w) * h * 3 * (kind == 2 ? 1 : kind == 1 ? 2 : 4);
         for (size_t start = 0; start < items.size();)
         {
-            int n      = int(std::min<size_t>(maxBatch, items.size() - start));
-            int bucket = 1;
-            while (bucket < n) bucket *= 2;
-            int   b          = std::clamp(bucket, minBatch, maxBatch);
+            int   n          = int(std::min<size_t>(maxBatch, items.size() - start));
+            int   b          = std::max(n, minBatch);
             auto *in         = static_cast<uint8_t *>(bindings[input].data);
             auto *weightsGpu = weights.as<float>(size_t(n) * grid * grid);
             cropDirect(base + offset, im.cols, im.rows, int(pitch), im.channels(),
@@ -473,43 +490,78 @@ struct RoiPatchLibrary::Impl
             cast(cls, size_t(n) * d, false);
             cast(patch, size_t(n) * grid * grid * d, false);
             int     stride = bank.stride, cells = bank.cells;
-            size_t  row = size_t(stride) * (bank.fp8 ? 1 : 2);
-            Vectors out{coarse.need(n * row),
-                        quant.need(n * row * cells),
-                        valid.as<uint8_t>(size_t(n) * cells),
-                        stride,
-                        cells,
-                        bank.fp8};
-            poolNative(fp(cls), fp(patch), weightsGpu, n, grid, d, config.grid, out, s);
+            size_t  row = size_t(stride) * 2;
+            Vectors out{coarse.need(n * row), quant.need(n * row * cells), valid.as<uint8_t>(size_t(n) * cells), stride,
+                        cells};
+            poolNative(fp(cls), fp(patch), weightsGpu, n, grid, d, 4, out, s);
             gpu(cudaPeekAtLastError());
             consume(out, start, n, s);
             start += n;
         }
         gpu(cudaStreamSynchronize(s));
+        fence.pending = false;
+    }
+
+    void replaceBank(size_t cap, const PatchIndex *index = nullptr)
+    {
+        gpu(cudaSetDevice(device));
+        int     stride = (d + 15) / 16 * 16;
+        size_t  n      = index ? index->ids.size() : ids.size();
+        Buffer  a, b, c;
+        Vectors next{a.need(cap * stride * 2), b.need(cap * stride * 32), c.as<uint8_t>(cap * 16), stride, 16};
+        if (n)
+        {
+            auto kind = index ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
+            gpu(cudaMemcpyAsync(next.cls, index ? static_cast<const void *>(index->cls.data()) : bank.cls,
+                                n * stride * 2, kind, stream.s));
+            gpu(cudaMemcpyAsync(next.patch, index ? static_cast<const void *>(index->patch.data()) : bank.patch,
+                                n * stride * 32, kind, stream.s));
+            gpu(cudaMemcpyAsync(next.valid, index ? static_cast<const void *>(index->valid.data()) : bank.valid, n * 16,
+                                kind, stream.s));
+            gpu(cudaStreamSynchronize(stream.s));
+        }
+        a.swap(bankCls);
+        b.swap(bankPatch);
+        c.swap(bankValid);
+        bank     = next;
+        capacity = cap;
     }
 };
 
-RoiPatchLibrary::RoiPatchLibrary(const fs::path &engine, size_t capacity, RoiPatchConfig c)
+RoiPatchLibrary::RoiPatchLibrary(const fs::path &engine, int device)
     : impl_(std::make_unique<Impl>())
 {
-    check(capacity > 0 && capacity <= INT_MAX && c.batch > 0 && c.batch <= 65535 && c.grid >= 1 && c.grid <= 14
-              && c.candidates >= 1 && c.candidates <= 50 && std::isfinite(c.worst_quarter_weight)
-              && c.worst_quarter_weight >= 0 && c.worst_quarter_weight <= 1,
-          Param, "Invalid ROI patch gallery configuration");
-    auto &p    = *impl_;
-    p.config   = c;
-    p.capacity = capacity;
-    p.load(engine, c);
-    int    stride = (p.d + 15) / 16 * 16, cells = c.grid * c.grid;
-    bool   f8    = c.storage == PatchStorage::E4M3;
-    size_t bytes = checkedSizeMul(capacity, size_t(stride) * (f8 ? 1 : 2), "ROI bank");
-    p.bank       = {p.bankCls.need(bytes),
-                    p.bankPatch.need(checkedSizeMul(bytes, size_t(cells), "ROI patches")),
-                    p.bankValid.as<uint8_t>(capacity * cells),
-                    stride,
-                    cells,
-                    f8};
-    p.ids.reserve(capacity);
+    impl_->load(engine, device);
+}
+
+void RoiPatchLibrary::saveIndex(const fs::path &path) const
+{
+    auto &p = *impl_;
+    check(!p.ids.empty(), Param, "Empty ROI gallery");
+    gpu(cudaSetDevice(p.device));
+    PatchIndex i;
+    i.engine = p.engineHash;
+    i.stride = p.bank.stride;
+    i.resize(p.ids.size());
+    i.ids = p.ids;
+    gpu(cudaMemcpy(i.cls.data(), p.bank.cls, i.cls.size(), cudaMemcpyDeviceToHost));
+    gpu(cudaMemcpy(i.patch.data(), p.bank.patch, i.patch.size(), cudaMemcpyDeviceToHost));
+    gpu(cudaMemcpy(i.valid.data(), p.bank.valid, i.valid.size(), cudaMemcpyDeviceToHost));
+    i.save(path);
+}
+
+void RoiPatchLibrary::loadIndex(const fs::path &path)
+{
+    auto      &p = *impl_;
+    PatchIndex i;
+    i.engine = p.engineHash;
+    i.stride = (p.d + 15) / 16 * 16;
+    i.read(path);
+    std::set<int64_t> ids(i.ids.begin(), i.ids.end());
+    check(ids.size() == i.ids.size(), Param, "Duplicate index IDs");
+    p.replaceBank(i.ids.size(), &i);
+    p.ids.swap(i.ids);
+    p.known.swap(ids);
 }
 
 RoiPatchLibrary::~RoiPatchLibrary() = default;
@@ -517,15 +569,18 @@ RoiPatchLibrary::~RoiPatchLibrary() = default;
 void RoiPatchLibrary::append(const cv::Mat &image, const std::vector<RoiFeatureItem> &items)
 {
     auto &p = *impl_;
-    check(items.size() <= p.capacity - p.ids.size(), Param, "ROI gallery capacity exceeded");
+    check(items.size() <= INT_MAX - p.ids.size(), Param, "Too many ROI rows");
     std::set<int64_t> incoming;
     for (auto &item : items)
         check(!p.known.contains(item.roi_id) && incoming.insert(item.roi_id).second, Param, "Duplicate ROI identity");
+    if (p.ids.size() + items.size() > p.capacity)
+        p.replaceBank(
+            std::max(p.ids.size() + items.size(), std::min<size_t>(INT_MAX, std::max<size_t>(64, p.capacity * 2))));
     p.batches(image, items,
               [&](Vectors src, size_t start, int n, cudaStream_t stream)
               {
                   auto   dst   = p.bank.at(int(p.ids.size() + start));
-                  size_t bytes = size_t(n) * src.stride * (src.fp8 ? 1 : 2);
+                  size_t bytes = size_t(n) * src.stride * 2;
                   gpu(cudaMemcpyAsync(dst.cls, src.cls, bytes, cudaMemcpyDeviceToDevice, stream));
                   gpu(cudaMemcpyAsync(dst.patch, src.patch, bytes * src.cells, cudaMemcpyDeviceToDevice, stream));
                   gpu(cudaMemcpyAsync(dst.valid, src.valid, size_t(n) * src.cells, cudaMemcpyDeviceToDevice, stream));
@@ -539,32 +594,65 @@ std::vector<std::vector<RoiPatchHit>> RoiPatchLibrary::search(const cv::Mat     
 {
     auto &p    = *impl_;
     int   rows = int(p.ids.size());
-    check(rows > 0 && top_k > 0 && top_k <= p.config.candidates, Param, "Empty gallery or invalid top_k");
-    int                                   k = std::min(rows, p.config.candidates);
+    check(rows > 0 && top_k > 0 && top_k <= 50, Param, "Empty gallery or invalid top_k");
+    int                                   k = std::min(rows, std::max(5, top_k));
     std::vector<std::vector<RoiPatchHit>> result(queries.size());
+    int                                   take = std::min(k, top_k);
+    std::vector<Hit>                      fallback;
+    size_t                                count = checkedSizeMul(queries.size(), size_t(take), "Search hits");
+    auto                                  host  = reinterpret_cast<Hit *>(p.download.reserve(count * sizeof(Hit)));
+    if (!host)
+    {
+        fallback.resize(count);
+        host = fallback.data();
+    }
     p.batches(image, queries,
               [&](Vectors query, size_t start, int n, cudaStream_t stream)
               {
-                  auto *scores = p.scores.as<float>(size_t(n) * rows);
+                  auto *scores = p.scores.as<float>(size_t(n) * std::min(rows, 4096));
                   auto *best   = p.best.as<float>(size_t(n) * k);
                   auto *ids    = p.indices.as<int>(size_t(n) * k);
                   auto *pairs  = p.pairs.as<Hit>(size_t(n) * k);
-                  coarseScores(query, p.bank, n, rows, p.d, scores, stream);
-                  mergeCandidates(scores, rows, nullptr, n, rows, 0, k, best, ids, true, stream);
-                  rankPatches(query, p.bank, n, p.d, p.config.grid, k, ids, best, 0, p.config.worst_quarter_weight,
-                              pairs, stream);
-                  std::vector<Hit> hits(size_t(n) * k);
-                  gpu(cudaMemcpyAsync(hits.data(), pairs, hits.size() * sizeof(Hit), cudaMemcpyDeviceToHost, stream));
-                  gpu(cudaStreamSynchronize(stream));
-                  for (int i = 0; i < n; ++i)
+                  for (int off = 0; off < rows;)
                   {
-                      auto begin = hits.begin() + i * k;
-                      std::sort(begin, begin + k,
-                                [](Hit a, Hit b) { return a.score != b.score ? a.score > b.score : a.id < b.id; });
-                      for (int j = 0; j < std::min(k, top_k); ++j)
-                          result[start + i].push_back({p.ids[begin[j].id], begin[j].score});
+                      int  m    = std::min(4096, rows - off);
+                      auto tile = p.bank.at(off);
+                      // cuBLAS can choose a different reduction for a short tail. Use the same GEMM shape
+                      // for every tile so identical rows on opposite sides of the boundary stay tied.
+                      int  ld = std::min(rows, 4096);
+                      if (m < ld)
+                      {
+                          auto rowBytes = size_t(tile.stride) * 2;
+                          auto data     = p.tileRows.as<uint8_t>(ld * rowBytes);
+                          gpu(cudaMemcpyAsync(data, tile.cls, m * rowBytes, cudaMemcpyDeviceToDevice, stream));
+                          gpu(cudaMemsetAsync(data + m * rowBytes, 0, (ld - m) * rowBytes, stream));
+                          tile.cls = data;
+                      }
+                      const float one = 1, zero = 0;
+                      check(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, ld, n, tile.stride, &one, tile.cls,
+                                         CUDA_R_16F, tile.stride, query.cls, CUDA_R_16F, query.stride, &zero, scores,
+                                         CUDA_R_32F, ld, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
+                                == CUBLAS_STATUS_SUCCESS,
+                            Device, "GPU coarse search failed");
+                      mergeCandidates(scores, ld, nullptr, n, m, off, k, best, ids, off == 0, stream);
+                      off += m;
                   }
+                  rankPatches(query, p.bank, n, p.d, 4, k, ids, best, 0, .4f, pairs, stream);
+                  auto *out = p.finalHits.as<Hit>(size_t(n) * take);
+                  selectRanked(pairs, n, k, take, out, stream);
+                  gpu(cudaPeekAtLastError());
+                  gpu(cudaMemcpyAsync(host + start * take, out, size_t(n) * take * sizeof(Hit), cudaMemcpyDeviceToHost,
+                                      stream));
               });
+    for (size_t i = 0; i < result.size(); ++i)
+    {
+        result[i].reserve(take);
+        for (int j = 0; j < take; ++j)
+        {
+            auto h = host[i * take + j];
+            result[i].push_back({p.ids[h.id], h.score});
+        }
+    }
     return result;
 }
 
@@ -582,8 +670,7 @@ ops::HDBSCANResult RoiPatchLibrary::cluster(const ops::HDBSCANConfig &config)
     for (size_t start = 0; start < n; start += block)
     {
         int rows = int(std::min(block, n - start));
-        rankPatches(p.bank.at(int(start)), p.bank, rows, p.d, p.config.grid, int(n), nullptr, nullptr, 0,
-                    p.config.worst_quarter_weight, device, p.stream.s);
+        rankPatches(p.bank.at(int(start)), p.bank, rows, p.d, 4, int(n), nullptr, nullptr, 0, .4f, device, p.stream.s);
         gpu(cudaMemcpyAsync(host.data(), device, rows * n * sizeof(Hit), cudaMemcpyDeviceToHost, p.stream.s));
         gpu(cudaStreamSynchronize(p.stream.s));
         for (int b = 0; b < rows; ++b)

@@ -1,19 +1,48 @@
-# ROI 搜索与聚类对照
+# ROI 搜索与聚类
 
-[评测程序](Evaluate.cpp)使用同一份 NXNY 划分，建库 553 张图、1,790 个 ROI；留出 562 张图、1,771 个标注 ROI，按最近邻的标签计算 Top-1。设备为 RTX 4060。搜索计时在预热后取 32 张留出图，每张补足 50 个查询；补充的查询只计时，不参与准确率。
+[公共接口](../../../src/features/include/inferrt/features/RoiPatchLibrary.hpp)接收已解码图像和矩形或多边形 ROI。首次按图调用 `append`，再用 `saveIndex` 保存图库。查询进程只需相同引擎和索引，无需重读入库图像。索引独立存储 FP16 特征、有效格与业务 ROI ID；标签表由调用方维护。
 
-| 路径 | Top-1 | 建库 s | 含解码 P50 / P95 ms | 已解码 P95 ms |
-| --- | ---: | ---: | ---: | ---: |
-| CropMaskedMean 112 + Faiss GPU | 1461 / 1771（82.50%） | 5.72 | 19.95 / 23.64 | 未单测 |
-| Patch 80 + FP16 库 | 1506 / 1771（85.04%） | 5.16 | 10.23 / 12.15 | 3.29 |
-| Patch 80 + E4M3 库 | 1499 / 1771（84.64%） | 5.01 | 10.50 / 12.51 | 3.22 |
+~~~cpp
+using irt::features::RoiPatchLibrary;
+RoiPatchLibrary bank(engine_path);       // 默认 GPU 0
+bank.append(frame, gallery_rois);       // 可分多张图追加
+bank.saveIndex(index_path);
 
-前 256 个入库 ROI 的单次聚类（不含编码，包含距离计算和 HDBSCAN）：旧路径 2.73 ms，2 簇、93 个噪声点；Patch FP16 7.83 ms，4 簇、149 个噪声点；Patch E4M3 23.10 ms，4 簇、146 个噪声点。没有独立的簇真值，不能仅凭簇数判定质量。两条路径的输入尺寸、编码、距离均不同；这是完整方案对照，不能归因为单一内核提速。
+RoiPatchLibrary reader(engine_path);
+reader.loadIndex(index_path);
+auto best = reader.search(frame, queries);     // 每个查询默认返回一个样本
+auto ranked = reader.search(frame, queries, 3);
+auto groups = reader.cluster(hdbscan_config); // 对库内样本聚类，按追加顺序返回
+~~~
 
-[驻显存接口](../../../src/features/include/inferrt/features/RoiPatchLibrary.hpp)适合传入已解码图像，实例销毁后图库释放。需要持久化索引时使用 [RoiSearch](../../../src/search/RoiSearchFlow.md)。Patch 编码器来自上游 roi_similarity 的 S80 FP8 Q/DQ ONNX，在本机 TensorRT 10.16.1 重建引擎；库的存储精度单独选择。对照的上游目录摘要为 `3860b2a048ed1b10999aae290c533ea4765aaa5497642c7772aa92e8a2c3b361`。
+Top‑K 范围为 1–50，库不足 K 条时返回实际数量。按相似样本排名，同类允许重复；同分按入库行号排序。改变引擎需重新建库。需要传统单向量 Faiss 索引请用 [RoiSearch](../../../src/search/RoiSearchFlow.md)。
 
-	inferrt_sample_roi_patch_eval crop112 dinov3_vits16.wts split.json
-	inferrt_sample_roi_patch_eval patch16 roi-s80.engine split.json
-	inferrt_sample_roi_patch_eval patch8 roi-s80.engine split.json 256
+## RTX 4060 实测
 
-省略最后的样本数执行搜索评测；给定样本数执行聚类。
+[评测程序](Evaluate.cpp)使用 NXNY 的 553 张图、1,790 个 ROI 建库，在 562 张留出图上测试。引擎均为同一 TensorRT 10.16.1 的完整 12 层 DINOv3 ViT-S/16、80×80、FP8 推理；图库为 FP16。旧版取自提交 `52837e4`，Top‑50 显式设置 50 个候选。表中每轮均预热 12 次，使用原生灰度图和上游补框规则；时间从 SDK 接收已解码图和 50 个 ROI 开始，到 CPU 可读全部结果为止。
+
+| 路径 | K | 调用数 | P50（ms） | P95（ms） | 最大（ms） | ≥5 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 旧 Patch | 1 | 1,686 | 2.31 | 2.54–2.59 | 6.10 | 4 |
+| 当前 Patch | 1 | 1,686 | 2.27–2.29 | 2.58–2.63 | 3.67 | 0 |
+| 旧 Patch | 3 | 562 | 2.31 | 2.61 | 3.74 | 0 |
+| 当前 Patch | 3 | 562 | 2.23 | 2.46 | 3.38 | 0 |
+| 旧 Patch | 50 | 562 | 2.73 | 2.95 | 3.87 | 0 |
+| 当前 Patch | 50 | 562 | 2.48 | 2.70 | 3.56 | 0 |
+
+Top‑1 三轮 P95 范围和三轮总体最大值分别列出；上表不构成实时上界。输入通道数影响上传量：相同旧实现在强制 BGR 时 Top‑3 的 P95 是 3.20 ms，不能直接与灰度结果比较。
+
+自然 ROI 数量下，索引重载前后 1,771 个查询的 Top‑1 ID 和分数全部相同，命中 **1,506/1,771（85.04%）**，与原 Patch 路径一致。固定每图 50 个 ROI 时，新旧路径均命中 1,502 个原始标注；补框参与推理但不计准确率。作为另一方案，CropMaskedMean 112 + Faiss GPU 的历史自然批次结果为 1,461/1,771（82.50%）。
+
+同一批前 256 个 ROI，不含编码的 Patch 聚类耗时 **7.45 ms**，4 簇、149 个噪声点；索引重载后所有标签和成员概率完全一致。历史单向量 CPU HDBSCAN 为 2.73 ms、2 簇、93 个噪声点。没有独立簇真值，不能把簇数差异当作准确率。
+
+## 复现
+
+~~~powershell
+foreach ($k in 1,3,50) {
+    inferrt_sample_roi_patch_eval patch16 roi-s80.engine split.json "fixed:$k" gallery.index
+}
+inferrt_sample_roi_patch_eval patch16 roi-s80.engine split.json 256 cluster.index
+~~~
+
+最后的路径是本次评测生成并重载的索引；可省略以测试仅驻显存的图库。

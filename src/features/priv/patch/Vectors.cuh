@@ -4,18 +4,17 @@
 #include <cstdint>
 
 namespace irt::features::patch {
-// Unit vectors fit E4M3 with a fixed 2^-8 scale. Rows are padded for Tensor Cores.
+// FP16 rows padded to Tensor Core alignment.
 struct Vectors
 {
     void    *cls = nullptr, *patch = nullptr;
     uint8_t *valid  = nullptr;
     int      stride = 0, cells = 0;
-    bool     fp8 = false;
 
     Vectors at(int i) const
     {
         auto   v   = *this;
-        size_t off = size_t(i) * stride * (fp8 ? 1 : 2);
+        size_t off = size_t(i) * stride * 2;
         v.cls      = (char *)cls + off;
         if (patch)
             v.patch = (char *)patch + off * cells;
@@ -37,5 +36,5 @@ void mergeCandidates(const float *scores, int ld, const int *ids, int n, int row
                      int *idx, bool first, cudaStream_t s);
 void rankPatches(Vectors q, Vectors bank, int n, int dim, int g, int k, const int *ids, const float *coarse, int first,
                  float detail, Hit *pairs, cudaStream_t s);
-void coarseScores(Vectors q, Vectors bank, int n, int rows, int dim, float *scores, cudaStream_t stream);
+void selectRanked(const Hit *pairs, int n, int k, int take, Hit *results, cudaStream_t stream);
 } // namespace irt::features::patch

@@ -7,20 +7,6 @@
 #include <memory>
 
 namespace irt::features {
-enum class PatchStorage
-{
-    Float16,
-    E4M3
-};
-
-struct RoiPatchConfig
-{
-    int          device = 0, batch = 50, grid = 4, candidates = 5;
-    float        worst_quarter_weight = .4f;
-    bool         letterbox = false; ///< Preserve aspect ratio instead of stretching the ROI to the encoder input.
-    PatchStorage storage   = PatchStorage::Float16;
-};
-
 struct RoiPatchHit
 {
     int64_t roi_id;
@@ -32,9 +18,14 @@ struct RoiPatchHit
 class INFERRT_FEATURES_API RoiPatchLibrary
 {
 public:
-    RoiPatchLibrary(const std::filesystem::path &engine, size_t capacity, RoiPatchConfig config = {});
+    explicit RoiPatchLibrary(const std::filesystem::path &engine, int device = 0);
     ~RoiPatchLibrary();
+    /// Save the independent FP16 gallery; the TensorRT engine is not embedded.
+    void                                  saveIndex(const std::filesystem::path &path) const;
+    /// Replace this gallery only after validating its format, engine fingerprint and payload.
+    void                                  loadIndex(const std::filesystem::path &path);
     void                                  append(const cv::Mat &image, const std::vector<RoiFeatureItem> &items);
+    /// K=1..50; returns up to K samples per ROI, sorted by score with insertion order breaking ties.
     std::vector<std::vector<RoiPatchHit>> search(const cv::Mat &image, const std::vector<RoiFeatureItem> &queries,
                                                  int top_k = 1);
     /** Assignments follow append order; distance is one minus the mean of both directional patch scores. */

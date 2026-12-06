@@ -17,6 +17,7 @@ add_plugin_library(features
     PRIVATE_LIBS
         $<BUILD_INTERFACE:inferrt_json_internal>
         inferrt_cvcuda
+        CUDA::cublas
         TensorRT::TensorRT
 
     PUBLIC_LIBS

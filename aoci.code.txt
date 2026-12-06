@@ -9,7 +9,7 @@ AGENTS.md[SG7S]: F:定义 InferRT 开发原则、TDD/文档/WORKLOG 规范与 AO
 CMakeLists.txt[FV9S]: F:统一定义 InferRT 的项目版本与构建能力，按需发现依赖并组织模块、安装导出、测试、样例和基准 | R:code:src/CMakeLists.txt,code:CMakePresets.json,code:cmake/ConfigInstallPrefix.cmake,code:cmake/ConfigCMakePackage.cmake | A:InferRT,INFERRT_ENABLE_OPENCV,INFERRT_ENABLE_CUDA,INFERRT_BUILD_TENSORRT,INFERRT_BUILD_SEARCH | S:项目版本同时驱动运行时版本接口、默认安装前缀和包版本；CPU vision 不要求 CUDA，只有启用 search 才发现 Faiss
 CMakePresets.json[FV7S]: F:为 core-only、cpu-vision、cuda、full 定义配套配置和 Release 构建预设 | R:code:CMakeLists.txt,code:src/CMakeLists.txt | A:core-only,cpu-vision,cuda,full | S:cpu-vision 构建 OpenCV 视觉及示例基准，同时关闭 CUDA、TensorRT、Faiss 检索和 Python
 LICENSE[SM3M]: F:项目 Apache License 2.0 开源许可证全文 | R:- | A:- | S:-
-WORKLOG.md[SG6L]: F:保存任务交付证据、未完成事项与需要用户决策的问题 | R:code:AGENTS.md | A:- | S:真实条目在固定示例之后倒序排列
+WORKLOG.md[SG6L]: F:记录任务交付证据、遗留事项和需要用户决定的问题 | R:code:AGENTS.md | A:- | S:真实日志置于固定示例之后并倒序排列，未验证事项不得记为完成
 
 ===/<repository>/.codex/===
 hooks.json[XG5T]: F:配置 Codex Stop 钩子，在回合结束前触发 WORKLOG 同步检查 | R:code:.codex/hooks/worklog_reminder.py | A:hooks.Stop | S:-
@@ -97,7 +97,7 @@ InferRT系统架构图.html[SG5L]: F:展示历史版本的交互式组件图，�
 InferRT系统架构图.json[SG6M]: F:定义历史架构图的视图、组件、布局和连接，以及展示文件与源码引用的版本 | R:code:docs/InferRT系统架构图.html,code:docs/项目架构图谱.md | A:foundation,inference,features | S:源码锚点绑定快照提交；不能仅以当前工作树的行号替换
 公共接口与消费者.md[SG7T]: F:索引安装导出清单、SDK 公共契约、组件消费者、验证入口与迁移决策 | R:code:cmake/ConfigCMakePackage.cmake,code:cmake/InferRTConfig.cmake.in,code:tests/packaging/verify_relocation.cmake | A:- | S:审查既有公共入口须核实安装树和真实下游，不能仅根据主仓调用情况判断
 分析.md[SG6M]: F:串联组件边界、推理与检索数据流、下游安装和测试入口，说明各类证据能回答的问题 | R:code:docs/公共接口与消费者.md,code:src/features/DinoRegionSearchFlow.md,code:tools/evaluate_region_search.py,code:.github/workflows/ci.yml | A:- | S:GPU 数值对照不能验证检索生产阈值；缺少完整标注或可判定负例时不能由召回率推算误报率
-项目总览.md[SG6T]: F:按 SDK 任务索引组件、原生权重及可移植建图验证、ROI 搜索与聚类对照 | R:code:src/model/priv/GraphBuilder.hpp,code:samples/search/roi_patch_eval/README.md | A:- | S:模型输出数值验收与留出集检索质量分别验证
+项目总览.md[SG6T]: F:按任务索引 SDK 组件、权重建图、独立 ROI 图库和质量验收入口 | R:code:samples/search/roi_patch_eval/README.md,code:src/model/priv/GraphBuilder.hpp | A:- | S:模型推理数值与 ROI 检索质量分别验收
 项目架构图谱.md[SG6M]: F:通过组件依赖图、调度时序与张量类图导航 InferRT 核心架构 | R:code:cmake/InferRTConfig.cmake.in,code:src/engine/InferenceEngine.cpp,code:docs/项目总览.md | A:- | S:组件图描述职责与调用关系；安装时实际可发现的组件以配置模板为准
 
 ===/<repository>/samples/===
@@ -326,7 +326,7 @@ TensorRTRuntimePlan.cpp[IW7M]: F:Engine 到 TensorRT IBackendRuntime 的适配�
 TensorRTRuntimePlan.hpp[IW6T]: F:单设备只读共享的 TensorRTRuntimePlan 声明，实现 IExecutionPlan 为 Slot 创建独立 session | R:code:src/engine/priv/TensorRTRuntimePlan.cpp,code:src/engine/priv/EngineRuntimePlan.hpp | A:TensorRTRuntimePlan | S:同一device的多个ExecutionSlot共享只读plan，但每个Slot必须创建独立session保存绑定与形状
 
 ===/<repository>/src/features/===
-CMakeLists.txt[FV7T]: F:构建特征和 DINO 检索库，局部开启相似度 AVX2 编译并私有接入推理与 JSON 支持 | R:code:src/features/priv/dino/DinoSimilarityAvx2.cpp,code:src/CMakeLists.txt | A:features | S:features 不链接 Faiss；AVX2 选项只用于对应内核源文件
+CMakeLists.txt[FV7T]: F:为特征模块链接 GPU 编码、矩阵乘法和内部图像检索依赖，并独立配置 AVX2 内核 | R:code:src/features/priv/patch/RoiPatchLibrary.cpp,code:src/features/priv/dino/DinoSimilarityAvx2.cpp | A:features | S:cuBLAS 与 TensorRT 为私有链接；features 不依赖 Faiss
 DinoRegionSearch.cpp[EA7T]: F:把图库、显式条目建库、查询、索引摘要与释放请求交给 DINO 内部引擎和存储 | R:code:src/features/priv/dino/DinoEngine.hpp,code:src/features/priv/dino/DinoIndexStore.hpp | A:DinoRegionSearch::readIndexSummary,DinoRegionSearch::needsRebuild,DinoRegionSearch::build,DinoRegionSearch::search,DinoRegionSearch::releaseRuntime | S:读摘要不经过模型或推理入口
 DinoRegionSearchFlow.md[SA6M]: F:梳理 DINO 建库、双通道粗排、原图重排、空间坐标契约与 CLI 入口 | R:code:src/features/include/inferrt/features/DinoRegionSearch.hpp,code:src/features/priv/dino/DinoEngine.cpp | A:- | S:紧凑描述子索引不依赖 Faiss，CUDA 扫描不可用时不静默切到 CPU
 FeatureConfig.cpp[CA7M]: F:实现特征配置处理、图库路径收集与规范化及特征行 L1/L2 归一化 | R:code:src/features/include/inferrt/features/FeatureConfig.hpp | A:collectGalleryImages,normalizeImageFilePath,validateFeatureExtractionConfig,normalizeFeature,isImageFile | S:图像路径处理与向量归一化由 features 提供，消费者无需依赖索引实现
@@ -348,7 +348,7 @@ RoiCluster.hpp[LA8S]: F:声明 ROI 语义特征聚类公共 API、配置与结�
 RoiFeature.h[LA6T]: F:ROI 特征共用类型公共聚合头文件，转导 RoiFeature.hpp | R:code:src/features/include/inferrt/features/RoiFeature.hpp | A:- | S:-
 RoiFeature.hpp[DA7T]: F:定义区域坐标、多边形输入、特征提取模式、资源计数和 ROI 模型配置 | R:code:src/features/include/inferrt/features/FeatureConfig.hpp | A:RoiFeatureItem,RoiFeatureBox,RoiFeaturePoint,RoiFeatureConfig,RoiFeatureMode,RoiFeatureWorkStats | S:非空多边形描述目标轮廓，矩形用于无轮廓区域；逐图 PCA 仅适用旧 ROIAlign 模式
 RoiFeatureEncoder.hpp[LA7T]: F:公开 ROI 编码器的单条、有序矩阵、分批消费与工作量查询接口 | R:code:src/features/RoiFeatureEncoder.cpp,code:src/features/include/inferrt/features/RoiFeature.hpp | A:RoiFeatureEncoder,BatchConsumer,extract,extractTo,workStats | S:回调中的行不保证输入顺序，调用方用关联的原始下标识别 ROI
-RoiPatchLibrary.hpp[LA8T]: F:公开从已解码图像建立显存特征库并查询相似区域或聚类的接口与存储配置 | R:code:src/features/priv/patch/RoiPatchLibrary.cpp | A:RoiPatchLibrary,RoiPatchConfig,PatchStorage,RoiPatchHit | S:图库驻留于实例，调用串行；聚类输出遵循追加顺序，不按业务 ID 排序
+RoiPatchLibrary.hpp[LA8T]: F:公开显存 ROI 图库追加、按样本排名搜索、聚类及独立索引保存加载接口 | R:code:src/features/priv/patch/RoiPatchLibrary.cpp | A:RoiPatchLibrary,RoiPatchHit,saveIndex,loadIndex,search,cluster | S:索引须与同一引擎匹配；同分按入库顺序，聚类结果也按入库顺序而非业务 ID 排列
 SAMImagePredictor.h[LA6T]: F:SAM 单图预测公共聚合头文件，转导 SAMImagePredictor.hpp | R:code:src/features/include/inferrt/features/SAMImagePredictor.hpp | A:- | S:-
 SAMImagePredictor.hpp[LA8M]: F:声明 SAM/SAM2 单图 prompt 分割预测器 SAMImagePredictor 及几何后处理接口 | R:code:src/features/SAMImagePredictor.cpp,code:src/model/include/inferrt/model/IModelConfig.hpp | A:SAMImagePredictor,SAMImagePredictorConfig,SAMImagePrompt,SAMImagePrediction,SAMImagePredictOptions | S:默认 StretchSquare 适配 SAM2，SAM v1 须显式设 ResizeLongestSide；默认输出 single-mask token
 
@@ -706,12 +706,13 @@ miniz.h[LD6L]: F:定义上游 miniz 档案结构、读回调、解压入口及�
 
 ===/<repository>/samples/search/roi_patch_eval/===
 CMakeLists.txt[FV4T]: F:链接 ROI 特征、Faiss GPU 与内部划分文件读取依赖构建评测程序 | R:code:samples/search/roi_patch_eval/Evaluate.cpp | A:roi_patch_eval | S:-
-Evaluate.cpp[TP6M]: F:在同一图库与留出集对比 patch 特征库和旧 GPU 精确检索，或对同序特征执行聚类 | R:code:src/features/include/inferrt/features/RoiPatchLibrary.hpp,code:src/features/include/inferrt/features/RoiFeatureEncoder.hpp | A:main | S:补足五十个 ROI 仅用于计时，不进入标注命中统计；聚类计时剔除编码
-README.md[SP5T]: F:记录 NXNY 固定划分的检索质量、图库构建与查询时间以及聚类对照口径 | R:code:samples/search/roi_patch_eval/Evaluate.cpp | A:- | S:没有独立簇真值，簇数及噪声数不能当作质量排名
+Evaluate.cpp[TP6M]: F:以固定划分评估 ROI 搜索、按图固定五十框的延迟和独立索引重载对搜索及聚类的影响 | R:code:src/features/include/inferrt/features/RoiPatchLibrary.hpp,code:src/features/include/inferrt/features/RoiFeatureEncoder.hpp | A:main | S:固定批次测试先解码并保留原图通道，预热后测量同步 SDK 调用；补框只计时不计准确率
+README.md[SP5T]: F:说明独立 ROI 索引用法和 NXNY 数据的搜索、聚类、持久化与固定批次性能对照 | R:code:samples/search/roi_patch_eval/Evaluate.cpp,code:src/features/include/inferrt/features/RoiPatchLibrary.hpp | A:- | S:延迟从已解码图像起算，通道数影响上传量；不同批次组成的准确率应分别比较
 
 ===/<repository>/src/features/priv/patch/===
 Crop.cu[KH7S]: F:在 CUDA 流上裁剪图像、转换编码器输入布局并计算区域覆盖权重 | R:code:src/features/priv/patch/Crop.cuh | A:cropDirect,convertHalf | S:缩放策略与编码器输入格式分开选择；多边形掩膜影响有效空间权重
 Crop.cuh[IH5T]: F:定义图像与 ROI 坐标映射、掩膜位置及设备预处理调用参数 | R:code:src/features/priv/patch/Crop.cu | A:Meta,cropDirect,convertHalf | S:-
-PatchSearch.cu[KH8M]: F:实现空间单元池化与编码、粗排候选选择和局部 patch 匹配重排 | R:code:src/features/priv/patch/Vectors.cuh | A:poolNative,rankPatches,mergeCandidates | S:匹配有方向性，聚类需要合并双向评分；无效单元不作为目标证据
-RoiPatchLibrary.cpp[AA8L]: F:管理 TensorRT 编码器与显存特征库，批量追加、查询并生成用于密度聚类的距离 | R:code:src/features/priv/patch/Vectors.cuh,code:src/ops/include/inferrt/ops/HDBSCAN.hpp | A:RoiPatchLibrary::append,RoiPatchLibrary::search,RoiPatchLibrary::cluster | S:搜索映射回调用方的 ROI 标识，聚类遍历图库对而非复用粗排候选
-Vectors.cuh[CH7T]: F:定义图库行视图、按存储精度的指针寻址、粗排与空间匹配核的内部调用契约 | R:code:src/features/priv/patch/PatchSearch.cu | A:Vectors,Hit,poolNative,rankPatches | S:行跨度有填充，特征与有效位按不同步长定位
+PatchIndex.hpp[PD7T]: F:编码并校验独立 FP16 图库文件的 ROI 标识、全局与局部特征及有效格 | R:code:src/features/priv/patch/RoiPatchLibrary.cpp | A:PatchIndex,fingerprint | S:指纹绑定引擎内容；载荷按显式小端字段排列并做校验，临时文件写完才替换目标
+PatchSearch.cu[KH8M]: F:在 GPU 池化特征、选择并归并分块粗排候选、精排及输出指定数量的结果 | R:code:src/features/priv/patch/Vectors.cuh,code:src/features/priv/patch/RoiPatchLibrary.cpp | A:poolNative,mergeCandidates,rankPatches,selectRanked | S:精排原始分供双向距离使用，公开搜索分数在确定排名后才截取到零至一
+RoiPatchLibrary.cpp[AA8L]: F:调度 TensorRT 裁剪编码、FP16 图库增长与独立索引恢复、cuBLAS 粗排、GPU 排名和距离聚类 | R:code:src/features/priv/patch/PatchIndex.hpp,code:src/features/priv/patch/Vectors.cuh,code:src/ops/include/inferrt/ops/HDBSCAN.hpp | A:RoiPatchLibrary::append,RoiPatchLibrary::search,RoiPatchLibrary::cluster,RoiPatchLibrary::saveIndex,RoiPatchLibrary::loadIndex | S:同次搜索的尾块补齐矩阵形状，防止相同向量因归约差异跨块失序；加载校验通过后才替换在用图库
+Vectors.cuh[CH7T]: F:定义设备端 FP16 特征行视图以及池化、选候选、精排和输出排名的内部接口 | R:code:src/features/priv/patch/PatchSearch.cu | A:Vectors,Hit,poolNative,mergeCandidates,rankPatches,selectRanked | S:特征行步长含填充，有效格使用独立字节数组
