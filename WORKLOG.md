@@ -54,6 +54,13 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-06 — ROI 优化推送与账本跟踪
+
+**目标**：推送 ROI 优化，并恢复账本变更在 Git 中的正常显示。
+**当前状态**：代码、测试、文档、AOCI 索引与账本已随 `a830b7c` 推送到 `origin/feat`。已清除账本的本地 `skip-worktree` 标记。
+**验证证据**：`git ls-remote origin refs/heads/feat` 返回 `a830b7c`；`git ls-files -v -- WORKLOG.md` 返回 `H WORKLOG.md`。
+**下一步**：`3rdparty/vtest` 和两处 Python 测试文件的既有改动仍留在工作区，后续单独核对。
+
 ### 2026-12-05 — ROI 固定 50 查询与独立索引
 
 **目标**：简化图库接口、优化 GPU 排名，并按上游口径重测。
