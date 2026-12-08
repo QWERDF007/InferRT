@@ -1,0 +1,120 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 540" width="100%" height="auto" role="img" aria-label="InferRT 五层模块依赖拓扑">
+  <defs>
+    <marker id="depArrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="pyArrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#0E7490"/>
+    </marker>
+    <style>
+      .bg { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1; rx: 12px; }
+      .h1 { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 700; fill: #0F172A; }
+      .sub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; fill: #475569; }
+      .layer { fill: #FFFFFF; stroke: #CBD5E1; stroke-width: 1.2; stroke-dasharray: 4 3; rx: 8px; }
+      .lt { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; font-weight: 700; fill: #64748B; }
+      .box-core { fill: #E6F4F1; stroke: #009688; stroke-width: 1.6; rx: 7px; }
+      .box-base { fill: #F0FDFA; stroke: #0D9488; stroke-width: 1.5; rx: 7px; }
+      .box-vis { fill: #F0FDF4; stroke: #15803D; stroke-width: 1.5; rx: 7px; }
+      .box-gpu { fill: #FFF7ED; stroke: #C2410C; stroke-width: 1.5; rx: 7px; }
+      .box-svc { fill: #F5F3FF; stroke: #6D28D9; stroke-width: 1.5; rx: 7px; }
+      .box-py { fill: #ECFEFF; stroke: #0E7490; stroke-width: 1.5; rx: 7px; }
+      .t { font-family: ui-monospace, Consolas, monospace; font-size: 12.5px; font-weight: 700; fill: #0F172A; }
+      .d { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11px; fill: #334155; }
+      .edge { stroke: #64748B; stroke-width: 1.5; fill: none; marker-end: url(#depArrow); }
+      .edge-py { stroke: #0E7490; stroke-width: 1.4; stroke-dasharray: 4 3; fill: none; marker-end: url(#pyArrow); }
+    </style>
+  </defs>
+
+  <rect class="bg" x="1" y="1" width="998" height="538"/>
+  <text class="h1" x="20" y="28">InferRT 五层模块依赖拓扑（箭头表示依赖方向）</text>
+  <text class="sub" x="20" y="46">核心头严禁泄漏 NvInfer / priv / ISA 类型；CPU 组件与 CUDA / Faiss 严格隔离（实线：C++ 依赖，虚线：Python 绑定）</text>
+
+  <!-- Layer 5: Python 绑定层 -->
+  <rect class="layer" x="20" y="58" width="960" height="76"/>
+  <text class="lt" x="32" y="74">Python 绑定层</text>
+
+  <rect class="box-py" x="36" y="82" width="452" height="44"/>
+  <text class="t" x="48" y="100">inferrt_model_py</text>
+  <text class="d" x="48" y="117">pybind11 / NumPy / DLPack / 外部 CUDA 流推理绑定</text>
+
+  <rect class="box-py" x="512" y="82" width="452" height="44"/>
+  <text class="t" x="524" y="100">inferrt_ops_py</text>
+  <text class="d" x="524" y="117">pybind11 / CPU ops 与 CUDA cvcuda 算子绑定</text>
+
+  <!-- Layer 4: 高阶服务层 -->
+  <rect class="layer" x="20" y="152" width="960" height="76"/>
+  <text class="lt" x="32" y="168">高阶服务层</text>
+
+  <rect class="box-svc" x="36" y="176" width="270" height="44"/>
+  <text class="t" x="48" y="194">InferRT::engine</text>
+  <text class="d" x="48" y="211">PipelinePlan / 异步调度 / Slot</text>
+
+  <rect class="box-svc" x="336" y="176" width="328" height="44"/>
+  <text class="t" x="348" y="194">InferRT::features</text>
+  <text class="d" x="348" y="211">Encoder / Cluster / SAM / DINO / RoiPatchLibrary</text>
+
+  <rect class="box-svc" x="694" y="176" width="270" height="44"/>
+  <text class="t" x="706" y="194">InferRT::search</text>
+  <text class="d" x="706" y="211">ImageSearch / RoiSearch (Faiss)</text>
+
+  <!-- Layer 3: GPU 加速与多运行时层 -->
+  <rect class="layer" x="20" y="250" width="960" height="76"/>
+  <text class="lt" x="32" y="266">GPU 加速与多运行时层</text>
+
+  <rect class="box-gpu" x="36" y="274" width="446" height="44"/>
+  <text class="t" x="48" y="292">InferRT::cvcuda (CUDA + OpenCV)</text>
+  <text class="d" x="48" y="309">Resize / LetterBox / Normalize / NMS / RoIAlign</text>
+
+  <rect class="box-gpu" x="518" y="274" width="446" height="44"/>
+  <text class="t" x="530" y="292">InferRT::model (TRT + 可选 ORT / OV)</text>
+  <text class="d" x="530" y="309">IModel / ModelFactory / 权重直载 / GraphBuilder</text>
+
+  <!-- Layer 2: CPU 视觉与基础算法层 -->
+  <rect class="layer" x="20" y="344" width="960" height="76"/>
+  <text class="lt" x="32" y="360">CPU 视觉与基础算法层（无 CUDA 依赖）</text>
+
+  <rect class="box-vis" x="36" y="368" width="294" height="44"/>
+  <text class="t" x="48" y="386">InferRT::vision (仅 OpenCV)</text>
+  <text class="d" x="48" y="403">卡尺 / 几何拟合 / ShapeModel / NccModel</text>
+
+  <rect class="box-base" x="353" y="368" width="294" height="44"/>
+  <text class="t" x="365" y="386">InferRT::ops (纯 CPU)</text>
+  <text class="d" x="365" y="403">DBSCAN / HDBSCAN / Bezier / BSpline / NMS</text>
+
+  <rect class="box-base" x="670" y="368" width="294" height="44"/>
+  <text class="t" x="682" y="386">InferRT::util (基础工具)</text>
+  <text class="d" x="682" y="403">CheckError / NVML / FileManifest / Timing</text>
+
+  <!-- Layer 1: 核心契约层 -->
+  <rect class="layer" x="20" y="438" width="960" height="84"/>
+  <text class="lt" x="32" y="454">核心契约层（SSOT，无 CUDA / 无 OpenCV 依赖）</text>
+
+  <rect class="box-core" x="36" y="462" width="928" height="48"/>
+  <text class="t" x="48" y="481">InferRT::core</text>
+  <text class="d" x="48" y="499">Status / TLS Error / Exception / Shape / TensorDesc / BufferView / PreprocessSpec / ExecutionContract</text>
+
+  <!-- Python 绑定层依赖（穿过 Layer 4 缝隙 x=321 / x=679） -->
+  <path class="edge-py" d="M 321 126 L 321 271"/>
+  <path class="edge-py" d="M 321 126 L 321 243 L 570 243 L 570 271"/>
+  <path class="edge-py" d="M 679 126 L 679 240 L 410 240 L 410 271"/>
+  <path class="edge-py" d="M 679 126 L 679 240 L 508 240 L 508 365"/>
+
+  <!-- 高阶服务层依赖 -->
+  <path class="edge" d="M 694 198 L 667 198"/>
+  <path class="edge" d="M 171 220 L 171 271"/>
+  <path class="edge" d="M 195 220 L 195 234 L 605 234 L 605 271"/>
+  <path class="edge" d="M 460 220 L 460 271"/>
+  <path class="edge" d="M 540 220 L 540 271"/>
+  <path class="edge" d="M 498 220 L 498 365"/>
+
+  <!-- GPU 加速与多运行时层依赖（穿过 Layer 2 缝隙 x=341 / x=659） -->
+  <path class="edge" d="M 341 318 L 341 459"/>
+  <path class="edge" d="M 440 318 L 440 332 L 770 332 L 770 365"/>
+  <path class="edge" d="M 659 318 L 659 459"/>
+  <path class="edge" d="M 817 318 L 817 365"/>
+
+  <!-- Layer 2 到核心契约层垂直依赖 -->
+  <path class="edge" d="M 183 412 L 183 459"/>
+  <path class="edge" d="M 500 412 L 500 459"/>
+  <path class="edge" d="M 817 412 L 817 459"/>
+</svg>

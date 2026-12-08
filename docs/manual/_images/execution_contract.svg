@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 310" width="100%" height="auto" role="img" aria-label="InferRT 张量契约与执行接口关系图">
+  <defs>
+    <marker id="umlArrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#009688"/>
+    </marker>
+    <marker id="inheritArrow" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 1 2 L 10 6 L 1 10 z" fill="#FFFFFF" stroke="#009688" stroke-width="1.5"/>
+    </marker>
+    <style>
+      .bg { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1; rx: 12px; }
+      .h1 { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 700; fill: #0F172A; }
+      .sub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; fill: #475569; }
+      .card { fill: #FFFFFF; stroke: #009688; stroke-width: 1.5; rx: 8px; }
+      .card-g { fill: #FFFFFF; stroke: #15803D; stroke-width: 1.5; rx: 8px; }
+      .ct { font-family: ui-monospace, Consolas, monospace; font-size: 12.2px; font-weight: 700; fill: #00796B; }
+      .ct-g { font-family: ui-monospace, Consolas, monospace; font-size: 12.2px; font-weight: 700; fill: #15803D; }
+      .line { font-family: ui-monospace, Consolas, monospace; font-size: 10.8px; fill: #334155; }
+      .note { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11px; fill: #475569; }
+      .lbl { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 10.5px; fill: #00796B; }
+      .arr { stroke: #009688; stroke-width: 1.6; fill: none; marker-end: url(#umlArrow); }
+      .inherit { stroke: #009688; stroke-width: 1.5; fill: none; marker-end: url(#inheritArrow); }
+    </style>
+  </defs>
+  <rect class="bg" x="1" y="1" width="998" height="308"/>
+  <text class="h1" x="20" y="28">核心张量 SSOT（Tensor.hpp）与后端无关执行契约（ExecutionContract.hpp）</text>
+  <text class="sub" x="20" y="46">空心三角：接口继承；实心箭头：组合 / 创建 / 传入关系</text>
+
+  <!-- 左侧：张量 SSOT -->
+  <rect class="card" x="20" y="62" width="246" height="98"/>
+  <text class="ct" x="32" y="84">Shape / TensorDesc</text>
+  <text class="line" x="32" y="106">dims_ / dtype / layout</text>
+  <text class="line" x="32" y="124">memory_kind (HOST / DEVICE)</text>
+  <text class="note" x="32" y="144">elementCount / byteSize 溢出校验</text>
+
+  <path class="arr" d="M 143 160 L 143 184"/>
+
+  <rect class="card" x="20" y="188" width="246" height="102"/>
+  <text class="ct" x="32" y="210">BufferView</text>
+  <text class="line" x="32" y="232">data() + capacity_bytes()</text>
+  <text class="note" x="32" y="252">dataForRequest(idx) 越界返回空</text>
+  <text class="line" x="32" y="272">normalizeExecutionBuffers()</text>
+
+  <!-- BufferView -> IExecutionPlan -->
+  <path class="arr" d="M 266 239 L 298 239"/>
+
+  <!-- 中部：执行接口层次 -->
+  <rect class="card" x="302" y="62" width="256" height="66"/>
+  <text class="ct" x="314" y="84">IExecutionDescriptor</text>
+  <text class="line" x="314" y="106">inputs() / outputs() -&gt; TensorInfo[]</text>
+
+  <!-- IExecutionPlan 继承 IExecutionDescriptor -->
+  <path class="inherit" d="M 430 166 L 430 131"/>
+
+  <rect class="card" x="302" y="166" width="256" height="124"/>
+  <text class="ct" x="314" y="188">IExecutionPlan (不可变共享)</text>
+  <text class="line" x="314" y="210">createSession()</text>
+  <text class="line" x="314" y="228">executeSession(sess, bufs, opt)</text>
+  <text class="note" x="314" y="252">同设备多线程共享只读 Plan</text>
+  <text class="note" x="314" y="270">CUDA 流以 uintptr_t 跨 core 传递</text>
+
+  <!-- IExecutableModel 继承 IExecutionDescriptor -->
+  <path class="inherit" d="M 594 95 L 561 95"/>
+
+  <!-- IExecutionPlan 创建 ITensorRuntimeSession -->
+  <path class="arr" d="M 558 228 L 590 228"/>
+
+  <!-- 右侧：会话与后端适配 -->
+  <rect class="card-g" x="594" y="62" width="386" height="100"/>
+  <text class="ct-g" x="606" y="84">IExecutableModel : IExecutionDescriptor</text>
+  <text class="line" x="606" y="106">setInputShape(name, shape)</text>
+  <text class="line" x="606" y="124">execute(buffers, ExecuteOptions)</text>
+  <text class="note" x="606" y="146">IBackendRuntime 同时继承 ExecutableModel 与 ExecutionPlan</text>
+
+  <rect class="card-g" x="594" y="180" width="386" height="110"/>
+  <text class="ct-g" x="606" y="202">ITensorRuntimeSession (并发独占可变态)</text>
+  <text class="line" x="606" y="224">setInputShape(name, shape)</text>
+  <text class="line" x="606" y="242">inputs() / outputs() -&gt; 当前绑定形状</text>
+  <text class="note" x="606" y="266">每个 Engine Slot / 并发线程持有独立 session，互不串扰</text>
+</svg>

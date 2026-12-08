@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 278" width="100%" height="auto" role="img" aria-label="PreprocessSpec 三种预处理几何模式与填充时机">
+  <defs>
+    <style>
+      .bg { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1; rx: 12px; }
+      .h1 { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 700; fill: #0F172A; }
+      .sub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; fill: #475569; }
+      .card { fill: #FFFFFF; stroke: #CBD5E1; stroke-width: 1.2; rx: 8px; }
+      .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; font-weight: 700; fill: #009688; }
+      .desc { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11px; fill: #334155; }
+      .code { font-family: ui-monospace, Consolas, monospace; font-size: 10.8px; fill: #0F172A; }
+      .canvas-pad { fill: #E2E8F0; stroke: #94A3B8; stroke-width: 1; }
+      .canvas-img { fill: #B2DFDB; stroke: #009688; stroke-width: 1.5; }
+      .canvas-crop { fill: none; stroke: #C2410C; stroke-width: 1.6; stroke-dasharray: 4 3; }
+      .lbl { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11px; fill: #0F172A; text-anchor: middle; }
+    </style>
+  </defs>
+  <rect class="bg" x="1" y="1" width="998" height="276"/>
+  <text class="h1" x="20" y="28">PreprocessSpec 三种几何模式与 CPU / CUDA 一致性契约</text>
+  <text class="sub" x="20" y="46">resolvePreprocessGeometry() 统一输出 scale / pad / crop，固定 F32 输出与 NCHW / CHW 布局</text>
+
+  <!-- DirectResize -->
+  <rect class="card" x="20" y="60" width="308" height="200"/>
+  <text class="title" x="34" y="84">1. DirectResize（直接拉伸）</text>
+  <rect class="canvas-img" x="114" y="98" width="120" height="72"/>
+  <text class="lbl" x="174" y="138">铺满目标尺寸</text>
+  <text class="code" x="34" y="192">resized_w = target_w, resized_h = target_h</text>
+  <text class="code" x="34" y="212">pad = 0, crop = 0</text>
+  <text class="desc" x="34" y="234">两轴独立缩放；scale 记录 min(sx, sy)</text>
+  <text class="desc" x="34" y="250">适用：常规分类与无等比约束的检测模型</text>
+
+  <!-- Letterbox -->
+  <rect class="card" x="346" y="60" width="308" height="200"/>
+  <text class="title" x="360" y="84">2. Letterbox（等比缩放填充）</text>
+  <rect class="canvas-pad" x="440" y="98" width="120" height="72"/>
+  <rect class="canvas-img" x="440" y="110" width="120" height="48"/>
+  <text class="lbl" x="500" y="138">等比居中 / 左上</text>
+  <text class="code" x="360" y="192">scale = min(sx, sy), pad_left / pad_top</text>
+  <text class="desc" x="360" y="214">pad_after_normalize = false（默认，如 YOLO）：</text>
+  <text class="desc" x="360" y="230">先以 pad_value 填充像素，再执行归一化</text>
+  <text class="desc" x="360" y="250">pad_after_normalize = true：先归一化再补 0（如 SAM1）</text>
+
+  <!-- CenterCrop -->
+  <rect class="card" x="672" y="60" width="308" height="200"/>
+  <text class="title" x="686" y="84">3. CenterCrop（短边对齐中心裁剪）</text>
+  <rect class="canvas-img" x="758" y="98" width="136" height="72"/>
+  <rect class="canvas-crop" x="790" y="98" width="72" height="72"/>
+  <text class="lbl" x="826" y="138">中心裁切</text>
+  <text class="code" x="686" y="192">scale = max(sx, sy)</text>
+  <text class="code" x="686" y="212">crop_left = (resized_w - tw) / 2</text>
+  <text class="code" x="686" y="230">crop_top  = (resized_h - th) / 2</text>
+  <text class="desc" x="686" y="250">适用：ImageNet / ViT 等短边等比裁剪场景</text>
+</svg>

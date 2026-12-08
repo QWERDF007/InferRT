@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "components": [
+    {
+      "id": "core",
+      "title": "core 核心契约",
+      "layer": "基础契约层",
+      "cmake_target": "InferRT::core",
+      "enable_condition": "始终构建",
+      "summary": "状态码、TLS 错误、异常边界、张量描述 BufferView、预处理几何 PreprocessSpec 与统一执行契约。"
+    },
+    {
+      "id": "util",
+      "title": "util 通用基础",
+      "layer": "基础契约层",
+      "cmake_target": "InferRT::util",
+      "enable_condition": "始终构建",
+      "summary": "错误检查宏、动态 NVML 设备信息、文件路径工具、JSON 清单、字符串工具与高精度计时。"
+    },
+    {
+      "id": "ops",
+      "title": "ops 数值算子",
+      "layer": "基础契约层",
+      "cmake_target": "InferRT::ops",
+      "enable_condition": "始终构建",
+      "summary": "无 CUDA 依赖的 CPU 算法库，提供 DBSCAN/HDBSCAN 聚类、Bezier/B-spline 曲线拟合、NMS 与 RoIAlign。"
+    },
+    {
+      "id": "vision",
+      "title": "vision 工业视觉",
+      "layer": "CPU 视觉层",
+      "cmake_target": "InferRT::vision",
+      "enable_condition": "INFERRT_ENABLE_OPENCV=ON",
+      "summary": "亚像素卡尺、直线圆稳健拟合、点线对齐、Metrology 测量组、仿射重采样及多尺度 ShapeModel/NccModel。"
+    },
+    {
+      "id": "cvcuda",
+      "title": "cvcuda CUDA 算子",
+      "layer": "GPU 加速层",
+      "cmake_target": "InferRT::cvcuda",
+      "enable_condition": "INFERRT_ENABLE_CUDA=ON",
+      "summary": "Move-only PImpl 封装的设备端预处理与后处理算子，涵盖 Resize、CvtColor、Normalize、LetterBox、Integral、AdaptiveThreshold、NMS 与 RoIAlign。"
+    },
+    {
+      "id": "model",
+      "title": "model 模型与运行时",
+      "layer": "GPU 加速层",
+      "cmake_target": "InferRT::model",
+      "enable_condition": "INFERRT_ENABLE_CUDA & INFERRT_BUILD_TENSORRT",
+      "summary": "统一 IModel/ModelFactory 门面、原生权重直载与多后端执行（TensorRT、可选 ONNX Runtime 与 OpenVINO）。"
+    },
+    {
+      "id": "engine",
+      "title": "engine 异步推理引擎",
+      "layer": "高阶服务层",
+      "cmake_target": "InferRT::engine",
+      "enable_condition": "INFERRT_ENABLE_CUDA & INFERRT_BUILD_TENSORRT",
+      "summary": "基于不可变 PipelinePlan 的异步推理引擎，提供动态组批、Pinned TicketPool、多设备 Slot 执行槽与同源保序交付。"
+    },
+    {
+      "id": "features",
+      "title": "features 特征与视觉服务",
+      "layer": "高阶服务层",
+      "cmake_target": "InferRT::features",
+      "enable_condition": "INFERRT_ENABLE_CUDA & INFERRT_BUILD_TENSORRT",
+      "summary": "整图/ROI 语义编码、图像/ROI 聚类、驻显存 RoiPatchLibrary、SAMImagePredictor 与 DINO 区域检索。"
+    },
+    {
+      "id": "search",
+      "title": "search 向量检索",
+      "layer": "高阶服务层",
+      "cmake_target": "InferRT::search",
+      "enable_condition": "INFERRT_BUILD_SEARCH=ON",
+      "summary": "基于 Faiss 的整图近似/磁盘检索（ImageSearch）与 CropMaskedMean ROI 精确/近似检索（RoiSearch）。"
+    },
+    {
+      "id": "python",
+      "title": "Python 扩展绑定",
+      "layer": "Python 绑定层",
+      "cmake_target": "inferrt_model_py / inferrt_ops_py",
+      "enable_condition": "INFERRT_BUILD_PYTHON & CUDA & TensorRT",
+      "summary": "基于 pybind11 暴露模型推理（NumPy / DLPack 零拷贝与外部 CUDA 流）及 CPU/CUDA 算子接口。"
+    }
+  ]
+}

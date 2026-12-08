@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 318" width="100%" height="auto" role="img" aria-label="CPU vision 测量、几何拟合与多尺度模板匹配管线">
+  <defs>
+    <marker id="visArrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#15803D"/>
+    </marker>
+    <style>
+      .bg { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1; rx: 12px; }
+      .h1 { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 700; fill: #0F172A; }
+      .sub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; fill: #475569; }
+      .card { fill: #FFFFFF; stroke: #15803D; stroke-width: 1.5; rx: 8px; }
+      .simd { fill: #E6F4F1; stroke: #009688; stroke-width: 1.4; rx: 8px; }
+      .t { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; font-weight: 700; fill: #15803D; }
+      .t-teal { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12.5px; font-weight: 700; fill: #00796B; }
+      .c { font-family: ui-monospace, Consolas, monospace; font-size: 11px; fill: #0F172A; }
+      .d { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.2px; fill: #334155; }
+      .arr { stroke: #15803D; stroke-width: 1.6; fill: none; marker-end: url(#visArrow); }
+      .footer { fill: #F0FDF4; stroke: #86EFAC; stroke-width: 1; rx: 6px; }
+    </style>
+  </defs>
+  <rect class="bg" x="1" y="1" width="998" height="316"/>
+  <text class="h1" x="20" y="28">InferRT::vision 纯 CPU 测量、对齐变换与模板匹配体系</text>
+  <text class="sub" x="20" y="46">仅依赖 OpenCV + InferRT::core，无 CUDA 依赖；底层由内部 SIMD 内核统一加速</text>
+
+  <!-- 1. 卡尺与边缘测量 -->
+  <rect class="card" x="20" y="60" width="300" height="142"/>
+  <text class="t" x="34" y="84">1. 卡尺与边缘测量</text>
+  <text class="c" x="34" y="106">CaliperHandle / MeasureRectangle2</text>
+  <text class="d" x="34" y="128">旋转矩形网格插值采样与边缘投影</text>
+  <text class="d" x="34" y="147">高斯导数亚像素极性边缘定位</text>
+  <text class="d" x="34" y="166">measurePos / measurePairs 边对测量</text>
+  <text class="d" x="34" y="185">MetrologyModel 多卡尺测量组管理</text>
+
+  <path class="arr" d="M 320 131 L 346 131"/>
+
+  <!-- 2. 几何拟合与二维变换 -->
+  <rect class="card" x="350" y="60" width="300" height="142"/>
+  <text class="t" x="364" y="84">2. 几何拟合与二维变换</text>
+  <text class="c" x="364" y="106">GeometryFit / VisionTypes</text>
+  <text class="d" x="364" y="128">fitLine / fitCircle 稳健去外点拟合</text>
+  <text class="d" x="364" y="147">pointLineToTransform2D 点线对齐</text>
+  <text class="d" x="364" y="166">segmentsToRigidTransform2D 刚体对齐</text>
+  <text class="d" x="364" y="185">warpAffineImage 仿射重采样</text>
+
+  <path class="arr" d="M 650 131 L 676 131"/>
+
+  <!-- 3. 形状与灰度相关匹配 -->
+  <rect class="card" x="680" y="60" width="300" height="142"/>
+  <text class="t" x="694" y="84">3. 形状与灰度相关匹配</text>
+  <text class="c" x="694" y="106">ShapeModel / NccModel</text>
+  <text class="d" x="694" y="128">多尺度轮廓 / 灰度掩膜金字塔构建</text>
+  <text class="d" x="694" y="147">角度与尺度空间粗搜与候选筛选</text>
+  <text class="d" x="694" y="166">局部二次峰值亚像素位姿精化</text>
+  <text class="d" x="694" y="185">二进制模型序列化与持久化读写</text>
+
+  <!-- 底层内部 SIMD 加速层 -->
+  <rect class="simd" x="20" y="216" width="960" height="44"/>
+  <text class="t-teal" x="34" y="235">内部 SIMD 加速层（私有 GradientKernel，不导出任何 ISA 头文件）</text>
+  <text class="d" x="34" y="252">运行期自动检测 CPU 指令集并在 AVX512 (F+BW) / AVX2 / 标量路径间分发，统一支撑梯度提取、卡尺采样与模板匹配</text>
+
+  <!-- 统一坐标系约定 -->
+  <rect class="footer" x="20" y="272" width="960" height="32"/>
+  <text class="d" x="34" y="292">统一坐标系约定：像素中心位于整数坐标 (col, row)，正角度顺时针，Transform2D 六系数由参考坐标映射至当前图像坐标。</text>
+</svg>

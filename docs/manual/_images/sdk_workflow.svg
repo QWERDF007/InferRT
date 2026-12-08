@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 288" width="100%" height="auto" role="img" aria-label="InferRT SDK 选型构建与部署六步全景">
+  <defs>
+    <linearGradient id="wfCard" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#009688" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#009688" stop-opacity="0.02"/>
+    </linearGradient>
+    <marker id="wfArrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#009688"/>
+    </marker>
+    <style>
+      .bg { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1; rx: 12px; }
+      .header { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 700; fill: #0F172A; }
+      .sub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; fill: #475569; }
+      .box { fill: url(#wfCard); stroke: #009688; stroke-width: 1.5; rx: 8px; }
+      .num { font-family: ui-monospace, Consolas, monospace; font-size: 11px; font-weight: 700; fill: #00796B; }
+      .title { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; font-weight: 700; fill: #0F172A; }
+      .desc { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.2px; fill: #334155; }
+      .code { font-family: ui-monospace, Consolas, monospace; font-size: 10.8px; fill: #0F172A; }
+      .arrow { stroke: #009688; stroke-width: 1.6; fill: none; marker-end: url(#wfArrow); }
+    </style>
+  </defs>
+  <rect class="bg" x="1" y="1" width="998" height="286"/>
+  <text class="header" x="20" y="28">InferRT SDK 选型、构建、集成与交付六步全景</text>
+  <text class="sub" x="20" y="46">CMake 仅负责编译与安装 SDK 自身产物，第三方运行库与离线文档均由显式脚本闭环部署与校验</text>
+
+  <!-- Row 1: STEP 01 -> 02 -> 03 -->
+  <rect class="box" x="20" y="60" width="300" height="92"/>
+  <text class="num" x="34" y="80">STEP 01</text>
+  <text class="title" x="96" y="80">选定预设与组件</text>
+  <text class="code" x="34" y="102">core-only / cpu-vision / cuda / full</text>
+  <text class="desc" x="34" y="122">按需开启 OpenCV、CUDA、TensorRT、Search、Python</text>
+  <text class="desc" x="34" y="140">可选启用 ONNX Runtime / OpenVINO 后端</text>
+
+  <path class="arrow" d="M 320 106 L 346 106"/>
+
+  <rect class="box" x="350" y="60" width="300" height="92"/>
+  <text class="num" x="364" y="80">STEP 02</text>
+  <text class="title" x="426" y="80">编译与安装导出</text>
+  <text class="code" x="364" y="102">cmake --preset &lt;name&gt; &amp;&amp; cmake --build</text>
+  <text class="desc" x="364" y="122">cmake --install 导出头文件、库与示例</text>
+  <text class="desc" x="364" y="140">生成 InferRTConfig.cmake 与分组件 Targets</text>
+
+  <path class="arrow" d="M 650 106 L 676 106"/>
+
+  <rect class="box" x="680" y="60" width="300" height="92"/>
+  <text class="num" x="694" y="80">STEP 03</text>
+  <text class="title" x="756" y="80">准备权重或模型</text>
+  <text class="code" x="694" y="102">.safetensors / .pt / .pth / .wts</text>
+  <text class="desc" x="694" y="122">支持原生权重直载，或导出 ONNX / OpenVINO IR</text>
+  <text class="desc" x="694" y="140">首次构建自动缓存引擎与 .manifest.json</text>
+
+  <!-- Row 1 -> Row 2 转折连接 -->
+  <path class="arrow" d="M 830 152 L 830 164 L 170 164 L 170 175"/>
+
+  <!-- Row 2: STEP 04 -> 05 -> 06 -->
+  <rect class="box" x="20" y="178" width="300" height="92"/>
+  <text class="num" x="34" y="198">STEP 04</text>
+  <text class="title" x="96" y="198">下游 CMake / Python 接入</text>
+  <text class="code" x="34" y="220">find_package(InferRT COMPONENTS ...)</text>
+  <text class="desc" x="34" y="240">默认仅加载零依赖 InferRT::core，按需声明组件</text>
+  <text class="desc" x="34" y="258">或直接 import inferrt_model_py / inferrt_ops_py</text>
+
+  <path class="arrow" d="M 320 224 L 346 224"/>
+
+  <rect class="box" x="350" y="178" width="300" height="92"/>
+  <text class="num" x="364" y="198">STEP 05</text>
+  <text class="title" x="426" y="198">显式部署运行库</text>
+  <text class="code" x="364" y="220">package_runtime_dlls.py --strict</text>
+  <text class="desc" x="364" y="240">按 CMake 启用开关与 dependencies.json 收集 DLL</text>
+  <text class="desc" x="364" y="258">校验 PE 导入闭合与匹配 ABI 的 .pyd 扩展</text>
+
+  <path class="arrow" d="M 650 224 L 676 224"/>
+
+  <rect class="box" x="680" y="178" width="300" height="92"/>
+  <text class="num" x="694" y="198">STEP 06</text>
+  <text class="title" x="756" y="198">发布验收与离线手册</text>
+  <text class="code" x="694" y="220">relocation + quality_gates + build_docs</text>
+  <text class="desc" x="694" y="240">验证整目录搬移重定位、CTest 与静态门禁零违规</text>
+  <text class="desc" x="694" y="258">构建并校验 doc/ 离线手册与公共头 SHA-256</text>
+</svg>

@@ -54,6 +54,47 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-08 — 跨仓库统一离线文档视觉风格、1K/2K 全宽贴边三栏布局与 Teal 主题
+
+1. **目标**：按 `DeepLearningTool` 的 `#009688`（暗色 `#26A69A`）Teal 风格与默认系统字体栈统一 `InferRT`、`DeepLearningTool`、`VisionRT` 与 `VisionTools` 离线手册视觉体验；解决 1K/2K 宽屏两侧大片空白与已访问链接变紫问题，同步将 10 张 SVG 重着色为 Teal 并重新部署至 `F:\tmp\InferRT\doc`。
+2. **当前状态**：已完成 [conf.py](docs/manual/conf.py)（移除雅黑字体覆盖、补齐 `--color-brand-visited` 与 note/tip 令牌）、[custom.css](docs/manual/_static/custom.css)（全宽贴边三栏布局、`.sidebar-brand-text` `word-break: keep-all`、`@media (min-width: 140em)` 2K 三栏 `19.5rem`/`17.5rem` 与字号微调、SVG `86rem` / PNG `92rem` 最大宽度对齐、`text-wrap: pretty`、已访问链接不染色、三阶排版、去重表格边框与克制动效）及 10 张 `_images/*.svg` 青绿调色同步；已原子更新 `F:\tmp\InferRT\doc`，源码与文档在本轮完成 `aoci_maintain` 对齐后即处于稳定就绪状态。
+3. **验证证据**：
+   - `D:\Software\anaconda3\envs\py312\python.exe -B tools/build_docs.py --check-sync` → exit 0。
+   - `D:\Software\anaconda3\envs\py312\python.exe -m pytest tests/tools/test_docs_build.py -v` → `5 passed, 6 subtests passed`（1K/2K CSS 微调前运行）。
+   - `D:\Software\anaconda3\python.exe -m unittest discover -s tests/docs -v` → `Ran 1 test ... OK`（1K/2K CSS 微调前运行）。
+   - `D:\Software\anaconda3\python.exe -B tools/build_docs.py --output F:/tmp/InferRT/doc` 与 `--check-only F:/tmp/InferRT/doc --install-dir F:/tmp/InferRT` → exit 0（Sphinx 零警告，1K/2K 微调重编译后运行）。
+   - `D:\Software\anaconda3\envs\py312\python.exe audit_all.py` → `BOM: [] CRLF: [] U+00B7: [] CSS: []`，且 `index.html` 校验 `light_visited: True dark_visited: True has_yahei_override: False has_custom_css: True`。
+   - Headless Edge 1K/2K 桌面截图（`1920×1080` 与 `2560×1440` 亮/暗、以及内页 `engine.html`/`catalog.html`）共 13 张图组内目视确认左右栏贴边、Teal 色板与字体一致、2K 排版与 SVG/宽表居中对齐清晰、无截断或对比度缺陷。
+4. **下一步**：直接打开 `F:\tmp\InferRT\doc\index.html` 查阅离线手册。
+
+### 2026-12-08 — 建立双层工程与离线 SDK 文档体系并部署至 F:\tmp\InferRT\doc
+
+1. **目标**：按 `VisionRT` / `VisionTools` 双层文档方案整理 `InferRT` 文档（精简根 `README.md` + `docs/README.md` 唯一工程索引 + Sphinx/MyST/Furo/jieba 离线 HTML 手册与自动化派生/完整性门禁），清除已裁决旧文档并原子部署验证后的离线手册至 `F:\tmp\InferRT\doc`。
+2. **当前状态**：
+   - 已完成 `config/doc_contract.json`、`docs/requirements.txt`、`tools/{build_docs,docs_runtime,docs_integrity}.py`、`CMakeLists.txt`（`INFERRT_DOCS_PYTHON` 与 `inferrt_docs` 目标）及 `tests/tools/test_docs_build.py`、`tests/docs/test_docs_sphinx.py`；
+   - 已建立 `README.md`、`docs/README.md`（SSOT 索引）、`docs/manual/` 全套 31 篇手册、`manifest.json`、`_static/{custom.css,chinese_search.js}` 与 10 张自绘矢量 SVG；
+   - 已更新 `tools/README.md`、修复 `src/engine/design.md` 两处失效链接，并删除 6 份旧 `docs/` 文档与 `samples/model/README.md.orig`；
+   - 已将离线 HTML 手册原子部署至 `F:\tmp\InferRT\doc`（含 `.documentation-output` 哨兵），收尾正推进 AOCI 索引维护。
+3. **验证证据**：
+   - `D:\Software\anaconda3\envs\py312\python.exe -B tools/build_docs.py --check-sync`：exit 0（覆盖 10 个组件、12 个模型族 156 个注册键、4 套 preset 与 17 个样例）。
+   - `D:\Software\anaconda3\envs\py312\python.exe -m pytest tests/tools/test_docs_build.py tests/tools/test_quality_gates.py tests/tools/test_cmake_metadata.py tests/tools/test_ci_contract.py -v`：47 passed, 6 subtests passed, 0 skipped。
+   - `D:\Software\anaconda3\python.exe -m unittest discover -s tests/docs -v`：OK（验证含中文空格与 `#` 路径、`PYTHONHOME`/`PYTHONPATH` 隔离及原子回滚）。
+   - `D:\Software\anaconda3\envs\py312\python.exe tools/quality_gates.py --install-dir F:/tmp/InferRT`：exit 0，`finding_count == 0`。
+   - `D:\Software\anaconda3\python.exe -B tools/build_docs.py --output F:/tmp/InferRT/doc` 与 `--check-only F:/tmp/InferRT/doc --install-dir F:/tmp/InferRT`：均 exit 0，`-W --keep-going` 零警告，无 `_sources`/`.doctrees`/`.buildinfo`/`*.md`，文本审计零 BOM / 零 CRLF / 零 `U+00B7` / 零断链。
+   - `D:\Software\nodejs\node.exe` 离线搜索测试（结合 `language_data.js` 与 `chinese_search.js`）：10/10 中英文查询（`模板匹配`、`区域检索`、`CropMaskedMean`、`InferenceEngine`、`safetensors`、`RoiPatchLibrary`、`PreprocessSpec`、`状态码`、`HDBSCAN`、`DLPack`）全部命中对应手册页。
+   - Headless Edge `1440x1200` 亮/暗双主题截图审阅（`index.html`、`components/engine.html`、`models/catalog.html`、`guides/dino_region_search.html`）：门户卡片、徽章、表格、中文字体与 10 张浅色底板 SVG 均无裁切或对比度异常。
+4. **下一步**：完成本次文档与工具改动对应的 AOCI 增量维护（`aoci_maintain` / `aoci_update_entry`），如有需要重配 CMake 可直接通过 `-DINFERRT_BUILD_DOCS=ON -DINFERRT_DOCS_PYTHON=D:/Software/anaconda3/python.exe` 启用构建期手册生成。
+
+### 2026-12-08 — 清理 LegacyRoiAlign 并为 RoiPatchLibrary 适配权重直载缓存
+
+**目标**：移除废弃的 `LegacyRoiAlign` ROI 特征抽取路径及历史配置字段，将 `SampleRoiSearch` 迁移至 `CropMaskedMean`，并为 `RoiPatchLibrary` 适配 `.wts` / `.safetensors` / `.pt` / `.pth` 自动建缓存 `.engine`。
+**当前状态**：已完成全部源码、示例、单测与文档修改，并已更新部署至 `F:\tmp\InferRT`。底层 `ops::RoIAlign` 与 `cvcuda::RoIAlign` 保持独立不变。
+**验证证据**：
+- `ctest --test-dir build -C Release -R "^(inferrt_test_features|inferrt_test_search|inferrt_test_ops|inferrt_test_cvcuda)$"`：4/4 通过（含 `model.safetensors` 触发 `RoiPatchLibraryTest.BuildsAndCachesEngineFromWeightsFile`）。
+- `inferrt_test_features.exe --gtest_filter="RoiPatchLibraryTest.*:RoiClusterTest.*:RoiSemantic*"`：28/28 通过（含 `.wts` 自动建缓存 `.roi_patch_*.engine` 与重载一致）；`inferrt_test_search.exe --gtest_filter="RoiSearchTest.*"`：9/9 通过。
+- `inferrt_sample_roi_search.exe` 在 `F:\tmp\testdata\1` 实测完成建库与 Top-3 检索；`tools/quality_gates.py --install-dir F:/tmp/InferRT` 零发现；`pytest tests/tools/test_dll_dependency_closure.py tests/python/test_ops_roi_align.py -q`：16/16 通过。
+**下一步**：提交清理改动并按需要更新远端分支。
+
 ### 2026-12-06 — ROI 优化推送与账本跟踪
 
 **目标**：推送 ROI 优化，并恢复账本变更在 Git 中的正常显示。

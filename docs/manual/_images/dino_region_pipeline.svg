@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 314" width="100%" height="auto" role="img" aria-label="DINO 区域检索建库、双通道粗排与精匹配流程">
+  <defs>
+    <marker id="dinoArrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#009688"/>
+    </marker>
+    <style>
+      .bg { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1; rx: 12px; }
+      .h1 { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 700; fill: #0F172A; }
+      .sub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; fill: #475569; }
+      .b { fill: #FFFFFF; stroke: #009688; stroke-width: 1.5; rx: 8px; }
+      .b-hi { fill: #E6F4F1; stroke: #009688; stroke-width: 1.5; rx: 8px; }
+      .t { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12.8px; font-weight: 700; fill: #0F172A; }
+      .d { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11px; fill: #334155; }
+      .c { font-family: ui-monospace, Consolas, monospace; font-size: 10.8px; fill: #00796B; }
+      .lbl { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 10.5px; fill: #00796B; }
+      .arr { stroke: #009688; stroke-width: 1.6; fill: none; marker-end: url(#dinoArrow); }
+      .arr-dash { stroke: #009688; stroke-width: 1.5; stroke-dasharray: 5 3; fill: none; marker-end: url(#dinoArrow); }
+    </style>
+  </defs>
+  <rect class="bg" x="1" y="1" width="998" height="312"/>
+  <text class="h1" x="20" y="28">DinoRegionSearch 离线建库与双通道粗排 + 原图稀疏精匹配流水线</text>
+  <text class="sub" x="20" y="46">冻结 DINOv2 / DINOv3 骨干 + 独立紧凑二进制索引（index.json 契约绑定，不依赖 Faiss）</text>
+
+  <!-- 建库行 -->
+  <rect class="b" x="20" y="60" width="300" height="96"/>
+  <text class="t" x="34" y="84">1. 图库视图规划与骨干编码</text>
+  <text class="d" x="34" y="106">DinoViewPlanner 生成整图与去重切片</text>
+  <text class="d" x="34" y="125">冻结 DINOv2/v3 提取 x_norm_patchtokens</text>
+  <text class="d" x="34" y="144">按精确相交面积计算有效 patch 权重</text>
+
+  <path class="arr" d="M 320 108 L 346 108"/>
+
+  <rect class="b" x="350" y="60" width="300" height="96"/>
+  <text class="t" x="364" y="84">2. 区域窗 + 局部四叉树描述子</text>
+  <text class="d" x="364" y="106">枚举多尺度区域窗口并加权池化</text>
+  <text class="d" x="364" y="125">误差受控四叉树提取局部代表 patch</text>
+  <text class="d" x="364" y="144">Hadamard 确定性降维 + 对称 INT8 量化</text>
+
+  <path class="arr" d="M 650 108 L 676 108"/>
+
+  <rect class="b-hi" x="680" y="60" width="300" height="96"/>
+  <text class="t" x="694" y="84">3. 紧凑索引与重建契约</text>
+  <text class="c" x="694" y="106">index.json + 紧凑二进制向量阵列</text>
+  <text class="d" x="694" y="125">needsRebuild() 仅比对影响建库的硬参数</text>
+  <text class="d" x="694" y="144">动态阈值 / Top-K 调优无需重建索引</text>
+
+  <!-- 建库索引 -> 在线查询衔接 -->
+  <path class="arr-dash" d="M 830 156 L 830 176 L 170 176 L 170 197"/>
+  <text class="lbl" x="420" y="172">在线查询只读加载索引阵列与元数据契约</text>
+
+  <!-- 查询行 -->
+  <rect class="b" x="20" y="200" width="300" height="98"/>
+  <text class="t" x="34" y="224">4. 查询构造与双通道分块扫描</text>
+  <text class="d" x="34" y="246">ROI（矩形或多边形）生成多尺度查询视图</text>
+  <text class="d" x="34" y="265">区域通道 Top-K + 局部通道姿态投票</text>
+  <text class="d" x="34" y="284">显式选 CPU (AVX2) 或 CUDA（不静默回退）</text>
+
+  <path class="arr" d="M 320 249 L 346 249"/>
+
+  <rect class="b" x="350" y="200" width="300" height="98"/>
+  <text class="t" x="364" y="224">5. 配额融合与原始维度精定位</text>
+  <text class="d" x="364" y="246">双通道各按 coarse_k / 2 轮流融合并去重</text>
+  <text class="d" x="364" y="265">按候选延迟解码原图与特征 LRU 网格</text>
+  <text class="d" x="364" y="284">SparseMatcher 3x3 + 81 邻域精调框</text>
+
+  <path class="arr" d="M 650 249 L 676 249"/>
+
+  <rect class="b-hi" x="680" y="200" width="300" height="98"/>
+  <text class="t" x="694" y="224">6. 紧裁复核、同图 NMS 与响应</text>
+  <text class="d" x="694" y="246">紧裁 4x4 网格 (0.6 全局 + 0.4 网格) 重排</text>
+  <text class="d" x="694" y="265">同图 IoU 0.85 NMS 与判定阈值过滤</text>
+  <text class="d" x="694" y="284">超时 / OOM 置 Incomplete 保留已有结果</text>
+</svg>

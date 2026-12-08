@@ -150,3 +150,24 @@ CI 对可选后端和可选资源只通过明确的 `--allow-skip-regex` 规则�
 ```powershell
 & 'D:\Software\anaconda3\envs\py312\python.exe' --version
 ```
+
+## 6. 离线说明文档构建与校验
+
+离线 SDK HTML 手册（Sphinx + MyST + Furo + jieba）的生成、校验与发布契约由 [config/doc_contract.json](../config/doc_contract.json)、[tools/build_docs.py](build_docs.py)、[tools/docs_runtime.py](docs_runtime.py) 与 [tools/docs_integrity.py](docs_integrity.py) 共同维护。
+
+- **Python 环境分工**：
+  - `D:\Software\anaconda3\envs\py312\python.exe`：执行 `--check-sync`、`tools/quality_gates.py` 与 `tests/tools` 下纯标准库 / PyYAML 契约测试；
+  - `D:\Software\anaconda3\python.exe`（或通过 `INFERRT_DOCS_PYTHON` / `--python` 指定）：运行安装有 [docs/requirements.txt](../docs/requirements.txt) 的 Sphinx 构建、`--output` 发布与 [tests/docs/test_docs_sphinx.py](../tests/docs/test_docs_sphinx.py)。
+
+常用命令：
+
+```powershell
+# 校验 README / 文档自动派生区块与组件源码、模型注册、预设及样例清单一致
+& 'D:\Software\anaconda3\envs\py312\python.exe' -B tools/build_docs.py --check-sync
+
+# 从零生成并原子部署离线 HTML 手册至目标目录（自动写入 .documentation-output 标记）
+& 'D:\Software\anaconda3\python.exe' -B tools/build_docs.py --output F:/tmp/InferRT/doc
+
+# 对已发布的离线手册执行离线完整性与安装目录契约校验
+& 'D:\Software\anaconda3\python.exe' -B tools/build_docs.py --check-only F:/tmp/InferRT/doc --install-dir F:/tmp/InferRT
+```

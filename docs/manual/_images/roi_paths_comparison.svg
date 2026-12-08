@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 278" width="100%" height="auto" role="img" aria-label="InferRT 三条 ROI 搜索与聚类路径对比">
+  <defs>
+    <style>
+      .bg { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1; rx: 12px; }
+      .h1 { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 700; fill: #0F172A; }
+      .sub-h { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; fill: #475569; }
+      .c1 { fill: #E6F4F1; stroke: #009688; stroke-width: 1.5; rx: 8px; }
+      .c2 { fill: #F0FDF4; stroke: #15803D; stroke-width: 1.5; rx: 8px; }
+      .c3 { fill: #FFF7ED; stroke: #C2410C; stroke-width: 1.5; rx: 8px; }
+      .t { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; font-weight: 700; fill: #0F172A; }
+      .sub { font-family: ui-monospace, Consolas, monospace; font-size: 10.8px; font-weight: 700; fill: #00796B; }
+      .sub-g { font-family: ui-monospace, Consolas, monospace; font-size: 10.8px; font-weight: 700; fill: #15803D; }
+      .sub-o { font-family: ui-monospace, Consolas, monospace; font-size: 10.8px; font-weight: 700; fill: #C2410C; }
+      .d { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.2px; fill: #334155; }
+    </style>
+  </defs>
+  <rect class="bg" x="1" y="1" width="998" height="276"/>
+  <text class="h1" x="20" y="28">ROI 检索与聚类三条技术路径对比</text>
+  <text class="sub-h" x="20" y="46">已统一采用 CropMaskedMean 语义特征契约（已移除 LegacyRoiAlign）</text>
+
+  <rect class="c1" x="20" y="60" width="308" height="200"/>
+  <text class="t" x="34" y="84">1. RoiSearch (Faiss 持久化索引)</text>
+  <text class="sub" x="34" y="105">InferRT::search / RoiSearch.hpp</text>
+  <text class="d" x="34" y="132">- 输入：磁盘图像路径 + 矩形/多边形 ROI</text>
+  <text class="d" x="34" y="153">- 编码：CropMaskedMean 跨图合批推理</text>
+  <text class="d" x="34" y="174">- 索引：Faiss FlatIP / IVF（CPU 或 GPU）</text>
+  <text class="d" x="34" y="195">- 特色：searchByRoiId / repeatSearch 复用</text>
+  <text class="d" x="34" y="216">- 适用：大规模持久化 ROI 库与离线建库</text>
+  <text class="d" x="34" y="237">- 依赖：需要 Faiss + MKL</text>
+
+  <rect class="c2" x="346" y="60" width="308" height="200"/>
+  <text class="t" x="360" y="84">2. RoiPatchLibrary (驻显存独立库)</text>
+  <text class="sub-g" x="360" y="105">InferRT::features / RoiPatchLibrary.hpp</text>
+  <text class="d" x="360" y="132">- 输入：已解码 BGR / 灰度帧 + 批 ROI</text>
+  <text class="d" x="360" y="153">- 权重：.engine 或 .wts / .safetensors / .pt</text>
+  <text class="d" x="360" y="174">- 缓存：独立命名 .roi_patch_*.engine</text>
+  <text class="d" x="360" y="195">- 检索：cuBLAS FP16 粗排 + GPU 精排</text>
+  <text class="d" x="360" y="216">- 特色：同库同时支持 search 与 cluster</text>
+  <text class="d" x="360" y="237">- 适用：低延迟实时帧检索，不依赖 Faiss</text>
+
+  <rect class="c3" x="672" y="60" width="308" height="200"/>
+  <text class="t" x="686" y="84">3. RoiCluster (自包含密度聚类)</text>
+  <text class="sub-o" x="686" y="105">InferRT::features / RoiCluster.hpp</text>
+  <text class="d" x="686" y="132">- 输入：图像路径列表 + 矩形/多边形 ROI</text>
+  <text class="d" x="686" y="153">- 编码：CropMaskedMean 提取 D 维行向量</text>
+  <text class="d" x="686" y="174">- 聚类：ops::hdbscan (Brute + Euclidean)</text>
+  <text class="d" x="686" y="195">- 特色：不显式构建 N x N 距离矩阵</text>
+  <text class="d" x="686" y="216">- 输出：cluster_id (-1 噪声) 与归属概率</text>
+  <text class="d" x="686" y="237">- 适用：无标注 ROI 发现与分组，无 Faiss</text>
+</svg>

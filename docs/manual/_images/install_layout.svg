@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 330" width="100%" height="auto" role="img" aria-label="InferRT 安装包目录结构与运行库部署边界">
+  <defs>
+    <style>
+      .bg { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1; rx: 12px; }
+      .h1 { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 700; fill: #0F172A; }
+      .sub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; fill: #475569; }
+      .grp-cm { fill: #E6F4F1; stroke: #009688; stroke-width: 1.5; rx: 10px; }
+      .grp-rt { fill: #F0FDF4; stroke: #15803D; stroke-width: 1.5; rx: 10px; }
+      .grp-doc { fill: #FFFBEB; stroke: #B45309; stroke-width: 1.5; rx: 10px; }
+      .gt { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 13px; font-weight: 700; fill: #0F172A; }
+      .gsub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11px; fill: #475569; }
+      .item { fill: #FFFFFF; stroke: #CBD5E1; stroke-width: 1; rx: 6px; }
+      .code-b { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; font-weight: 700; fill: #00796B; }
+      .code-g { font-family: ui-monospace, Consolas, monospace; font-size: 11.5px; font-weight: 700; fill: #15803D; }
+      .code-o { font-family: ui-monospace, Consolas, monospace; font-size: 11.2px; font-weight: 700; fill: #B45309; }
+      .desc { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11px; fill: #334155; }
+    </style>
+  </defs>
+  <rect class="bg" x="1" y="1" width="998" height="328"/>
+  <text class="h1" x="20" y="28">InferRT SDK 安装树目录边界（CMake 安装 vs 显式部署脚本）</text>
+  <text class="sub" x="20" y="46">三大产出来源职责严格分离，安装目录支持整目录重定位与独立校验</text>
+
+  <!-- 左侧：CMake 安装产物 -->
+  <rect class="grp-cm" x="20" y="60" width="470" height="252"/>
+  <text class="gt" x="36" y="84">1. CMake 安装产物（cmake --install）</text>
+  <text class="gsub" x="36" y="102">仅安装 InferRT 自身头文件、导入库、共享库与 CMake 包配置</text>
+
+  <rect class="item" x="36" y="116" width="212" height="54"/>
+  <text class="code-b" x="48" y="137">include/inferrt/&lt;comp&gt;/</text>
+  <text class="desc" x="48" y="157">全部组件公共头 + Export/Version</text>
+
+  <rect class="item" x="262" y="116" width="212" height="54"/>
+  <text class="code-b" x="274" y="137">lib/inferrt_*.lib</text>
+  <text class="desc" x="274" y="157">9 个组件导入库（不含 3rdparty）</text>
+
+  <rect class="item" x="36" y="182" width="212" height="54"/>
+  <text class="code-b" x="48" y="203">lib/cmake/InferRT/</text>
+  <text class="desc" x="48" y="223">Config + 按组件 Targets.cmake</text>
+
+  <rect class="item" x="262" y="182" width="212" height="54"/>
+  <text class="code-b" x="274" y="203">share/licenses/</text>
+  <text class="desc" x="274" y="223">随包第三方组件许可（miniz）</text>
+
+  <rect class="item" x="36" y="248" width="438" height="50"/>
+  <text class="code-b" x="48" y="269">bin/inferrt_*.dll &amp; inferrt_sample_*.exe</text>
+  <text class="desc" x="48" y="288">按启用开关安装的组件共享库与示例程序（可整目录重定位）</text>
+
+  <!-- 右上：运行库部署 -->
+  <rect class="grp-rt" x="510" y="60" width="470" height="156"/>
+  <text class="gt" x="526" y="84">2. 运行库部署（package_runtime_dlls.py --strict）</text>
+  <text class="gsub" x="526" y="102">按 dependencies.json 与构建开关显式收集到 bin/，CMake 绝不隐式拷贝</text>
+
+  <rect class="item" x="526" y="116" width="212" height="84"/>
+  <text class="code-g" x="538" y="138">bin/inferrt_*_py*.pyd</text>
+  <text class="desc" x="538" y="160">按 PYTHON_MODULE_EXTENSION</text>
+  <text class="desc" x="538" y="179">精确过滤 ABI 匹配的扩展模块</text>
+
+  <rect class="item" x="752" y="116" width="212" height="84"/>
+  <text class="code-g" x="764" y="138">bin/ 第三方运行库</text>
+  <text class="desc" x="764" y="160">OpenCV / CUDA / TensorRT</text>
+  <text class="desc" x="764" y="179">Faiss + MKL / 可选 ORT &amp; OV</text>
+
+  <!-- 右下：离线说明手册 -->
+  <rect class="grp-doc" x="510" y="228" width="470" height="84"/>
+  <text class="gt" x="526" y="252">3. 离线说明手册（tools/build_docs.py）</text>
+  <text class="code-o" x="526" y="274">doc/index.html | doc/search.html | doc/doc_manifest.json</text>
+  <text class="desc" x="526" y="295">绑定安装树公共头 SHA-256 摘要，凭 .documentation-output 哨兵原子切换</text>
+</svg>

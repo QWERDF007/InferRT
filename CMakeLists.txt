@@ -117,5 +117,31 @@ endif()
 
 include(ConfigCMakePackage)
 
+set(INFERRT_DOCS_PYTHON "" CACHE FILEPATH "Python with Sphinx installed")
+if(${PROJECT_NAME_UPPER}_BUILD_DOCS)
+    set(_inferrt_docs_contract "${CMAKE_CURRENT_SOURCE_DIR}/config/doc_contract.json")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_inferrt_docs_contract}")
+    file(READ "${_inferrt_docs_contract}" _inferrt_docs_json)
+    string(JSON _inferrt_doc_dir_name GET "${_inferrt_docs_json}" doc_dir_name)
+    find_program(_inferrt_docs_driver NAMES python python3 REQUIRED)
+    set(_inferrt_docs_args)
+    if(INFERRT_DOCS_PYTHON)
+        list(APPEND _inferrt_docs_args --python "${INFERRT_DOCS_PYTHON}")
+    endif()
+    add_custom_target(inferrt_docs ALL
+        COMMAND "${_inferrt_docs_driver}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_docs.py"
+            --output "${CMAKE_CURRENT_BINARY_DIR}/${_inferrt_doc_dir_name}"
+            ${_inferrt_docs_args}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMENT "Building InferRT offline HTML documentation"
+        VERBATIM
+    )
+    unset(_inferrt_docs_contract)
+    unset(_inferrt_docs_json)
+    unset(_inferrt_doc_dir_name)
+    unset(_inferrt_docs_driver)
+    unset(_inferrt_docs_args)
+endif()
+
 message(STATUS "")
 include(PrintConfig)

@@ -1,6 +1,6 @@
 # InferRT Engine 实现索引
 
-`engine` 是 InferRT 的部署编排模块，负责请求接入、流水线调度、批处理、执行槽资源和结果交付。公共接口、实施目标与验收条件分别以源码和 [`sol_plan.md`](../../sol_plan.md) 为准；本文只维护入口索引，不复制实现细节。
+`engine` 是 InferRT 的部署编排模块，负责请求接入、流水线调度、批处理、执行槽资源和结果交付。公共接口、构建验证与验收状态分别以源码和 [`docs/README.md`](../../docs/README.md)、[`WORKLOG.md`](../../WORKLOG.md) 为准；本文只维护入口索引，不复制实现细节。
 
 ## 公共接口
 
@@ -33,6 +33,6 @@
 - Engine 单元和集成测试：[`../../tests/engine`](../../tests/engine)
 - Engine 样例：[`../../samples/engine`](../../samples/engine)
 - Engine benchmark：[`../../benchmark/engine`](../../benchmark/engine)
-- 当前 Windows Release 验收报告：[`../../sol_review_18.md`](../../sol_review_18.md)
+- 当前验收记录与工作日志：[`../../WORKLOG.md`](../../WORKLOG.md)
 
 修改 engine 时，先更新对应公共接口或私有实现，再在同一 seam 增加行为测试；不在本文维护第二套生命周期、线程模型或资源不变量。

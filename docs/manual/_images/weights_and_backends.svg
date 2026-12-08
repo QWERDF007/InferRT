@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 302" width="100%" height="auto" role="img" aria-label="多格式权重加载、GraphBuilder 建图与原子运行时替换">
+  <defs>
+    <marker id="wbArrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#009688"/>
+    </marker>
+    <style>
+      .bg { fill: #F8FAFC; stroke: #CBD5E1; stroke-width: 1; rx: 12px; }
+      .h1 { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 15px; font-weight: 700; fill: #0F172A; }
+      .sub { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11.5px; fill: #475569; }
+      .box { fill: #FFFFFF; stroke: #009688; stroke-width: 1.5; rx: 8px; }
+      .box-g { fill: #F0FDF4; stroke: #15803D; stroke-width: 1.5; rx: 8px; }
+      .box-o { fill: #FFFBEB; stroke: #B45309; stroke-width: 1.5; rx: 8px; }
+      .t { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 12.8px; font-weight: 700; fill: #0F172A; }
+      .c { font-family: ui-monospace, Consolas, monospace; font-size: 10.8px; fill: #00796B; }
+      .d { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; font-size: 11px; fill: #334155; }
+      .arr { stroke: #009688; stroke-width: 1.6; fill: none; marker-end: url(#wbArrow); }
+    </style>
+  </defs>
+  <rect class="bg" x="1" y="1" width="998" height="300"/>
+  <text class="h1" x="20" y="28">权重直载、可移植 GraphBuilder 多后端建图与强异常安全事务</text>
+  <text class="sub" x="20" y="46">先构建临时 IBackendRuntime 并验证，通过后再原子提交替换 active_runtime_，保证失败时旧状态无损</text>
+
+  <!-- 1. 权重输入 -->
+  <rect class="box" x="20" y="60" width="212" height="224"/>
+  <text class="t" x="34" y="84">1. 权重与外部图输入</text>
+  <text class="c" x="34" y="108">.wts (十六进制文本)</text>
+  <text class="c" x="34" y="128">.safetensors (单文件)</text>
+  <text class="c" x="34" y="148">.pt / .pth (ZIP / Legacy)</text>
+  <text class="d" x="34" y="170">TorchPickle 仅读纯张量字典</text>
+  <text class="d" x="34" y="188">拒绝执行 pickle 对象调用</text>
+  <text class="c" x="34" y="218">.onnx / .engine / .xml</text>
+  <text class="d" x="34" y="238">外部图走 ONNXModel / IR</text>
+  <text class="d" x="34" y="256">校验 .manifest.json 防混用</text>
+
+  <path class="arr" d="M 232 172 L 256 172"/>
+
+  <!-- 2. IModelImpl + GraphBuilder -->
+  <rect class="box" x="260" y="60" width="246" height="224"/>
+  <text class="t" x="274" y="84">2. IModelImpl &amp; GraphBuilder</text>
+  <text class="d" x="274" y="108">normalizeModelConfig() 补齐形状</text>
+  <text class="d" x="274" y="128">normalizeWeights() 适配 HF 布局</text>
+  <text class="c" x="274" y="156">TensorRT 原生路径 (FP32/FP16)</text>
+  <text class="d" x="274" y="174">直建 INetworkDefinition 编译引擎</text>
+  <text class="c" x="274" y="202">可移植图 (DINO/LingBot/RFDETR)</text>
+  <text class="d" x="274" y="220">OnnxGraph 内存序列化标准 ONNX</text>
+  <text class="d" x="274" y="238">转交 ORT / OpenVINO 编译执行</text>
+  <text class="d" x="274" y="258">LoadedWeights 保活至编译完成</text>
+
+  <path class="arr" d="M 506 122 L 530 122"/>
+
+  <!-- 3. 临时 IBackendRuntime -> 缓存与原子提交 -->
+  <rect class="box-g" x="534" y="60" width="224" height="122"/>
+  <text class="t" x="548" y="84">3. 临时 IBackendRuntime</text>
+  <text class="c" x="548" y="108">tensorrt:0 (GPU 默认)</text>
+  <text class="c" x="548" y="128">onnxruntime:cpu | 0</text>
+  <text class="c" x="548" y="148">openvino:cpu | 0</text>
+  <text class="d" x="548" y="168">多输入按名称严格校验</text>
+
+  <path class="arr" d="M 646 182 L 646 202"/>
+
+  <rect class="box-o" x="534" y="206" width="224" height="78"/>
+  <text class="t" x="548" y="229">缓存落盘与原子提交</text>
+  <text class="d" x="548" y="250">成功：原子替换 active_runtime_</text>
+  <text class="d" x="548" y="268">失败：丢弃临时体，旧状态无损</text>
+
+  <path class="arr" d="M 758 245 L 782 245"/>
+
+  <!-- 4. 公共执行接口 -->
+  <rect class="box" x="786" y="60" width="194" height="224"/>
+  <text class="t" x="800" y="84">4. 公共执行接口</text>
+  <text class="c" x="800" y="110">infer(inputs, outputs)</text>
+  <text class="d" x="800" y="128">单图 / 批次同步推理</text>
+  <text class="c" x="800" y="156">forwardFeatures(bufs)</text>
+  <text class="d" x="800" y="174">按 featureOnly 输出中间层</text>
+  <text class="c" x="800" y="202">execute(BufferView[])</text>
+  <text class="c" x="800" y="220">createSession()</text>
+  <text class="d" x="800" y="246">向 Engine / Python 暴露</text>
+  <text class="d" x="800" y="264">零后端头文件依赖</text>
+</svg>
