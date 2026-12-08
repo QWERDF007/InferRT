@@ -6,9 +6,10 @@
 .gitignore[FG4T]: F:配置 Git 忽略规则，排除构建产物、模型权重、引擎缓存、日志与临时目录 | R:- | A:- | S:-
 .gitmodules[FV5T]: F:登记测试、基准、CLI、Python 绑定与 CPU 信息七个第三方 Git 子模块的地址和检出位置 | R:code:3rdparty/CMakeLists.txt | A:- | S:-
 AGENTS.md[SG7S]: F:定义 InferRT 开发原则、TDD/文档/WORKLOG 规范与 AOCI 认知治理协议区块 | R:code:WORKLOG.md | A:- | S:要求先看代码确认方案再开发，Windows 下 python 需提权避免 0xc0000022
-CMakeLists.txt[FV9S]: F:统一定义 InferRT 的项目版本与构建能力，按需发现依赖并组织模块、安装导出、测试、样例和基准 | R:code:src/CMakeLists.txt,code:CMakePresets.json,code:cmake/ConfigInstallPrefix.cmake,code:cmake/ConfigCMakePackage.cmake | A:InferRT,INFERRT_ENABLE_OPENCV,INFERRT_ENABLE_CUDA,INFERRT_BUILD_TENSORRT,INFERRT_BUILD_SEARCH | S:项目版本同时驱动运行时版本接口、默认安装前缀和包版本；CPU vision 不要求 CUDA，只有启用 search 才发现 Faiss
+CMakeLists.txt[FV9S]: F:统一定义 InferRT 项目版本与构建能力，按需发现依赖并组织模块、安装导出、测试、样例、基准与离线文档目标 | R:code:src/CMakeLists.txt,code:CMakePresets.json,code:cmake/ConfigInstallPrefix.cmake,code:cmake/ConfigCMakePackage.cmake,code:config/doc_contract.json | A:InferRT,INFERRT_ENABLE_OPENCV,INFERRT_ENABLE_CUDA,INFERRT_BUILD_TENSORRT,INFERRT_BUILD_SEARCH,inferrt_docs | S:项目版本同步驱动运行时版本、默认安装前缀与包版本；CPU vision 不要求 CUDA；开启 BUILD_DOCS 时读取 doc_contract.json 并按 INFERRT_DOCS_PYTHON 驱动 build_docs.py
 CMakePresets.json[FV7S]: F:为 core-only、cpu-vision、cuda、full 定义配套配置和 Release 构建预设 | R:code:CMakeLists.txt,code:src/CMakeLists.txt | A:core-only,cpu-vision,cuda,full | S:cpu-vision 构建 OpenCV 视觉及示例基准，同时关闭 CUDA、TensorRT、Faiss 检索和 Python
 LICENSE[SM3M]: F:项目 Apache License 2.0 开源许可证全文 | R:- | A:- | S:-
+README.md[SG5T]: F:提供 InferRT 项目概览、CMake 预设构建部署验证命令以及工程与手册总索引导航 | R:code:docs/README.md,code:CMakePresets.json,code:tools/README.md,code:WORKLOG.md | A:- | S:不复述实现与部署脚本细节，工程唯一真相索引收口至 docs/README.md
 WORKLOG.md[SG6L]: F:记录任务交付证据、遗留事项和需要用户决定的问题 | R:code:AGENTS.md | A:- | S:真实日志置于固定示例之后并倒序排列，未验证事项不得记为完成
 
 ===/<repository>/.codex/===
@@ -93,12 +94,8 @@ VersionDef.h.in[CV6S]: F:InferRT 版本宏与 API 版本条件编译头文件模
 VersionUtils.h.in[CV3T]: F:内部版本辅助头文件模板，注入仓库 Git commit 与分支宏 | R:code:cmake/ConfigVersion.cmake | A:@LIBPREFIX@_COMMIT,@LIBPREFIX@_BRANCH | S:仅供内部使用，ConfigVersion.cmake未将其安装到dev头文件目录
 
 ===/<repository>/docs/===
-InferRT系统架构图.html[SG5L]: F:展示历史版本的交互式组件图，按基础契约、推理与特征检索浏览源码 | R:code:docs/InferRT系统架构图.json | A:- | S:快照与其源码链接绑定同一提交；当前组件依赖查组件构建定义
-InferRT系统架构图.json[SG6M]: F:定义历史架构图的视图、组件、布局和连接，以及展示文件与源码引用的版本 | R:code:docs/InferRT系统架构图.html,code:docs/项目架构图谱.md | A:foundation,inference,features | S:源码锚点绑定快照提交；不能仅以当前工作树的行号替换
-公共接口与消费者.md[SG7T]: F:索引安装导出清单、SDK 公共契约、组件消费者、验证入口与迁移决策 | R:code:cmake/ConfigCMakePackage.cmake,code:cmake/InferRTConfig.cmake.in,code:tests/packaging/verify_relocation.cmake | A:- | S:审查既有公共入口须核实安装树和真实下游，不能仅根据主仓调用情况判断
-分析.md[SG6M]: F:串联组件边界、推理与检索数据流、下游安装和测试入口，说明各类证据能回答的问题 | R:code:docs/公共接口与消费者.md,code:src/features/DinoRegionSearchFlow.md,code:tools/evaluate_region_search.py,code:.github/workflows/ci.yml | A:- | S:GPU 数值对照不能验证检索生产阈值；缺少完整标注或可判定负例时不能由召回率推算误报率
-项目总览.md[SG6T]: F:按任务索引 SDK 组件、权重建图、独立 ROI 图库和质量验收入口 | R:code:samples/search/roi_patch_eval/README.md,code:src/model/priv/GraphBuilder.hpp | A:- | S:模型推理数值与 ROI 检索质量分别验收
-项目架构图谱.md[SG6M]: F:通过组件依赖图、调度时序与张量类图导航 InferRT 核心架构 | R:code:cmake/InferRTConfig.cmake.in,code:src/engine/InferenceEngine.cpp,code:docs/项目总览.md | A:- | S:组件图描述职责与调用关系；安装时实际可发现的组件以配置模板为准
+README.md[SG7T]: F:作为 InferRT 工程文档唯一真相索引，串联门禁、任务入口、十个组件、构建打包、离线手册、样例与契约文件 | R:code:WORKLOG.md,code:AGENTS.md,code:tools/quality_gates.py,code:docs/manual/index.md | A:- | S:只保留指针表与边界引用，严禁复述源码或构建脚本实现逻辑
+requirements.txt[FS5T]: F:锁定离线 SDK HTML 手册构建所需的 Sphinx、myst-parser、furo 与 jieba 精确版本 | R:code:docs/manual/conf.py,code:tools/docs_runtime.py | A:Sphinx,myst-parser,furo,jieba | S:resolve_docs_python 通过导入四项依赖探测可用的文档 Python 解释器
 
 ===/<repository>/samples/===
 CMakeLists.txt[FV5T]: F:提供示例共享工具并按 OpenCV、CUDA、TensorRT 和检索开关选择示例目录 | R:code:samples/features/CMakeLists.txt,code:samples/search/CMakeLists.txt,code:samples/vision/CMakeLists.txt | A:inferrt_sample_common | S:CPU 视觉示例与 CUDA 独立；Faiss 示例只在启用 search 时加入
@@ -151,7 +148,6 @@ SampleFeatureExtract.cpp[EA5L]: F:在指定后端导出输入及选定的中间�
 CMakeLists.txt[FV4T]: F:编排 classification、detection、onnx、sam 与 segmentation 五个模型示例子目录 | R:code:samples/CMakeLists.txt | A:- | S:-
 CocoLabels.hpp[CA5T]: F:为检测与实例分割示例把标签文件映射为可按模型输出类别 ID 查询的名称表 | R:code:samples/common/SampleSupport.hpp,code:samples/model/detection/SampleDetection.cpp,code:samples/model/segmentation/SampleSegmentation.cpp | A:readDetectionLabels | S:仅官方 COCO ID 模式且标签恰有 80 项才扩为 91 个槽；空槽保留 class_ID，其他标签按原顺序返回
 README.md[SA5S]: F:汇总 model 目录下各推理示例及 Python 权重/ONNX 转换入口、特征提取 API 与后端差异 | R:code:samples/model/classification/README.md,code:samples/model/detection/README.md,code:samples/model/onnx/README.md,code:samples/model/python/README.md | A:- | S:SAM3 已注册但原生主干显式返回 ERROR_NOT_IMPLEMENTED；ONNX/OpenVINO 不可动态选取隐藏特征张量
-README.md.orig[SZ2S]: F:samples/model/README.md 的历史备份副本（包含旧版 GPU 预处理未实现描述） | R:code:samples/model/README.md | A:- | S:旧合并残留备份文件，非当前有效说明
 
 ===/<repository>/samples/model/classification/===
 CMakeLists.txt[FV4T]: F:定义 inferrt_sample_classification 目标并链接 core、model、util 与 opencv_imgcodecs | R:code:samples/model/classification/SampleClassification.cpp | A:classification | S:-
@@ -289,7 +285,7 @@ CMakeLists.txt[FV6T]: F:组装 engine 共享库，将 JSON、TensorRT 与 CVCUDA
 EngineConfig.cpp[FC8M]: F:从 JSON 加载引擎模型、预处理、动态批次与调度设置，检查运行配置约束 | R:code:src/engine/include/inferrt/engine/EngineConfig.hpp,code:src/internal/JsonHelpers.hpp | A:EngineConfig::load,EngineConfig::validate | S:相对引擎路径按配置目录解析；批次未给 opt 或 max 时分别取前一档值
 InferenceEngine.cpp[AB9L]: F:推理引擎顶层门面与生命周期实现，编排 RuntimePlan、Slot、TicketPool、Scheduler、StageWorkers 与故障/指标采集 | R:code:src/engine/include/inferrt/engine/InferenceEngine.hpp,code:src/engine/priv/EngineScheduler.hpp,code:src/engine/priv/EngineSlotExecutor.hpp,code:src/engine/priv/EngineStageWorkers.hpp,code:src/engine/priv/EngineTicketPool.hpp | A:InferenceEngine,RequestHandle,InferenceEngine::start,InferenceEngine::submit,InferenceEngine::infer,InferenceEngine::shutdown | S:析构自动调用 shutdown；支持通过 EngineTestOptions 在 RuntimePlan/Slot/Worker 等节点注入启动故障测试
 Pipeline.cpp[DR8L]: F:实现算子注册表冻结、张量内存类型与阶段顺序验证、DAG 拓扑排序及算子实例化校验 | R:code:src/engine/include/inferrt/engine/Pipeline.hpp | A:OperatorRegistry,PipelinePlan,PipelinePlan::createOperators | S:DAG 节点只允许沿 PipelineStage 单向递增且无环；model.* 仅限后处理节点访问，result.* 仅限 CPU 后处理访问
-design.md[SA5T]: F:维护 InferRT engine 模块的公共接口、私有实现与验证测试入口索引 | R:code:src/engine/InferenceEngine.cpp,code:src/engine/include/inferrt/engine/InferenceEngine.hpp | A:- | S:-
+design.md[SA5T]: F:维护 InferRT engine 模块的公共接口、私有实现与验证测试及任务账本入口索引 | R:code:src/engine/InferenceEngine.cpp,code:src/engine/include/inferrt/engine/InferenceEngine.hpp,code:docs/README.md,code:WORKLOG.md | A:- | S:-
 
 ===/<repository>/src/engine/include/inferrt/engine/===
 BuiltinOperators.hpp[DH6T]: F:声明内置流水线算子的选项结构体与统一注册入口 registerBuiltinOperators | R:code:src/engine/BuiltinOperators.cpp,code:src/engine/include/inferrt/engine/Pipeline.hpp | A:registerBuiltinOperators,CpuImageToTensorOptions,ResizeOptions,NormalizeOptions,LetterBoxOptions,CenterCropOptions | S:-
@@ -333,8 +329,8 @@ FeatureConfig.cpp[CA7M]: F:实现特征配置处理、图库路径收集与规�
 ImageCluster.cpp[EA5T]: F:ImageCluster 公共 API 的 PIMPL 转发实现 | R:code:src/features/include/inferrt/features/ImageCluster.hpp,code:src/features/priv/ImageClusterImpl.hpp | A:ImageCluster | S:move-only类型，所有聚类逻辑与HDBSCAN调度委托给ImageCluster::Impl
 ImageFeatureEncoder.cpp[LA6T]: F:通过特征提取器实现整图编码门面，交付单张或批量特征及模型输入信息 | R:code:src/features/priv/ImageFeatureExtractor.hpp,code:src/features/include/inferrt/features/ImageFeatureEncoder.hpp | A:ImageFeatureEncoder,ImageFeatureEncoder::extract,ImageFeatureEncoder::extractBatch | S:-
 RoiCluster.cpp[EA5T]: F:RoiCluster 公共 API 的 PIMPL 转发实现 | R:code:src/features/include/inferrt/features/RoiCluster.hpp,code:src/features/priv/RoiClusterImpl.hpp | A:RoiCluster | S:move-only类型，将ROI特征提取与HDBSCAN聚类委托给RoiCluster::Impl
-RoiClusterFlow.md[SA4T]: F:索引 ROI 向量聚类及显存 patch 库两种输入路径 | R:code:src/features/include/inferrt/features/RoiCluster.hpp,code:samples/search/roi_patch_eval/README.md | A:- | S:-
-RoiFeatureEncoder.cpp[KA8M]: F:按图像归集 ROI，准备视图、掩码与权重，批量推理后融合每个区域的特征行 | R:code:src/features/priv/ImageFeatureExtractor.hpp,code:src/features/priv/RoiEmbeddingCore.hpp,code:src/features/include/inferrt/features/RoiFeatureEncoder.hpp | A:RoiFeatureEncoder,RoiFeatureEncoder::extract,RoiFeatureEncoder::extractTo,RoiFeatureEncoder::workStats | S:流式输出携带原始下标；汇总接口据下标恢复输入顺序
+RoiClusterFlow.md[SA4T]: F:索引 CropMaskedMean ROI 向量聚类及显存 patch 库两种输入路径 | R:code:src/features/include/inferrt/features/RoiCluster.hpp,code:samples/search/roi_patch_eval/README.md | A:- | S:-
+RoiFeatureEncoder.cpp[KA8M]: F:按图像归集 ROI，通过原图裁剪、光栅化掩膜与权重批量推理后融合每个区域的 L2 归一化语义特征行 | R:code:src/features/priv/ImageFeatureExtractor.hpp,code:src/features/priv/RoiEmbeddingCore.hpp,code:src/features/include/inferrt/features/RoiFeatureEncoder.hpp | A:RoiFeatureEncoder,RoiFeatureEncoder::extract,RoiFeatureEncoder::extractTo,RoiFeatureEncoder::workStats | S:仅保留 CropMaskedMean 语义模式且要求 L2 归一化；流式输出携带原始下标
 SAMImagePredictor.cpp[DA7L]: F:SAM 单图分割预测器实现，封装 5 输入契约校验、几何一致预处理、推理与连通域清理/掩膜还原 | R:code:src/features/include/inferrt/features/SAMImagePredictor.hpp,code:src/features/priv/ModelShapeAdapter.hpp,code:src/model/include/inferrt/model/IModelConfig.hpp | A:SAMImagePredictor,SAMImagePredictor::load,SAMImagePredictor::predict,SAMImagePredictor::postprocessMasks | S:强约束5输入[image,point_coords,point_labels,mask_input,has_mask_input]与方形image；非TRT用onnx+HOST推理；Single拒3通道输出
 
 ===/<repository>/src/features/include/inferrt/features/===
@@ -344,11 +340,11 @@ ImageCluster.h[EA3T]: F:图像聚类功能的 C 风格扩展名公共聚合头�
 ImageCluster.hpp[LA7S]: F:公开整图聚类参数、阶段进度与分配结果，复用特征提取配置并组合 HDBSCAN | R:code:src/features/include/inferrt/features/FeatureConfig.hpp,code:src/ops/include/inferrt/ops/HDBSCAN.hpp | A:ImageCluster,ImageClusterConfig,ImageClusterItem,ImageClusterResult | S:聚类可在不构建整图检索索引的情况下运行
 ImageFeatureEncoder.hpp[LA7T]: F:公开不依赖索引的整图特征编码器及输入大小、特征维数与最大批量查询接口 | R:code:src/features/ImageFeatureEncoder.cpp,code:src/features/include/inferrt/features/FeatureConfig.hpp | A:ImageFeatureEncoder,extract,extractBatch | S:批量调用支持路径连续区间或指定下标，每张图对应一行特征
 RoiCluster.h[LA6T]: F:ROI 聚类公共聚合头文件，转导 RoiCluster.hpp | R:code:src/features/include/inferrt/features/RoiCluster.hpp | A:- | S:-
-RoiCluster.hpp[LA8S]: F:声明 ROI 语义特征聚类公共 API、配置与结果结构 RoiCluster | R:code:src/features/RoiCluster.cpp,code:src/features/include/inferrt/features/RoiFeature.hpp,code:src/ops/include/inferrt/ops/HDBSCAN.hpp | A:RoiCluster,RoiClusterConfig,RoiClusterResult,RoiClusterStage | S:默认逐 ROI 裁剪重编码且同图只解码一次，HDBSCAN 默认欧氏距离 Brute 路径
+RoiCluster.hpp[LA8S]: F:声明基于 CropMaskedMean 与 HDBSCAN 的 ROI 语义特征聚类公共 API、配置与结果结构 | R:code:src/features/RoiCluster.cpp,code:src/features/include/inferrt/features/RoiFeature.hpp,code:src/ops/include/inferrt/ops/HDBSCAN.hpp | A:RoiCluster,RoiClusterConfig,RoiClusterResult,RoiClusterStage | S:默认逐 ROI 裁剪重编码且同图只解码一次，HDBSCAN 默认欧氏距离 Brute 路径
 RoiFeature.h[LA6T]: F:ROI 特征共用类型公共聚合头文件，转导 RoiFeature.hpp | R:code:src/features/include/inferrt/features/RoiFeature.hpp | A:- | S:-
-RoiFeature.hpp[DA7T]: F:定义区域坐标、多边形输入、特征提取模式、资源计数和 ROI 模型配置 | R:code:src/features/include/inferrt/features/FeatureConfig.hpp | A:RoiFeatureItem,RoiFeatureBox,RoiFeaturePoint,RoiFeatureConfig,RoiFeatureMode,RoiFeatureWorkStats | S:非空多边形描述目标轮廓，矩形用于无轮廓区域；逐图 PCA 仅适用旧 ROIAlign 模式
+RoiFeature.hpp[DA7T]: F:定义区域坐标、多边形输入、资源计数和 CropMaskedMean ROI 语义特征模型配置 | R:code:src/features/include/inferrt/features/FeatureConfig.hpp | A:RoiFeatureItem,RoiFeatureBox,RoiFeaturePoint,RoiFeatureConfig,RoiFeatureWorkStats | S:非空多边形优先作为权威几何；已移除 LegacyRoiAlign 与逐图 PCA 配置
 RoiFeatureEncoder.hpp[LA7T]: F:公开 ROI 编码器的单条、有序矩阵、分批消费与工作量查询接口 | R:code:src/features/RoiFeatureEncoder.cpp,code:src/features/include/inferrt/features/RoiFeature.hpp | A:RoiFeatureEncoder,BatchConsumer,extract,extractTo,workStats | S:回调中的行不保证输入顺序，调用方用关联的原始下标识别 ROI
-RoiPatchLibrary.hpp[LA8T]: F:公开显存 ROI 图库追加、按样本排名搜索、聚类及独立索引保存加载接口 | R:code:src/features/priv/patch/RoiPatchLibrary.cpp | A:RoiPatchLibrary,RoiPatchHit,saveIndex,loadIndex,search,cluster | S:索引须与同一引擎匹配；同分按入库顺序，聚类结果也按入库顺序而非业务 ID 排列
+RoiPatchLibrary.hpp[LA8T]: F:公开显存 ROI 图库与权重构建配置，提供追加、排名搜索、聚类及独立索引保存加载接口 | R:code:src/features/priv/patch/RoiPatchLibrary.cpp,code:src/model/include/inferrt/model/IModelConfig.hpp | A:RoiPatchLibrary,RoiPatchConfig,saveIndex,loadIndex,search,cluster | S:索引须与同一引擎匹配；支持直接传入 .engine 或权重文件自动建缓存；同分与聚类均按入库顺序排列
 SAMImagePredictor.h[LA6T]: F:SAM 单图预测公共聚合头文件，转导 SAMImagePredictor.hpp | R:code:src/features/include/inferrt/features/SAMImagePredictor.hpp | A:- | S:-
 SAMImagePredictor.hpp[LA8M]: F:声明 SAM/SAM2 单图 prompt 分割预测器 SAMImagePredictor 及几何后处理接口 | R:code:src/features/SAMImagePredictor.cpp,code:src/model/include/inferrt/model/IModelConfig.hpp | A:SAMImagePredictor,SAMImagePredictorConfig,SAMImagePrompt,SAMImagePrediction,SAMImagePredictOptions | S:默认 StretchSquare 适配 SAM2，SAM v1 须显式设 ResizeLongestSide；默认输出 single-mask token
 
@@ -357,10 +353,8 @@ ImageClusterImpl.cpp[DA7L]: F:组织整图批特征抽取、可选局部 PCA 与
 ImageClusterImpl.hpp[DA6T]: F:声明 ImageCluster::Impl PIMPL 私有类 | R:code:src/features/include/inferrt/features/ImageCluster.hpp,code:src/features/priv/ImageClusterImpl.cpp | A:ImageCluster::Impl | S:-
 ImageFeatureExtractor.cpp[KA8L]: F:根据权重或图加载骨干，批量预处理并产生向量或保留布局的特征张量 | R:code:src/features/priv/ImageFeatureExtractor.hpp,code:src/model/include/inferrt/model/ModelFactory.hpp | A:ImageFeatureExtractor | S:空间池化必须保留特征布局，不能使用归一化后的整图向量代替
 ImageFeatureExtractor.hpp[KA7S]: F:声明共享模型提取器，提供按路径、下标或预处理输入批量抽取特征的内部接口 | R:code:src/features/priv/ImageFeatureExtractor.cpp,code:src/features/include/inferrt/features/FeatureConfig.hpp | A:ImageFeatureExtractor,FeatureTensorBatch | S:批数据同时保留特征张量尺寸和图像信息，区域抽取依赖这些坐标依据
-LegacyRoiFeatureExtractor.cpp[KA6L]: F:为指定的 ROIAlign 模式准备空间特征，映射原图区域，经池化和可选 PCA 交付区域向量 | R:code:src/features/priv/LegacyRoiFeatureExtractor.hpp,code:src/features/priv/ImageFeatureExtractor.hpp | A:LegacyRoiFeatureExtractor | S:patch token 特征须先还原空间网格再进行 ROIAlign；只在调用方选择该模式时使用
-LegacyRoiFeatureExtractor.hpp[KA5T]: F:声明旧版 ROIAlign 特征抽取器稳定私有接口 | R:code:src/features/priv/LegacyRoiFeatureExtractor.cpp,code:src/features/include/inferrt/features/RoiFeature.hpp | A:LegacyRoiFeatureExtractor | S:-
 ModelShapeAdapter.hpp[CA5T]: F:提供 irt::Shape 与 TensorRT nvinfer1::Dims 互转、元素计数及 CSV 格式化内联工具 | R:code:src/core/include/inferrt/core/Tensor.hpp | A:toTensorRtDims,toCoreShape,tensorElementCount,tensorDimsToCsv | S:校验维度边界防止 int32/rank 溢出
-RoiClusterImpl.cpp[DA7S]: F:规范化 ROI 条目，经公共编码器提取特征矩阵，以 HDBSCAN 返回聚类标签和概率 | R:code:src/features/include/inferrt/features/RoiFeatureEncoder.hpp,code:src/ops/include/inferrt/ops/HDBSCAN.hpp | A:RoiCluster::Impl::cluster,RoiCluster::Impl::clusterFeatures | S:聚类对整批特征一次计算，无需 Faiss 索引
+RoiClusterImpl.cpp[DA7S]: F:规范化 ROI 条目，经语义编码器提取特征矩阵，以 HDBSCAN 返回聚类标签和概率 | R:code:src/features/include/inferrt/features/RoiFeatureEncoder.hpp,code:src/ops/include/inferrt/ops/HDBSCAN.hpp | A:RoiCluster::Impl::cluster,RoiCluster::Impl::clusterFeatures | S:聚类对整批特征一次计算，无需 Faiss 索引
 RoiClusterImpl.hpp[DA6T]: F:声明 RoiCluster::Impl PIMPL 私有类 | R:code:src/features/include/inferrt/features/RoiCluster.hpp,code:src/features/priv/RoiClusterImpl.cpp | A:RoiCluster::Impl | S:-
 RoiEmbeddingCore.hpp[KA8S]: F:规划 ROI 主视图与细节裁剪，栅格化轮廓，按 patch 权重池化并融合区域描述子 | R:code:src/features/RoiFeatureEncoder.cpp | A:planViews,rasterMask,patchWeights,pool,fuse,scatterRows | S:先将区域裁到原图再加上下文，防止图外目标变成背景裁剪；空象限复用全局特征，流式行按原下标写回
 
@@ -551,10 +545,13 @@ ModelRuntime.hpp[RD7S]: F:定义ModelRuntime后端枚举、计算设备与运行
 Utils.hpp[CC5T]: F:声明CUDA错误检查、张量维度格式化与ImageNet图像预处理工具 | R:code:src/model/Utils.cpp | A:checkCuda,setCudaDevice,readImagenetLabels,ImageNetUtil | S:-
 
 ===/<repository>/tools/===
-README.md[OV5S]: F:索引依赖清单与工具用法，说明开发链接、部署安装包运行库和核对发布测试证据 | R:code:tools/dependencies.json,code:tools/package_runtime_dlls.py,code:tests/tools/test_dll_dependency_closure.py | A:INFERRT_PE_BIN_DIR | S:运行库须显式部署；Windows 发布门禁指定实际安装包的 bin，不以构建树替代发布产物
+README.md[OV5S]: F:索引依赖清单与工具用法，说明开发链接、安装包运行库、测试证据核对以及离线文档构建校验命令 | R:code:tools/dependencies.json,code:tools/package_runtime_dlls.py,code:tests/tools/test_dll_dependency_closure.py,code:tools/build_docs.py | A:INFERRT_PE_BIN_DIR | S:运行库须显式部署；Windows 发布门禁指定安装包 bin；工具测试与 Sphinx 构建分属不同 Python 环境
+build_docs.py[XS8L]: F:从 CMake 与源码唯一真相源解析组件闭包、头清单、模型键值与样例，调度 Sphinx 生成并校验离线手册 | R:code:config/doc_contract.json,code:tools/docs_runtime.py,code:tools/docs_integrity.py,code:cmake/InferRTConfig.cmake.in | A:stage_manual,build_docs,verify_documentation_integrity,parse_component_closure,parse_registered_models,main | S:模型键提取前先剥离多行 #define 宏再用括号匹配解析类体；公共头按 SHA-256 绑定至 doc_manifest.json 供 check-only 对齐安装包
 dependencies.json[FV7M]: F:集中声明九组工具链与运行库的默认位置、平台文件模式及启用条件 | R:code:tools/dependency_utils.py,code:cmake/ConfigDependencyDefaults.cmake | A:- | S:OpenCV 跟随视觉能力开关，Faiss 与其 MKL 运行库仅在构建检索时启用
 dependency_utils.py[OV7L]: F:为链接及打包命令读取 JSON 清单、构建缓存与平台参数，解析依赖目录与匹配文件 | R:code:tools/dependencies.json,code:tools/link_dependencies.py,code:tools/package_runtime_dlls.py | A:load_dependencies,resolve_dependency_root,link_file,link_dir | S:识别真实目录与链接以避免误覆盖；平台、构建配置和条件开关共同决定文件集合
 dino_region_devkit.py[TA7L]: F:生成带几何真值的 DINO 开发夹具，调用 JSON 检索 CLI 标定阈值并测量真实图片探针 | R:code:tools/evaluate_region_search.py,code:samples/features/dino_region_search/SampleDinoRegionSearch.cpp | A:main | S:未穷尽标注的图库不作为负样本精度真值
+docs_integrity.py[XQ7M]: F:静态扫描离线手册站点中的 HTML 链接、锚点、CSS 引用、img srcset、禁止源产物与可见文本非法字符 | R:code:tools/build_docs.py | A:extract_css_references,parse_srcset_urls,verify_site_files | S:仅在 HTML 可见文本检查 U+00B7 与未展开 AUTO_ 标记以免误报 JS/CSS；严禁引用外网 CSS/script/srcset 资源
+docs_runtime.py[XS6S]: F:清洗干扰 PYTHON 环境变量、解析文档 Python 解释器并以 .documentation-output 哨兵执行原子发布与失败回滚 | R:code:tools/build_docs.py,code:docs/requirements.txt | A:sanitized_python_env,resolve_docs_python,compile_html,publish_html | S:启用 Sphinx -W --keep-going 零容忍警告并清除 .buildinfo；拒绝对无 .documentation-output 哨兵的非空目录执行覆盖
 evaluate_region_search.py[TA6S]: F:读取检索响应，对区域候选与标注执行匹配并计算召回、排名、负例与耗时指标 | R:code:tools/dino_region_devkit.py | A:evaluate,match_targets,iou,percentile | S:按指定 K 截取排名后才处理自身 ROI；只有穷尽标注的样本参与对应误报指标
 link_dependencies.py[OV6S]: F:为开发构建目录链接资源与按平台、配置匹配的第三方运行库 | R:code:tools/dependency_utils.py,code:tools/dependencies.json | A:link_assets,link_external_dependencies,main | S:开发链接和发布包复制由不同命令执行
 package_runtime_dlls.py[OV7M]: F:收集项目库、匹配 ABI 的 Python 扩展及打开功能所需的外部运行库并部署到安装目录 | R:code:tools/dependency_utils.py,code:tools/dependencies.json | A:project_runtime_files,dependency_files,copy_runtime_files,main | S:没有可用安装前缀时须显式指定目录，严格模式报告缺失运行库及冲突来源
@@ -621,7 +618,7 @@ CMakeLists.txt[FV4T]: F:注册整图与 ROI 的检索示例及两种 GPU 路径�
 LabelMe.hpp[IA5T]: F:按文件名顺序将 LabelMe 标注读取为带标签的 ROI 特征输入 | R:code:src/internal/JsonHelpers.hpp,code:src/features/include/inferrt/features/RoiFeature.hpp | A:LabelMeRoi,loadLabelMeRois | S:两个点作为矩形对角点，其余非退化轮廓保留多边形；读取的 ROI 顺序决定编号
 
 ===/<repository>/samples/search/benchmark_roi_search/===
-BenchmarkRoiSearch.cpp[TP6L]: F:比较真实 ROI 特征在 Faiss CPU 与 GPU 下的精确检索速度、召回和批量吞吐，并测量聚类与拷贝 | R:code:samples/search/LabelMe.hpp,code:samples/search/benchmark_roi_search/CMakeLists.txt | A:main | S:召回与得分差异以 CPU FP32 精确检索为基准
+BenchmarkRoiSearch.cpp[TP6L]: F:比较真实 CropMaskedMean ROI 特征在 Faiss CPU 与 GPU 下的精确检索速度、召回和批量吞吐，并测量聚类与拷贝 | R:code:samples/search/LabelMe.hpp,code:samples/search/benchmark_roi_search/CMakeLists.txt | A:main | S:召回与得分差异以 CPU FP32 精确检索为基准
 CMakeLists.txt[FV4T]: F:为 ROI 检索性能示例链接 search、模型及 CUDA 运行时，并取得本地构建的 Faiss 与 JSON 支持 | R:code:samples/search/benchmark_roi_search/BenchmarkRoiSearch.cpp,code:cmake/ConfigFaiss.cmake | A:benchmark_roi_search | S:-
 
 ===/<repository>/samples/search/image_search/===
@@ -631,8 +628,8 @@ SampleImageSearch.cpp[EA5M]: F:按命令行参数选择骨干与特征，构建�
 
 ===/<repository>/samples/search/roi_search/===
 CMakeLists.txt[FV3T]: F:为 LabelMe ROI 示例链接 search、model 与内部 JSON 头 | R:code:samples/search/roi_search/SampleRoiSearch.cpp | A:roi_search | S:-
-README.md[SA4T]: F:说明 LabelMe ROI 检索示例的文件布局、运行参数与分阶段性能测量 | R:code:samples/search/roi_search/SampleRoiSearch.cpp | A:- | S:比较建库时间时应显式重建索引并保持数据和模型相同
-SampleRoiSearch.cpp[EA5M]: F:读取带标签的 ROI，按指定模型构建或加载特征索引，选择一条 ROI 检索并报告结果 | R:code:samples/search/LabelMe.hpp,code:src/search/include/inferrt/search/RoiSearch.hpp | A:main | S:默认骨干为 dinov3_vits16，提取 x_norm_patchtokens
+README.md[SA4T]: F:说明 LabelMe CropMaskedMean ROI 检索示例的文件布局、运行参数与分阶段性能测量 | R:code:samples/search/roi_search/SampleRoiSearch.cpp | A:- | S:比较建库时间时应显式重建索引并保持数据和模型相同
+SampleRoiSearch.cpp[EA5M]: F:读取带标签的 ROI，按 CropMaskedMean 与指定模型构建或加载 Faiss 特征索引，选择一条 ROI 检索并报告结果 | R:code:samples/search/LabelMe.hpp,code:src/search/include/inferrt/search/RoiSearch.hpp | A:main | S:默认骨干为 dinov3_vits16，提取 x_norm_patchtokens
 
 ===/<repository>/samples/vision/===
 CMakeLists.txt[FV3T]: F:注册 CPU 视觉的形状模板匹配示例 | R:code:samples/vision/shape_template_matching/CMakeLists.txt | A:- | S:-
@@ -652,13 +649,13 @@ CMakeLists.txt[FV7T]: F:构建 search 共享库，向调用方传递 core、util
 ImageSearch.cpp[EA6S]: F:实现整图检索公共门面，转交建库、装载与查询，并复用 features 的图库文件操作 | R:code:src/search/priv/ImageSearchImpl.hpp,code:src/features/include/inferrt/features/FeatureConfig.hpp | A:ImageSearch,ImageSearch::buildOrLoad,ImageSearch::search | S:既支持图库目录也支持带显式 ID 的图像集合
 ImageSearchFLow.md[SA5S]: F:说明整图特征提取、索引构建或复用和查询流程，以及 RAM 与磁盘索引旁路文件 | R:code:src/search/priv/ImageSearchImpl.cpp,code:src/search/priv/ImageSearchFaissIndex.cpp | A:- | S:磁盘倒排列表仅用于 CPU Faiss；GPU 使用内存索引
 RoiSearch.cpp[EA6T]: F:公开 ROI 索引构建与装载、区域查询、按 ID 检索与复用上一查询向量的操作 | R:code:src/search/priv/RoiSearchImpl.hpp | A:RoiSearch,RoiSearch::search,RoiSearch::searchByRoiId,RoiSearch::repeatSearch | S:-
-RoiSearchFlow.md[SA5T]: F:指引使用持久化 Faiss 或已解码帧的 GPU patch 库进行 ROI 搜索 | R:code:src/search/priv/RoiSearchImpl.cpp,code:samples/search/roi_patch_eval/README.md | A:- | S:复用上一查询向量的功能属于 Faiss 路径
+RoiSearchFlow.md[SA5T]: F:指引使用 CropMaskedMean 持久化 Faiss 或已解码帧的 GPU patch 库进行 ROI 搜索 | R:code:src/search/priv/RoiSearchImpl.cpp,code:samples/search/roi_patch_eval/README.md | A:- | S:复用上一查询向量的功能属于 Faiss 路径
 
 ===/<repository>/src/search/include/inferrt/search/===
 ImageSearch.h[LA4T]: F:提供 search 命名空间下整图检索的公共包含入口 | R:code:src/search/include/inferrt/search/ImageSearch.hpp | A:- | S:-
 ImageSearch.hpp[LA8M]: F:定义整图库输入、Faiss 选项、阶段进度、搜索结果及整图建库和查询接口 | R:code:src/search/ImageSearch.cpp,code:src/features/include/inferrt/features/FeatureConfig.hpp | A:ImageSearch,ImageSearchConfig,FaissIndexOptions,FaissBackend,IndexStorage,ImageSearchResult | S:特征编码配置来自 features；Faiss 设备及存储方式由 search 单独指定
 RoiSearch.h[LA4T]: F:提供 search 命名空间下 ROI 检索的公共包含入口 | R:code:src/search/include/inferrt/search/RoiSearch.hpp | A:- | S:-
-RoiSearch.hpp[LA8S]: F:声明 ROI 特征索引参数与结果，以及区域、已有 ROI 和上一向量三类查询入口 | R:code:src/search/RoiSearch.cpp,code:src/features/include/inferrt/features/RoiFeature.hpp,code:src/search/include/inferrt/search/ImageSearch.hpp | A:RoiSearch,RoiSearchConfig,RoiSearchItem,RoiSearchResult | S:复用 features 的 ROI 编码参数；公开接口不要求 Faiss 类型
+RoiSearch.hpp[LA8S]: F:声明 CropMaskedMean ROI 特征检索参数与结果，以及区域、已有 ROI 和上一向量三类查询入口 | R:code:src/search/RoiSearch.cpp,code:src/features/include/inferrt/features/RoiFeature.hpp,code:src/search/include/inferrt/search/ImageSearch.hpp | A:RoiSearch,RoiSearchConfig,RoiSearchItem,RoiSearchResult | S:复用 features 的语义裁剪配置且已移除 LegacyRoiAlign；公开接口不要求 Faiss 类型
 
 ===/<repository>/src/search/priv/===
 FaissSearchCommon.cpp[PD7M]: F:管理临时特征行存储，按指定后端装载或构建 Faiss 索引并管理 GPU 资源 | R:code:src/search/priv/FaissSearchCommon.hpp,code:src/search/priv/ImageSearchFaissIndex.hpp | A:FeatureStore,moveCpuIndexToConfiguredBackend,useCpuDiskIndex | S:支持按下标写入和读取特征行；磁盘索引仅用于 CPU 后端
@@ -667,7 +664,7 @@ ImageSearchFaissIndex.cpp[KA8L]: F:实现 Faiss 内存 IVF-PQ、磁盘 IVF-Flat 
 ImageSearchFaissIndex.hpp[KA6S]: F:声明私有 Faiss 建库方法、特征批读取回调、训练取样与磁盘旁路文件操作 | R:code:src/search/priv/ImageSearchFaissIndex.cpp | A:TrainingFeatureSample,LoadFeatureBatchCallback,buildCpuOnDiskIvfFlatIndex | S:Faiss 类型仅供 search 实现和相应内部测试使用
 ImageSearchImpl.cpp[DA8L]: F:把图库身份、整图编码器、索引清单与 Faiss 索引组合成建库、重载和相似性查询流程 | R:code:src/features/include/inferrt/features/ImageFeatureEncoder.hpp,code:src/search/priv/FaissSearchCommon.hpp | A:ImageSearch::Impl | S:Faiss 返回的行号通过索引附带的图库 ID 顺序映射回调用方身份
 ImageSearchImpl.hpp[DA6M]: F:声明整图检索的状态所有者，持有特征提取器、图库 ID、索引与查询配置 | R:code:src/search/priv/ImageSearchImpl.cpp,code:src/search/include/inferrt/search/ImageSearch.hpp | A:ImageSearch::Impl | S:特征维数、路径和就绪状态来自已安装到实例的索引
-RoiSearchImpl.cpp[DA8L]: F:从 ROI 特征建立或加载精确与近似 Faiss 索引，执行区域、索引 ID 和缓存向量的查询 | R:code:src/features/include/inferrt/features/RoiFeatureEncoder.hpp,code:src/search/priv/FaissSearchCommon.hpp | A:RoiSearch::Impl | S:精确模式可保留宿主向量；按 ID 和重复搜索可以避开图像重新编码
+RoiSearchImpl.cpp[DA8L]: F:使用 CropMaskedMean 特征建立或加载精确与近似 Faiss 索引，执行区域、索引 ID 和缓存向量的查询 | R:code:src/features/include/inferrt/features/RoiFeatureEncoder.hpp,code:src/search/priv/FaissSearchCommon.hpp | A:RoiSearch::Impl | S:精确模式保留宿主向量以支持按 ID 与重复查询；manifest 仅校验语义裁剪与精确搜索配置
 RoiSearchImpl.hpp[DA6T]: F:声明 ROI 索引所有者，维护图库标识、上一查询特征以及 CPU 与 GPU 索引资源 | R:code:src/search/priv/RoiSearchImpl.cpp,code:src/search/include/inferrt/search/RoiSearch.hpp | A:RoiSearch::Impl | S:宿主 Flat 索引可向特征视图提供直接访问；普通查询需要时才获取编码器
 
 ===/<repository>/src/vision/===
@@ -714,5 +711,61 @@ Crop.cu[KH7S]: F:在 CUDA 流上裁剪图像、转换编码器输入布局并计
 Crop.cuh[IH5T]: F:定义图像与 ROI 坐标映射、掩膜位置及设备预处理调用参数 | R:code:src/features/priv/patch/Crop.cu | A:Meta,cropDirect,convertHalf | S:-
 PatchIndex.hpp[PD7T]: F:编码并校验独立 FP16 图库文件的 ROI 标识、全局与局部特征及有效格 | R:code:src/features/priv/patch/RoiPatchLibrary.cpp | A:PatchIndex,fingerprint | S:指纹绑定引擎内容；载荷按显式小端字段排列并做校验，临时文件写完才替换目标
 PatchSearch.cu[KH8M]: F:在 GPU 池化特征、选择并归并分块粗排候选、精排及输出指定数量的结果 | R:code:src/features/priv/patch/Vectors.cuh,code:src/features/priv/patch/RoiPatchLibrary.cpp | A:poolNative,mergeCandidates,rankPatches,selectRanked | S:精排原始分供双向距离使用，公开搜索分数在确定排名后才截取到零至一
-RoiPatchLibrary.cpp[AA8L]: F:调度 TensorRT 裁剪编码、FP16 图库增长与独立索引恢复、cuBLAS 粗排、GPU 排名和距离聚类 | R:code:src/features/priv/patch/PatchIndex.hpp,code:src/features/priv/patch/Vectors.cuh,code:src/ops/include/inferrt/ops/HDBSCAN.hpp | A:RoiPatchLibrary::append,RoiPatchLibrary::search,RoiPatchLibrary::cluster,RoiPatchLibrary::saveIndex,RoiPatchLibrary::loadIndex | S:同次搜索的尾块补齐矩阵形状，防止相同向量因归约差异跨块失序；加载校验通过后才替换在用图库
+RoiPatchLibrary.cpp[AA8L]: F:调度权重按需建缓存、TensorRT 裁剪编码、FP16 图库与索引恢复、cuBLAS 粗排、GPU 排名及距离聚类 | R:code:src/features/priv/patch/PatchIndex.hpp,code:src/features/priv/patch/Vectors.cuh,code:src/model/include/inferrt/model/IModel.h,code:src/util/include/inferrt/util/FileManifest.hpp | A:RoiPatchLibrary::append,RoiPatchLibrary::search,RoiPatchLibrary::cluster,RoiPatchLibrary::saveIndex,RoiPatchLibrary::loadIndex | S:权重输入生成独立命名 .roi_patch_*.engine 与 manifest 防止与 CropMaskedMean 冲突；尾块补齐矩阵防跨块失序；加载校验通过后才替换在用图库
 Vectors.cuh[CH7T]: F:定义设备端 FP16 特征行视图以及池化、选候选、精排和输出排名的内部接口 | R:code:src/features/priv/patch/PatchSearch.cu | A:Vectors,Hit,poolNative,mergeCandidates,rankPatches,selectRanked | S:特征行步长含填充，有效格使用独立字节数组
+
+===/<repository>/config/===
+doc_contract.json[FS7T]: F:声明离线 HTML 手册发布目录名、入口文件名与组件页 URL 模式契约 | R:code:CMakeLists.txt,code:tools/build_docs.py | A:doc_dir_name,doc_entry_file,component_doc_url_pattern | S:CMake inferrt_docs 与 build_docs.py 共同读取本文件，修改键名须同步更新双方
+
+===/<repository>/docs/manual/_static/===
+chinese_search.js[SL6T]: F:为 Sphinx 离线全文搜索提供 window.splitQuery 中文词典最大逆向分词切分 | R:code:docs/manual/conf.py | A:window.splitQuery | S:依赖构建期 Search._index.terms 词表分词，连续超过 1 个未登录汉字时回退原词以防拆碎未知英文前缀
+custom.css[SU4L]: F:定制 Furo 手册的全宽贴边三栏与 2K 宽屏扩展布局、防已访问链接变紫、三阶字号、2x2 门户卡片、元信息条与表格图像排版 | R:code:docs/manual/conf.py | A:.portal-grid,.portal-card,.portal-card-cta,.meta-bar,.tool-meta-bar,.sidebar-brand-text | S:锁定a:visited与Furo变量；140em扩展2K布局，keep-all防断词；遵循prefers-reduced-motion
+
+===/<repository>/docs/manual/components/===
+core.md[SG5T]: F:说明 InferRT::core 张量契约、PreprocessSpec、ExecutionContract 与错误状态边界，并嵌入派生头清单 | R:code:src/core/include/inferrt/core/Tensor.hpp,code:src/core/include/inferrt/core/PreprocessSpec.hpp,code:src/core/include/inferrt/core/ExecutionContract.hpp | A:- | S:使用 AUTO_COMPONENT_SPEC 占位符在构建期注入公共头清单与依赖闭包
+cvcuda.md[SG5T]: F:说明 InferRT::cvcuda 八个 CUDA 算子的 C++/C 入口、像素类型支持与零分配约束 | R:code:src/cvcuda/include/inferrt/cvcuda/IOperator.hpp,code:src/cvcuda/include/inferrt/cvcuda/OpNMS.hpp,code:src/cvcuda/include/inferrt/cvcuda/OpLetterBox.hpp | A:- | S:使用 AUTO_COMPONENT_SPEC 派生闭环；自由函数 nms 不复用显存，热路径须长期持有 NMS 实例
+engine.md[SG6T]: F:说明 InferRT::engine 的代码定义 DAG PipelinePlan、四阶段异步流水线、配置约束、取消与故障隔离语义 | R:code:src/engine/include/inferrt/engine/InferenceEngine.hpp,code:src/engine/include/inferrt/engine/Pipeline.hpp,code:src/engine/include/inferrt/engine/EngineConfig.hpp | A:- | S:使用 AUTO_COMPONENT_SPEC 注入头清单；Engine 进入 Failed 后不可原地恢复须重建实例
+features.md[SG5T]: F:汇总 InferRT::features 无 Faiss 依赖的整图/ROI 编码、聚类、RoiPatchLibrary、SAM 与 DINO 检索入口 | R:code:src/features/include/inferrt/features/FeatureConfig.hpp,code:src/features/include/inferrt/features/RoiPatchLibrary.hpp,code:src/features/include/inferrt/features/DinoRegionSearch.hpp | A:- | S:使用 AUTO_COMPONENT_SPEC 派生头清单；ROI 编码已统一为 CropMaskedMean
+index.md[SG5T]: F:汇总九个 C++ 组件与 Python 绑定的 CMake 消费矩阵、安装头约定、打包与异常传播规则 | R:code:cmake/InferRTConfig.cmake.in | A:- | S:使用 AUTO_COMPONENT_OVERVIEW 占位符从组件闭包与头文件目录实时生成矩阵
+model.md[SG6T]: F:说明 InferRT::model 工厂元数据、IModelConfig 动态批次、多权重直载生命周期与 RAII 缓冲区 | R:code:src/model/include/inferrt/model/IModel.hpp,code:src/model/include/inferrt/model/IModelConfig.hpp,code:src/model/include/inferrt/model/ModelFactory.hpp | A:- | S:使用 AUTO_COMPONENT_SPEC 派生头清单；ONNX/OpenVINO 后端不支持构建后动态选取隐藏特征
+ops.md[SG5T]: F:说明 InferRT::ops 纯 CPU 聚类、Bezier/B-spline 拟合插值与 NMS/RoIAlign 接口及度量约束 | R:code:src/ops/include/inferrt/ops/DBSCAN.hpp,code:src/ops/include/inferrt/ops/HDBSCAN.hpp,code:src/ops/include/inferrt/ops/BSplineInterp.hpp | A:- | S:使用 AUTO_COMPONENT_SPEC 派生头清单；Cosine 距离仅支持 Brute，makeInterpSpline 仅支持 1/3 次
+python.md[SG5T]: F:说明 inferrt_model_py 与 inferrt_ops_py 的配置、NumPy/DLPack 零拷贝推理与 GPU 算子分发 | R:code:src/python/InferRTModelPybind.cpp,code:src/python/InferRTOpsPybind.cpp | A:- | S:使用 AUTO_COMPONENT_SPEC 派生源码清单；Windows 需将 bin 置于 sys.path 首位防止加载旧扩展副本
+search.md[SG5T]: F:说明 InferRT::search 对 Faiss 的私有封装、ImageSearch 内存/磁盘索引与 RoiSearch 精确/ID 检索 | R:code:src/search/include/inferrt/search/ImageSearch.hpp,code:src/search/include/inferrt/search/RoiSearch.hpp | A:- | S:使用 AUTO_COMPONENT_SPEC 派生头清单；CPU 磁盘模式生成的 .ivfdata 须随 .faiss 一并迁移
+util.md[SG4T]: F:说明 InferRT::util 错误检查宏、NVML 无导入库设备查询、JSON 清单、路径与计时工具 | R:code:src/util/include/inferrt/util/CheckError.hpp,code:src/util/include/inferrt/util/FileManifest.hpp,code:src/util/include/inferrt/util/Device.hpp | A:- | S:使用 AUTO_COMPONENT_SPEC 派生头清单
+vision.md[SG5T]: F:说明 InferRT::vision 坐标系约定、亚像素卡尺、几何拟合、Metrology 测量组与 ShapeModel/NccModel 匹配 | R:code:src/vision/include/inferrt/vision/ShapeModel.hpp,code:src/vision/include/inferrt/vision/Metrology.hpp,code:src/vision/include/inferrt/vision/Caliper.hpp | A:- | S:使用 AUTO_COMPONENT_SPEC 派生头清单；运行时自动调度标量/AVX2/AVX512，公共头不导出 ISA 定义
+
+===/<repository>/docs/manual/concepts/===
+architecture.md[SG5T]: F:阐述 InferRT 五层单向依赖架构与公共头隔离、CUDA RAII、构建部署解耦三条全局不变量 | R:code:src/CMakeLists.txt,code:cmake/InferRTConfig.cmake.in,code:tools/quality_gates.py | A:- | S:-
+preprocess_geometry.md[SG5T]: F:说明 PreprocessSpec 配置约束及 DirectResize、Letterbox、CenterCrop 三种几何变换和填充时机 | R:code:src/core/include/inferrt/core/PreprocessSpec.hpp | A:- | S:pad_after_normalize 仅允许配合 Letterbox；后处理解码必须复用同一 PreprocessGeometry 参数
+runtime_and_weights.md[SG5T]: F:说明 ModelRuntime 解析、四类权重/图直载边界、可移植 GraphBuilder 与强异常安全替换机制 | R:code:src/model/include/inferrt/model/ModelRuntime.hpp,code:src/model/include/inferrt/model/IModel.hpp | A:- | S:TorchPickle 严禁执行 pickle 对象调用；buildOrLoad 依赖 .manifest.json 防止不同配置串用缓存
+tensor_and_execution.md[SG5T]: F:说明 Tensor.hpp 张量契约与溢出安全算术、ExecutionContract 四执行接口与 ProtectCall 错误传播 | R:code:src/core/include/inferrt/core/Tensor.hpp,code:src/core/include/inferrt/core/ExecutionContract.hpp,code:src/core/include/inferrt/core/Status.h | A:- | S:-
+
+===/<repository>/docs/manual/===
+conf.py[FS6T]: F:配置 Sphinx + MyST + Furo 离线手册的 Teal 主题色（亮 #009688 / 暗 #26A69A）、系统字体栈、分词语言与静态资源 | R:code:tools/docs_runtime.py,code:docs/manual/_static/chinese_search.js,code:docs/manual/_static/custom.css | A:project,extensions,language,html_search_language,html_theme | S:不覆盖 font-stack 以继承系统无衬线字体；锁定 color-brand-visited 与品牌色一致并禁用 html_copy_source
+index.md[SG6T]: F:作为 InferRT 离线 SDK 手册门户，提供四大主题入口卡片、阅读路线以及完整侧栏章节树 | R:code:docs/manual/manifest.json,code:docs/manual/conf.py,code:tools/build_docs.py | A:- | S:通过 AUTO_COMPONENT_TOCTREE 占位符在构建期注入各组件子页，保证侧栏与 manifest 一致
+manifest.json[FS7T]: F:作为离线手册受管组件 SSOT 清单，声明十个组件的 ID、标题、层级、CMake 目标与启用条件 | R:code:cmake/InferRTConfig.cmake.in,code:tools/build_docs.py | A:schema_version,components | S:load_manual_manifest 强校验此清单与 CMake 导出集合及 components/ 子页一一对应
+
+===/<repository>/docs/manual/getting_started/===
+build_and_install.md[SG5T]: F:说明 InferRT 预设选择、依赖开关图约束、开发链接、发布包严格 DLL 打包及 CMake 文档构建方式 | R:code:CMakePresets.json,code:tools/dependencies.json,code:tools/package_runtime_dlls.py | A:- | S:通过 AUTO_PRESETS_TABLE 与 AUTO_DEPENDENCIES_TABLE 从工程清单实时派生，禁止人工手写同步
+package_layout.md[SG5T]: F:说明安装目录各子路径所有权（cmake --install、package_runtime_dlls.py、build_docs.py）及重定位门禁 | R:code:tests/packaging/verify_relocation.cmake,code:tools/quality_gates.py,code:tools/package_runtime_dlls.py | A:- | S:安装配置文件严禁包含源码树、构建树或 Faiss/RapidJSON 等私有依赖路径
+quickstart.md[SG4T]: F:提供 InferRT 六步接入工作流、最小 CMake 下游消费代码、C++ 示例与安装树示例命令 | R:code:cmake/InferRTConfig.cmake.in,code:samples/version/SampleVersion.cpp | A:- | S:-
+
+===/<repository>/docs/manual/guides/===
+dino_region_search.md[SG5T]: F:介绍 DinoRegionSearch 五个公共入口、EXIF 规范半开坐标契约、双通道粗排精定位及离线评估边界 | R:code:src/features/include/inferrt/features/DinoRegionSearch.hpp,code:tools/evaluate_region_search.py | A:- | S:CUDA 扫描不可用直接抛 ERROR_DEVICE 不回退 CPU；无穷尽标注负库不得由召回推算误报率
+roi_search_and_cluster.md[SG5T]: F:对比 RoiSearch、RoiPatchLibrary 与 RoiCluster 三条路径选型，说明 CropMaskedMean 参数与独立缓存 | R:code:src/features/include/inferrt/features/RoiFeature.hpp,code:src/features/include/inferrt/features/RoiPatchLibrary.hpp,code:src/search/include/inferrt/search/RoiSearch.hpp | A:- | S:RoiPatchLibrary 权重直载生成 .roi_patch_*.engine，避免覆盖 CropMaskedMean 缓存
+
+===/<repository>/docs/manual/models/===
+catalog.md[SG6T]: F:说明 InferRT 全部注册视觉模型键、中间特征键表与 SAM3/ViT/YOLO/HF DINOv3 模型族特殊约束 | R:code:src/model/priv/ModelFeatures.cpp,code:tools/build_docs.py | A:- | S:通过 AUTO_MODEL_CATALOG 从 src/model/priv/*.cpp/.hpp 实时抽取 156 个模型注册键与别名
+export_and_conversion.md[SG5T]: F:对比直载权重与 Python 导出选型，索引 .wts/.onnx 转换脚本矩阵与典型转换命令 | R:code:samples/model/python/README.md,code:samples/model/python/dino_export_onnx.py,code:samples/model/python/sam_export_onnx.py | A:- | S:含 Python 对象的 YOLO .pt 不可直载，SAM3 原生建图未实现须导出 5 输入 3 输出 ONNX
+
+===/<repository>/docs/manual/reference/===
+error_codes.md[SG5T]: F:整理 IRTStatus 与 irt::Status 状态码全量对照、Windows 宏避让规则、TLS 重置差异与 Python 异常映射 | R:code:src/core/include/inferrt/core/Status.h,code:src/core/include/inferrt/core/Status.hpp | A:- | S:GetLastError 读取后将 TLS 重置为 IRT_SUCCESS，PeekAtLastError 只读不重置
+glossary.md[SG4T]: F:定义 InferRT 文档体系中的核心术语，如 SSOT、BufferView、PipelinePlan、CropMaskedMean 与 DLPack | R:code:src/core/include/inferrt/core/Tensor.hpp,code:src/features/include/inferrt/features/RoiFeature.hpp | A:- | S:-
+public_contracts.md[SG6T]: F:汇总 SDK 安装导出合同、下游与 PE 闭合门禁矩阵以及 Engine/DINO/ROI 等公共入口迁移决策 | R:code:cmake/InferRTConfig.cmake.in,code:tools/quality_gates.py,code:tests/packaging/verify_relocation.cmake | A:- | S:删除任何公共入口前须核对安装重定位测试与下游消费者，不能仅凭主仓无调用删除
+troubleshooting.md[SG5T]: F:按构建部署、权重直载和运行时三阶段汇总高频故障现象、根因与处理步骤 | R:code:tools/package_runtime_dlls.py,code:src/model/priv/TorchPickle.cpp,code:src/engine/InferenceEngine.cpp | A:- | S:-
+
+===/<repository>/docs/manual/samples/===
+benchmarks.md[SG4T]: F:介绍四类 C++ Google Benchmark 目标与 Python 对照基准及其设备端/端到端不可混比边界 | R:code:benchmark/engine/BenchmarkEngine.cpp,code:benchmark/vision_models/collect_results.py | A:- | S:C++ VisionRunner 仅计 CUDA Event 耗时，Python 基准含主机绑定，禁止直接混比
+index.md[SG4T]: F:提供全部 C++ 示例可执行文件清单、SampleSupport 公共命令行参数与只读目录缓存提示 | R:code:samples/CMakeLists.txt,code:samples/common/SampleSupport.hpp,code:tools/build_docs.py | A:- | S:通过 AUTO_SAMPLES_TABLE 从 samples/**/CMakeLists.txt 的 add_inferrt_sample 实时派生
+inference_and_engine.md[SG4T]: F:给出版本、CVCUDA 缩放、分类、检测、分割、ONNX、SAM 与异步 Engine 示例的参数用法与显存提示 | R:code:samples/model/README.md,code:samples/engine/engine_basic/README.md,code:samples/engine/engine_rfdetr/README.md | A:- | S:-
+vision_and_search.md[SG4T]: F:介绍模板匹配、特征导出、DINO PCA、DINO 区域检索、Faiss 搜索与 RoiPatchLibrary 评测示例 | R:code:samples/vision/shape_template_matching/README.md,code:samples/features/dino_region_search/README.md,code:samples/search/roi_patch_eval/README.md | A:- | S:-
