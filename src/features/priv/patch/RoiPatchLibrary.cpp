@@ -7,8 +7,12 @@
 #include <cublas_v2.h>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/features/RoiPatchLibrary.hpp>
+#include <inferrt/model/IModel.h>
+#include <inferrt/model/ModelFactory.h>
+#include <inferrt/util/FileManifest.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -258,11 +262,138 @@ struct RoiPatchLibrary::Impl
 
     ~Impl()
     {
+        releaseDeviceResources();
+    }
+
+    void releaseDeviceResources()
+    {
         cudaSetDevice(device);
         if (stream.s)
+        {
             cudaStreamSynchronize(stream.s);
+            cudaStreamDestroy(stream.s);
+            stream.s = nullptr;
+        }
         if (blas)
+        {
             cublasDestroy(blas);
+            blas = nullptr;
+        }
+        frozen.clear();
+        ctx.reset();
+        engine.reset();
+        runtime.reset();
+        input.clear();
+        cls.clear();
+        patch.clear();
+        boundBatch = 0;
+        dynamic    = false;
+        packed     = false;
+    }
+
+    static std::string sanitizeToken(const std::string &value)
+    {
+        std::string out;
+        out.reserve(value.size());
+        for (unsigned char ch : value)
+        {
+            if (std::isalnum(ch) || ch == '_' || ch == '-')
+                out.push_back(static_cast<char>(ch));
+            else
+                out.push_back('_');
+        }
+        return out;
+    }
+
+    static void validateWeightsConfig(const fs::path &weights, const RoiPatchConfig &config)
+    {
+        check(fs::is_regular_file(weights), LoadFailed, "Weights file not found: " + weights.string());
+        check(model::isSupportedModel(config.model_name), Param, "Unsupported model: " + config.model_name);
+        check(config.input_size > 0, Param, "RoiPatchConfig input_size must be positive");
+        check(config.max_batch >= 1 && config.max_batch <= 50, Param, "RoiPatchConfig max_batch must be in [1, 50]");
+    }
+
+    static fs::path cacheEnginePath(const fs::path &weights, const RoiPatchConfig &config)
+    {
+        const fs::path    dir  = config.cache_dir.empty() ? weights.parent_path() : config.cache_dir;
+        const std::string tail = ".roi_patch_" + sanitizeToken(config.model_name) + "_"
+                               + std::to_string(config.input_size) + "_" + model::modelPrecisionName(config.precision)
+                               + ".engine";
+        fs::path file = dir / weights.stem();
+        file += fs::path(tail);
+        return file;
+    }
+
+    static util::ManifestEntries cacheManifestEntries(const fs::path &weights, const RoiPatchConfig &config,
+                                                      int gpuId)
+    {
+        std::error_code ec;
+        const auto      file_size = fs::file_size(weights, ec);
+        const auto      mtime     = fs::last_write_time(weights, ec);
+        return {
+            {        "version",                                             "1"},
+            {           "kind",                              "roi_patch_engine"},
+            {     "model_name",                               config.model_name},
+            {    "source_file",         fs::absolute(weights).generic_string()},
+            {    "source_size",                         std::to_string(file_size)},
+            {   "source_mtime",      std::to_string(mtime.time_since_epoch().count())},
+            {     "input_size",                 std::to_string(config.input_size)},
+            {      "precision",        model::modelPrecisionName(config.precision)},
+            {      "max_batch",                  std::to_string(config.max_batch)},
+            {         "device",                           std::to_string(gpuId)},
+            {"feature_tensors",                           "cls,x_norm_patchtokens"},
+        };
+    }
+
+    static void buildCachedEngine(const fs::path &weights, const RoiPatchConfig &config, int gpuId,
+                                  const fs::path &cached_engine, const util::ManifestEntries &entries)
+    {
+        auto model_cfg = std::make_unique<model::IModelConfig>();
+        model_cfg->setInputShape({1, 3, config.input_size, config.input_size});
+        model_cfg->setFeatureOnly(true);
+        model_cfg->setFeatureTensorNames({"cls", "x_norm_patchtokens"});
+        model_cfg->setOutputTensorNames({"cls", "x_norm_patchtokens"});
+        model_cfg->setRuntime(model::ModelRuntime::parse("tensorrt:" + std::to_string(gpuId)));
+        model_cfg->setPrecision(config.precision);
+        model_cfg->setDynamicBatchRange(1, std::min(16, config.max_batch), config.max_batch);
+
+        auto model = model::CreateModel(config.model_name, std::move(model_cfg));
+        check(bool(model), Param, "Failed to create model for RoiPatchLibrary: " + config.model_name);
+        model->setLogLevel(model::LogLevel::Warning);
+        model->build(weights.string());
+        if (cached_engine.has_parent_path())
+            fs::create_directories(cached_engine.parent_path());
+        model->save(cached_engine.string());
+        util::writeJsonManifest(util::manifestPathForDataFile(cached_engine), entries);
+    }
+
+    void loadOrBuild(const fs::path &model_file, const RoiPatchConfig &config, int gpuId)
+    {
+        if (!model::isModelWeightsFile(model_file))
+        {
+            load(model_file, gpuId);
+            return;
+        }
+        validateWeightsConfig(model_file, config);
+        const fs::path cached_engine = cacheEnginePath(model_file, config);
+        const fs::path manifest_path = util::manifestPathForDataFile(cached_engine);
+        const auto     entries       = cacheManifestEntries(model_file, config, gpuId);
+
+        if (fs::is_regular_file(cached_engine) && fs::is_regular_file(manifest_path)
+            && util::manifestMatches(util::loadJsonManifest(manifest_path), entries))
+        {
+            try
+            {
+                load(cached_engine, gpuId);
+                return;
+            }
+            catch (const std::exception &)
+            {
+                releaseDeviceResources();
+            }
+        }
+        buildCachedEngine(model_file, config, gpuId, cached_engine, entries);
+        load(cached_engine, gpuId);
     }
 
     void load(const fs::path &p, int gpuId)
@@ -294,7 +425,7 @@ struct RoiPatchLibrary::Impl
         {
             std::string n  = engine->getIOTensorName(i);
             auto        sh = engine->getTensorShape(n.c_str());
-            if (engine->getTensorIOMode(n.c_str()) == TensorIOMode::kINPUT)
+            if (engine->getTensorIOMode(n.c_str()) == nvinfer1::TensorIOMode::kINPUT)
             {
                 const int tiles = sh.nbDims == 3 && sh.d[1] > 0 ? int(std::sqrt(double(sh.d[1]))) : 0;
                 packed          = n == "roi_p16" && tiles > 0 && tiles * tiles == sh.d[1] && sh.d[2] == 768;
@@ -528,10 +659,15 @@ struct RoiPatchLibrary::Impl
     }
 };
 
-RoiPatchLibrary::RoiPatchLibrary(const fs::path &engine, int device)
+RoiPatchLibrary::RoiPatchLibrary(const fs::path &model_file, int device)
+    : RoiPatchLibrary(model_file, RoiPatchConfig{}, device)
+{
+}
+
+RoiPatchLibrary::RoiPatchLibrary(const fs::path &weights_file, RoiPatchConfig config, int device)
     : impl_(std::make_unique<Impl>())
 {
-    impl_->load(engine, device);
+    impl_->loadOrBuild(weights_file, config, device);
 }
 
 void RoiPatchLibrary::saveIndex(const fs::path &path) const

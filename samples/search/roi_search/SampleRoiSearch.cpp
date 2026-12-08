@@ -50,9 +50,6 @@ struct Arguments
     std::string runtime{"tensorrt:0"};
     std::string precision{"fp16"};
     int         model_batch_size{8};
-    int         pooled_height{7};
-    int         pooled_width{7};
-    int         sampling_ratio{-1};
     int         top_k{5};
     int         max_items{0};
     int         query_index{0};
@@ -111,9 +108,6 @@ cxxopts::Options makeOptions(const char *program_name)
         ("precision", "TensorRT model precision: fp32 or fp16",
          cxxopts::value<std::string>()->default_value("fp16"))
         ("model-batch-size", "Feature extraction batch size", cxxopts::value<int>()->default_value("8"))
-        ("pooled-height", "ROIAlign output height", cxxopts::value<int>()->default_value("7"))
-        ("pooled-width", "ROIAlign output width", cxxopts::value<int>()->default_value("7"))
-        ("sampling-ratio", "ROIAlign sampling ratio (-1 is adaptive)", cxxopts::value<int>()->default_value("-1"))
         ("topk", "Number of query results", cxxopts::value<int>()->default_value("5"))
         ("max-items", "Maximum LabelMe ROIs to index; 0 means all", cxxopts::value<int>()->default_value("0"))
         ("query-index", "Gallery ROI index used as the query", cxxopts::value<int>()->default_value("0"))
@@ -144,9 +138,6 @@ Arguments parseArguments(int argc, char *argv[])
     args.runtime            = result["runtime"].as<std::string>();
     args.precision          = result["precision"].as<std::string>();
     args.model_batch_size   = result["model-batch-size"].as<int>();
-    args.pooled_height      = result["pooled-height"].as<int>();
-    args.pooled_width       = result["pooled-width"].as<int>();
-    args.sampling_ratio     = result["sampling-ratio"].as<int>();
     args.top_k              = result["topk"].as<int>();
     args.max_items          = result["max-items"].as<int>();
     args.query_index        = result["query-index"].as<int>();
@@ -160,8 +151,7 @@ Arguments parseArguments(int argc, char *argv[])
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "--weights-file, --images-dir and --annotations-dir are required");
     }
-    if (args.model_batch_size <= 0 || args.pooled_height <= 0 || args.pooled_width <= 0 || args.sampling_ratio < -1
-        || args.top_k <= 0 || args.max_items < 0 || args.query_index < 0)
+    if (args.model_batch_size <= 0 || args.top_k <= 0 || args.max_items < 0 || args.query_index < 0)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Invalid ROI search numeric argument");
     }
@@ -221,17 +211,13 @@ int main(int argc, char *argv[])
         }
 
         irt::search::RoiSearchConfig config;
-        config.mode = irt::features::RoiFeatureMode::LegacyRoiAlign; // historical ROIAlign sample
-        config.exact_search = false;
+        config.exact_search     = false;
         config.model_name       = args.model_name;
         config.feature_name     = args.feature_name;
         config.model_runtime    = irt::model::ModelRuntime::parse(args.runtime);
         config.model_precision  = args.precision == "fp16" ? irt::model::ModelPrecision::FP16
                                                               : irt::model::ModelPrecision::FP32;
         config.model_batch_size = static_cast<size_t>(args.model_batch_size);
-        config.pooled_height    = args.pooled_height;
-        config.pooled_width     = args.pooled_width;
-        config.sampling_ratio   = args.sampling_ratio;
         config.norm             = irt::features::FeatureNorm::L2;
 
         irt::search::RoiSearch searcher(config);

@@ -15,7 +15,6 @@
 
 `RoiSearchConfig` 继承自 `RoiFeatureConfig` 与 `ImageSearchConfig`：
 
-- `mode`：特征提取模式，默认 `RoiFeatureMode::CropMaskedMean`；可选 `RoiFeatureMode::LegacyRoiAlign`（仅历史对照）。
 - `model_name`：特征模型名称，默认 `dinov3_vits16`。
 - `feature_name`：特征张量名称，默认 `x_norm_patchtokens`。
 - `patch_size`：DINO patch 大小（DINOv3 为 16，DINOv2 为 14）。

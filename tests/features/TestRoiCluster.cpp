@@ -13,18 +13,18 @@ TEST(RoiClusterTest, DefaultConstructsWithRoiFeatureDefaults)
 
     EXPECT_EQ(cluster.config().model_name, irt::features::RoiCluster::kDefaultModelName);
     EXPECT_EQ(cluster.config().feature_name, irt::features::RoiCluster::kDefaultFeatureName);
-    EXPECT_EQ(cluster.config().pooled_height, irt::features::kDefaultRoiFeaturePooledHeight);
-    EXPECT_EQ(cluster.config().pooled_width, irt::features::kDefaultRoiFeaturePooledWidth);
-    EXPECT_EQ(cluster.config().sampling_ratio, -1);
-    EXPECT_FALSE(cluster.config().use_pca);
+    EXPECT_EQ(cluster.config().patch_size, 16);
+    EXPECT_FLOAT_EQ(cluster.config().crop_margin, 0.05f);
     EXPECT_EQ(cluster.featureDim(), 0);
 }
 
 TEST(RoiClusterTest, ConstructorRejectsInvalidRoiFeatureConfig)
 {
-    irt::features::RoiClusterConfig config;
-    config.mode = irt::features::RoiFeatureMode::LegacyRoiAlign;
-    config.pooled_width = 0;
+    irt::features::RoiClusterConfig bad_model;
+    bad_model.model_name = "not_a_model";
+    EXPECT_THROW(irt::features::RoiCluster cluster(bad_model), irt::Exception);
 
-    EXPECT_THROW(irt::features::RoiCluster cluster(config), irt::Exception);
+    irt::features::RoiClusterConfig empty_feature;
+    empty_feature.feature_name = "";
+    EXPECT_THROW(irt::features::RoiCluster cluster(empty_feature), irt::Exception);
 }

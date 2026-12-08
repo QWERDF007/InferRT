@@ -24,12 +24,6 @@ inline constexpr const char *kDefaultRoiSearchModelName = features::kDefaultRoiF
 /// 默认 ROI 检索特征图张量名称。
 inline constexpr const char *kDefaultRoiSearchFeatureName = features::kDefaultRoiFeatureName;
 
-/// 默认 ROIAlign 输出高度。
-inline constexpr int kDefaultRoiSearchPooledHeight = features::kDefaultRoiFeaturePooledHeight;
-
-/// 默认 ROIAlign 输出宽度。
-inline constexpr int kDefaultRoiSearchPooledWidth = features::kDefaultRoiFeaturePooledWidth;
-
 /**
  * @brief ROI 框，坐标基于原始输入图像像素。
  *
@@ -54,7 +48,7 @@ struct RoiSearchResult
 /**
  * @brief ROI 检索配置。
  *
- * 继承 ``features::RoiFeatureConfig`` 中的模型、预处理、归一化、ROIAlign 和 PCA 配置；搜索额外使用
+ * 继承 ``features::RoiFeatureConfig`` 中的模型、预处理、归一化与裁剪汇聚配置；搜索额外使用
  * ``ImageSearchConfig`` 提供的 Faiss 索引字段。
  */
 struct RoiSearchConfig : public features::RoiFeatureConfig, public FaissIndexOptions
@@ -65,7 +59,6 @@ struct RoiSearchConfig : public features::RoiFeatureConfig, public FaissIndexOpt
         feature_name = kDefaultRoiSearchFeatureName;
     }
 
-    // ROIAlign/PCA 字段继承自 features::RoiFeatureConfig，搜索与聚类共享同一组设置。
     bool exact_search{true}; ///< 精确内积搜索（IndexFlatIP / GpuIndexFlatIP）；无量化近似损失，遵循 faiss_backend 与 model_precision。
 
 };
@@ -77,7 +70,6 @@ using RoiSearchBuildProgressCallback = ImageSearchBuildProgressCallback;
  * @brief 默认使用 DINO 裁剪区域特征与精确 Faiss 内积的 ROI 搜索器。
  *
  * 搜索与聚类调用同一提取器。多边形通过 RoiSearchItem 重载传入；旧矩形 API 保留。
- * LegacyRoiAlign 是旧描述子对照模式。
  */
 class INFERRT_SEARCH_API RoiSearch
 {

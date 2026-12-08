@@ -1,6 +1,6 @@
 # LabelMe ROI 搜索示例
 
-`inferrt_sample_roi_search` 从 LabelMe 的 `images` 和 `annotations` 目录读取多边形标注，将每个标注的外接矩形作为一个 ROI，使用空间特征图、ROIAlign 和 Faiss 建立 ROI 检索库。
+`inferrt_sample_roi_search` 从 LabelMe 的 `images` 和 `annotations` 目录读取多边形或矩形标注，使用 DINO 原图裁剪语义特征（`CropMaskedMean`）与 Faiss 建立 ROI 检索库。
 
 ## 构建
 
@@ -83,7 +83,6 @@ build\bin\inferrt_sample_roi_search.exe `
 - `--images-dir`、`--annotations-dir`：LabelMe 图像和 JSON 目录。
 - `--model`、`--feature`、`--runtime`、`--precision`：特征模型配置；ROI 必须选择空间特征图或 DINO patch token。已有 FP16 engine 时使用 `--precision fp16`。
 - `--model-batch-size`：特征提取 batch，不能超过模型支持的动态 batch。
-- `--pooled-height`、`--pooled-width`、`--sampling-ratio`：ROIAlign 参数。
 - `--max-items`：只取前 N 个 ROI 进行快速验证，`0` 表示全部。
 - `--query-index`、`--topk`：选择一个图库 ROI 作为查询并返回 Top-K。
 - `--rebuild-index`：强制重新提取特征和建库；不指定时若索引 manifest 匹配会直接加载。

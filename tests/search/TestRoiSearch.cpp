@@ -88,12 +88,11 @@ TEST(RoiSearchTest, DefaultConstructsNotReadySearcher)
     EXPECT_EQ(search.config().model_runtime, irt::model::ModelRuntime{});
     EXPECT_EQ(search.config().model_precision, irt::model::ModelPrecision::FP16);
     EXPECT_EQ(search.config().faiss_backend, irt::search::FaissBackend::GPU);
-    EXPECT_EQ(search.config().pooled_height, irt::search::kDefaultRoiSearchPooledHeight);
-    EXPECT_EQ(search.config().pooled_width, irt::search::kDefaultRoiSearchPooledWidth);
-    EXPECT_EQ(search.config().sampling_ratio, -1);
-    EXPECT_FALSE(search.config().aligned);
-    EXPECT_FALSE(search.config().use_pca);
-    EXPECT_EQ(search.config().pca_dim, 0);
+    EXPECT_EQ(search.config().patch_size, 16);
+    EXPECT_FLOAT_EQ(search.config().crop_margin, 0.05f);
+    EXPECT_FLOAT_EQ(search.config().background_keep, 1.0f);
+    EXPECT_FLOAT_EQ(search.config().spatial_weight, 0.0f);
+    EXPECT_EQ(search.config().max_detail_views, 0);
     EXPECT_FALSE(search.isReady());
     EXPECT_TRUE(search.indexPath().empty());
     EXPECT_TRUE(search.galleryIds().empty());
@@ -103,47 +102,45 @@ TEST(RoiSearchTest, DefaultConstructsNotReadySearcher)
 TEST(RoiSearchTest, ConstructorStoresConfig)
 {
     irt::search::RoiSearchConfig config;
-    config.mode = irt::features::RoiFeatureMode::LegacyRoiAlign;
-    config.exact_search = false;
-    config.model_name            = "resnet18";
-    config.feature_name          = "layer3";
-    config.model_runtime         = irt::model::ModelRuntime::parse("onnxruntime:2");
-    config.model_precision       = irt::model::ModelPrecision::FP16;
-    config.norm                  = irt::features::FeatureNorm::L1;
-    config.faiss_backend         = irt::search::FaissBackend::CPU;
-    config.index_storage         = irt::search::IndexStorage::Disk;
-    config.model_batch_size      = 2;
-    config.pooled_height         = 3;
-    config.pooled_width          = 5;
-    config.sampling_ratio        = 2;
-    config.aligned               = true;
-    config.use_pca               = true;
-    config.pca_dim               = 32;
+    config.exact_search     = false;
+    config.model_name       = "dinov2_vits14";
+    config.feature_name     = "x_norm_patchtokens";
+    config.model_runtime    = irt::model::ModelRuntime::parse("onnxruntime:2");
+    config.model_precision  = irt::model::ModelPrecision::FP16;
+    config.norm             = irt::features::FeatureNorm::L2;
+    config.faiss_backend    = irt::search::FaissBackend::CPU;
+    config.index_storage    = irt::search::IndexStorage::Disk;
+    config.model_batch_size = 2;
+    config.patch_size       = 14;
+    config.crop_margin      = 0.1f;
+    config.background_keep  = 0.25f;
+    config.spatial_weight   = 0.2f;
+    config.max_detail_views = 2;
+    config.detail_weight    = 0.3f;
 
     const irt::search::RoiSearch search(config);
 
-    EXPECT_EQ(search.config().model_name, "resnet18");
-    EXPECT_EQ(search.config().feature_name, "layer3");
+    EXPECT_EQ(search.config().model_name, "dinov2_vits14");
+    EXPECT_EQ(search.config().feature_name, "x_norm_patchtokens");
     EXPECT_EQ(search.config().model_runtime.toString(), "onnxruntime:2");
     EXPECT_EQ(search.config().model_precision, irt::model::ModelPrecision::FP16);
-    EXPECT_EQ(search.config().norm, irt::features::FeatureNorm::L1);
+    EXPECT_EQ(search.config().norm, irt::features::FeatureNorm::L2);
     EXPECT_EQ(search.config().index_storage, irt::search::IndexStorage::Disk);
     EXPECT_EQ(search.config().model_batch_size, 2U);
-    EXPECT_EQ(search.config().pooled_height, 3);
-    EXPECT_EQ(search.config().pooled_width, 5);
-    EXPECT_EQ(search.config().sampling_ratio, 2);
-    EXPECT_TRUE(search.config().aligned);
-    EXPECT_TRUE(search.config().use_pca);
-    EXPECT_EQ(search.config().pca_dim, 32);
+    EXPECT_EQ(search.config().patch_size, 14);
+    EXPECT_FLOAT_EQ(search.config().crop_margin, 0.1f);
+    EXPECT_FLOAT_EQ(search.config().background_keep, 0.25f);
+    EXPECT_FLOAT_EQ(search.config().spatial_weight, 0.2f);
+    EXPECT_EQ(search.config().max_detail_views, 2);
+    EXPECT_FLOAT_EQ(search.config().detail_weight, 0.3f);
 }
 
 TEST(RoiSearchTest, ConstructorNormalizesGpuFaissStorage)
 {
     irt::search::RoiSearchConfig config;
-    config.mode = irt::features::RoiFeatureMode::LegacyRoiAlign;
-    config.exact_search = false;
-    config.model_name    = "resnet18";
-    config.feature_name  = "layer4";
+    config.exact_search  = false;
+    config.model_name    = "dinov3_vits16";
+    config.feature_name  = "x_norm_patchtokens";
     config.faiss_backend = irt::search::FaissBackend::GPU;
     config.index_storage = irt::search::IndexStorage::Disk;
 
@@ -164,28 +161,6 @@ TEST(RoiSearchTest, ConstructorRejectsInvalidConfig)
     empty_feature.feature_name = "";
     expectIrtExceptionCode([&] { irt::search::RoiSearch search(empty_feature); },
                            irt::Status::ERROR_INVALID_ARGUMENT);
-
-    irt::search::RoiSearchConfig bad_pool;
-    bad_pool.mode = irt::features::RoiFeatureMode::LegacyRoiAlign;
-    bad_pool.pooled_width = 0;
-    expectIrtExceptionCode([&] { irt::search::RoiSearch search(bad_pool); }, irt::Status::ERROR_INVALID_ARGUMENT);
-
-    irt::search::RoiSearchConfig bad_sampling;
-    bad_sampling.mode = irt::features::RoiFeatureMode::LegacyRoiAlign;
-    bad_sampling.sampling_ratio = -2;
-    expectIrtExceptionCode([&] { irt::search::RoiSearch search(bad_sampling); }, irt::Status::ERROR_INVALID_ARGUMENT);
-
-    irt::search::RoiSearchConfig bad_pca_dim;
-    bad_pca_dim.mode = irt::features::RoiFeatureMode::LegacyRoiAlign;
-    bad_pca_dim.pca_dim = -1;
-    expectIrtExceptionCode([&] { irt::search::RoiSearch search(bad_pca_dim); }, irt::Status::ERROR_INVALID_ARGUMENT);
-
-    irt::search::RoiSearchConfig missing_pca_dim;
-    missing_pca_dim.mode = irt::features::RoiFeatureMode::LegacyRoiAlign;
-    missing_pca_dim.use_pca = true;
-    missing_pca_dim.pca_dim = 0;
-    expectIrtExceptionCode([&] { irt::search::RoiSearch search(missing_pca_dim); },
-                           irt::Status::ERROR_INVALID_ARGUMENT);
 }
 
 TEST(RoiSearchTest, DefaultIndexPathUsesTimestampFaissFile)
@@ -201,12 +176,7 @@ TEST(RoiSearchTest, DefaultIndexPathUsesTimestampFaissFile)
 
 TEST(RoiSearchTest, SearchBeforeBuildThrowsInvalidOperation)
 {
-    irt::search::RoiSearchConfig config;
-    config.mode = irt::features::RoiFeatureMode::LegacyRoiAlign;
-    config.exact_search = false;
-    config.model_name   = "resnet18";
-    config.feature_name = "layer4";
-    irt::search::RoiSearch search(config);
+    irt::search::RoiSearch search;
 
     expectIrtExceptionCode([&] { search.search("query.jpg", {0.0f, 0.0f, 10.0f, 10.0f}); },
                            irt::Status::INVALID_OPERATION);

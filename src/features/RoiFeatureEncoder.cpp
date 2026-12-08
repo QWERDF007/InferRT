@@ -1,5 +1,4 @@
 #include <inferrt/features/RoiFeatureEncoder.hpp>
-#include "priv/LegacyRoiFeatureExtractor.hpp"
 #include "priv/ImageFeatureExtractor.hpp"
 #include "priv/RoiEmbeddingCore.hpp"
 #include <inferrt/core/Exception.hpp>
@@ -62,10 +61,6 @@ void appendRaster(const cv::Mat& image,const embedding::View& v,const std::vecto
 class RoiFeatureEncoder::Impl {
 public:
     Impl(const RoiFeatureConfig& config,const std::filesystem::path& weights):config_(config) {
-        if(config_.mode==RoiFeatureMode::LegacyRoiAlign) {
-            legacy_=std::make_unique<priv::LegacyRoiFeatureExtractor>(config_,weights);return;
-        }
-        embedding::require(!config_.use_pca,"Per-image PCA is not a shared semantic space; disable use_pca");
         embedding::require(config_.norm==FeatureNorm::L2,"Semantic ROI features require L2 norm");
         embedding::require(std::isfinite(config_.background_keep)&&config_.background_keep>=0&&config_.background_keep<=1,
                            "background_keep must be in [0,1]");
@@ -95,16 +90,15 @@ public:
         embedding::require(pre.input_channels==3&&(pre.dst_color==irt::ColorFormat::RGB||pre.dst_color==irt::ColorFormat::BGR),
                            "Semantic crop path requires three-channel RGB or BGR model input");
     }
-    int featureDim() const {return legacy_?legacy_->featureDim():d_*(config_.spatial_weight>0?5:1);}
+    int featureDim() const {return d_*(config_.spatial_weight>0?5:1);}
     RoiFeatureWorkStats workStats() const noexcept {return stats_;}
-    size_t maxBatchSize() const noexcept{return legacy_?legacy_->maxBatchSize():image_->maxBatchSize();}
+    size_t maxBatchSize() const noexcept{return image_->maxBatchSize();}
     std::vector<float> extract(const RoiFeatureItem& item){return extractItems({item});}
     std::vector<float> extractBatch(const std::vector<RoiFeatureItem>& items,size_t begin,size_t count) {
         embedding::require(begin<=items.size()&&count<=items.size()-begin,"Invalid ROI batch range");
         return extractItems(std::vector<RoiFeatureItem>(items.begin()+begin,items.begin()+begin+count));
     }
     std::vector<float> extractItems(const std::vector<RoiFeatureItem>& items) {
-        if(legacy_)return legacy_->extractItems(items);
         return extractAll(items,{});
     }
     std::vector<float> extractAll(const std::vector<RoiFeatureItem>& items,
@@ -118,12 +112,6 @@ public:
     }
     void extractTo(const std::vector<RoiFeatureItem>& items,const RoiFeatureEncoder::BatchConsumer& consume,
                    const std::function<void(size_t,size_t,size_t,size_t)>& progress) {
-        if(legacy_) {
-            auto features=legacy_->extractAll(items,progress);
-            std::vector<size_t> rows(items.size());std::iota(rows.begin(),rows.end(),0);
-            if(!items.empty())consume(rows,features);
-            return;
-        }
         const size_t dim=size_t(featureDim());
         std::map<std::filesystem::path,std::vector<size_t>> groups;
         for(size_t i=0;i<items.size();++i)groups[items[i].image_path].push_back(i);
@@ -195,7 +183,6 @@ public:
 private:
     RoiFeatureConfig config_;
     RoiFeatureWorkStats stats_;
-    std::unique_ptr<priv::LegacyRoiFeatureExtractor> legacy_;
     std::unique_ptr<priv::ImageFeatureExtractor> image_;
     int w_{},h_{},gh_{},gw_{},d_{};
 };

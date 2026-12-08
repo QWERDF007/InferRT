@@ -85,19 +85,6 @@ std::string absolutePathManifestValue(const fs::path &path)
 }
 
 /**
- * @brief 获取写入元数据的有效 PCA 维度。
- */
-int effectivePcaDim(const RoiSearchConfig &config) noexcept
-{
-    return config.use_pca ? config.pca_dim : 0;
-}
-
-const char *roiPcaModeName(const RoiSearchConfig &config) noexcept
-{
-    return config.use_pca ? "local_image" : "none";
-}
-
-/**
  * @brief 提取 ROI 条目的外部 ID。
  */
 std::vector<int64_t> roiItemIds(const std::vector<RoiSearchItem> &items)
@@ -158,15 +145,7 @@ irt::util::ManifestEntries roiSearchManifestEntries(const fs::path &index_path, 
         {     "index_storage",           priv::indexStorageName(config.index_storage)},
         {  "model_batch_size",                std::to_string(config.model_batch_size)},
         {        "index_kind",                            (config.exact_search ? "flat_ip" : priv::indexKindName(config))},
-        { "roi_pooled_height",                   std::to_string(config.pooled_height)},
-        {  "roi_pooled_width",                    std::to_string(config.pooled_width)},
-        {"roi_sampling_ratio",                  std::to_string(config.sampling_ratio)},
-        {       "roi_aligned",                               boolName(config.aligned)},
-        {       "roi_use_pca",                               boolName(config.use_pca)},
-        {      "roi_pca_mode",                                 roiPcaModeName(config)},
-        {       "roi_pca_dim",                std::to_string(effectivePcaDim(config))},
     };
-    entries.emplace_back("roi_mode", config.mode == features::RoiFeatureMode::CropMaskedMean ? "crop_masked_mean" : "legacy_roi_align");
     entries.emplace_back("roi_patch_size", std::to_string(config.patch_size));
     entries.emplace_back("roi_crop_margin", std::to_string(config.crop_margin));
     entries.emplace_back("roi_background_keep", std::to_string(config.background_keep));
@@ -274,22 +253,14 @@ bool existingRoiIndexMatchesConfig(const fs::path &index_path, const RoiSearchCo
     };
     if (!eq("kind", "roi_search") || !eq("model", config.model_name) || !eq("feature", config.feature_name)
         || !eq("norm", features::featureNormName(config.norm))
-        || !eq("roi_exact_search", boolName(config.exact_search))
-        || !eq("roi_mode", config.mode == features::RoiFeatureMode::CropMaskedMean ? "crop_masked_mean" : "legacy_roi_align"))
+        || !eq("roi_exact_search", boolName(config.exact_search)))
         return false;
-    if (config.mode == features::RoiFeatureMode::CropMaskedMean)
-        return eq("roi_patch_size", std::to_string(config.patch_size))
-            && eq("roi_crop_margin", std::to_string(config.crop_margin))
-            && eq("roi_background_keep", std::to_string(config.background_keep))
-            && eq("roi_spatial_weight", std::to_string(config.spatial_weight))
-            && eq("roi_max_detail_views", std::to_string(config.max_detail_views))
-            && eq("roi_detail_weight", std::to_string(config.detail_weight));
-    return eq("roi_pooled_height", std::to_string(config.pooled_height))
-        && eq("roi_pooled_width", std::to_string(config.pooled_width))
-        && eq("roi_sampling_ratio", std::to_string(config.sampling_ratio))
-        && eq("roi_aligned", boolName(config.aligned))
-        && eq("roi_use_pca", boolName(config.use_pca))
-        && eq("roi_pca_dim", std::to_string(effectivePcaDim(config)));
+    return eq("roi_patch_size", std::to_string(config.patch_size))
+        && eq("roi_crop_margin", std::to_string(config.crop_margin))
+        && eq("roi_background_keep", std::to_string(config.background_keep))
+        && eq("roi_spatial_weight", std::to_string(config.spatial_weight))
+        && eq("roi_max_detail_views", std::to_string(config.max_detail_views))
+        && eq("roi_detail_weight", std::to_string(config.detail_weight));
 }
 
 } // namespace
@@ -313,25 +284,6 @@ RoiSearch::Impl::Impl(RoiSearchConfig config)
     if (config_.feature_name.empty())
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "feature name must not be empty");
-    }
-    if (config_.mode == features::RoiFeatureMode::LegacyRoiAlign)
-    {
-        if (config_.pooled_height <= 0 || config_.pooled_width <= 0)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "ROI pooled size must be positive");
-        }
-        if (config_.sampling_ratio < -1)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "ROI sampling ratio must be -1 or non-negative");
-        }
-        if (config_.pca_dim < 0)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "ROI PCA dim must be non-negative");
-        }
-        if (config_.use_pca && config_.pca_dim <= 0)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "ROI PCA dim must be positive when PCA is enabled");
-        }
     }
     features::validateFeatureExtractionConfig(config_, "RoiSearch");
     priv::validateIndexOptions(config_, "RoiSearch");
@@ -423,16 +375,6 @@ void RoiSearch::Impl::load(const fs::path &weights_file, const fs::path &index_f
         faiss_bundle = priv::loadConfiguredFaissIndex(load_index_path, priv::faissBuildSettings(config_));
     }
 
-    if (config_.use_pca)
-    {
-        const auto expected_dim
-            = static_cast<faiss::idx_t>(config_.pca_dim * config_.pooled_height * config_.pooled_width);
-        if (!faiss_bundle.index || faiss_bundle.index->d != expected_dim)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "ROI local PCA dim does not match Faiss index dim");
-        }
-    }
     if (!faiss_bundle.index || static_cast<faiss::idx_t>(ids.size()) != faiss_bundle.index->ntotal)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
@@ -672,9 +614,11 @@ std::vector<RoiSearchResult> RoiSearch::Impl::search(const RoiSearchItem &query,
 
 features::RoiFeatureWorkStats RoiSearch::Impl::featureWorkStats() const noexcept
 {
-    if(extractor_)return extractor_->workStats();
-    features::RoiFeatureWorkStats stats;stats.available=config_.mode==features::RoiFeatureMode::CropMaskedMean;
-    return stats; // a disk-loaded library has performed no image inference
+    if (extractor_)
+    {
+        return extractor_->workStats();
+    }
+    return {}; // a disk-loaded library has performed no image inference
 }
 
 const faiss::IndexFlat *RoiSearch::Impl::getHostFlatIndex() const noexcept

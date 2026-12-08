@@ -1,10 +1,13 @@
 #pragma once
 #include <inferrt/features/Export.h>
 #include <inferrt/features/RoiFeature.hpp>
+#include <inferrt/model/IModelConfig.hpp>
 #include <inferrt/ops/HDBSCAN.hpp>
 #include <opencv2/core/mat.hpp>
 
+#include <filesystem>
 #include <memory>
+#include <string>
 
 namespace irt::features {
 struct RoiPatchHit
@@ -13,12 +16,24 @@ struct RoiPatchHit
     float   score;
 };
 
+/** Configuration used when building and caching a TensorRT engine from weights (.wts/.safetensors/.pt/.pth). */
+struct RoiPatchConfig
+{
+    std::string           model_name{kDefaultRoiFeatureModelName}; ///< Registered backbone name.
+    int                   input_size{80};                        ///< Square crop input edge in pixels.
+    int                   max_batch{50};                         ///< Max dynamic batch size (1..50).
+    model::ModelPrecision precision{model::ModelPrecision::FP16};///< TensorRT build precision.
+    std::filesystem::path cache_dir{};                           ///< Optional engine cache directory; empty places beside weights.
+};
+
 /** GPU-resident gallery. ROI coordinates refer to the supplied image; paths are ignored.
- *  The engine must expose a CLS vector and a square patch-token grid. Calls are serial. */
+ *  Accepts a serialized TensorRT engine (exposing CLS and square patch tokens) or model weights
+ *  (.wts/.safetensors/.pt/.pth), automatically building and caching the engine for weights inputs. Calls are serial. */
 class INFERRT_FEATURES_API RoiPatchLibrary
 {
 public:
-    explicit RoiPatchLibrary(const std::filesystem::path &engine, int device = 0);
+    explicit RoiPatchLibrary(const std::filesystem::path &model_file, int device = 0);
+    RoiPatchLibrary(const std::filesystem::path &weights_file, RoiPatchConfig config, int device = 0);
     ~RoiPatchLibrary();
     /// Save the independent FP16 gallery; the TensorRT engine is not embedded.
     void                                  saveIndex(const std::filesystem::path &path) const;

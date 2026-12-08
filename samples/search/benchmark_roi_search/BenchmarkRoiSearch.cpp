@@ -230,7 +230,6 @@ int main(int argc, char *argv[])
         // 2. Extract Real Features with DINOv3 ViT-S/16 (CropMaskedMean)
         std::cout << "\n[Stage 2] Building ROI Index & Extracting Features (DINOv3 ViT-S/16)..." << std::endl;
         irt::search::RoiSearchConfig config;
-        config.mode = irt::features::RoiFeatureMode::CropMaskedMean;
         config.exact_search = true;
         config.faiss_backend = irt::search::FaissBackend::CPU;
         config.model_name = "dinov3_vits16";

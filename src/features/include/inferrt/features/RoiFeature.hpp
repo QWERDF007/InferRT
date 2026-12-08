@@ -19,12 +19,6 @@ inline constexpr const char *kDefaultRoiFeatureModelName = "dinov3_vits16";
 /// 默认 ROI 特征张量名称。
 inline constexpr const char *kDefaultRoiFeatureName = "x_norm_patchtokens";
 
-/// 默认 ROIAlign 输出高度。
-inline constexpr int kDefaultRoiFeaturePooledHeight = 7;
-
-/// 默认 ROIAlign 输出宽度。
-inline constexpr int kDefaultRoiFeaturePooledWidth = 7;
-
 /**
  * @brief 原图像素坐标系下的 ROI 框。
  */
@@ -41,8 +35,6 @@ struct RoiFeatureBox
  */
 struct RoiFeaturePoint { float x{0}, y{0}; };
 
-enum class RoiFeatureMode { CropMaskedMean, LegacyRoiAlign };
-
 struct RoiFeatureItem
 {
     int64_t               roi_id{0};  ///< 调用方提供的 ROI 唯一 ID。
@@ -53,7 +45,7 @@ struct RoiFeatureItem
 };
 
 struct RoiFeatureWorkStats {
-    bool available{false}; // Tracked in semantic crop mode; legacy counters are not provided.
+    bool available{false}; // True when semantic feature extraction has run on this instance.
     size_t decoded_images{0};
     size_t encoded_views{0};
     size_t forward_batches{0};
@@ -61,8 +53,7 @@ struct RoiFeatureWorkStats {
 
 
 /**
- * @brief ROIAlign 与模型特征提取共用配置。
- *
+ * @brief ROI 语义裁剪与模型特征提取共用配置。
  */
 struct RoiFeatureConfig : public FeatureExtractionConfig
 {
@@ -72,13 +63,6 @@ struct RoiFeatureConfig : public FeatureExtractionConfig
         feature_name = kDefaultRoiFeatureName;
     }
 
-    int  pooled_height{kDefaultRoiFeaturePooledHeight}; ///< ROIAlign 输出高度。
-    int  pooled_width{kDefaultRoiFeaturePooledWidth};   ///< ROIAlign 输出宽度。
-    int  sampling_ratio{-1};                             ///< ROIAlign 采样率，-1 表示自适应。
-    bool aligned{false};                                 ///< 是否使用 aligned ROIAlign 坐标规则。
-    bool use_pca{false};                                 ///< 仅旧模式对照；新语义模式拒绝逐图 PCA。
-    int  pca_dim{0};                                     ///< 局部 PCA 输出通道数。
-    RoiFeatureMode mode{RoiFeatureMode::CropMaskedMean};
     int patch_size{16};                     // DINOv2: 14; DINOv3: 16.
     float crop_margin{0.05f};               // Fraction per side in original coordinates.
     float background_keep{1.0f};            // 1=natural context; .25 is an optional ablation.

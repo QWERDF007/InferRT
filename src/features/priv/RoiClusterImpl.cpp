@@ -68,25 +68,6 @@ RoiCluster::Impl::Impl(RoiClusterConfig config)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "feature name must not be empty");
     }
-    if (config_.mode == RoiFeatureMode::LegacyRoiAlign)
-    {
-        if (config_.pooled_height <= 0 || config_.pooled_width <= 0)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "ROI pooled size must be positive");
-        }
-        if (config_.sampling_ratio < -1)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "ROI sampling ratio must be -1 or non-negative");
-        }
-        if (config_.pca_dim < 0)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "ROI PCA dim must be non-negative");
-        }
-        if (config_.use_pca && config_.pca_dim <= 0)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "ROI PCA dim must be positive when PCA is enabled");
-        }
-    }
     validateFeatureExtractionConfig(config_, "RoiCluster");
 }
 

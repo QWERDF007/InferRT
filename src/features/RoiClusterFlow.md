@@ -15,7 +15,6 @@
 `RoiClusterConfig` 继承自 `RoiFeatureConfig` 并聚合 `irt::ops::HDBSCANConfig`：
 
 - **特征配置（继承自 RoiFeatureConfig）**：
-  - `mode`：特征提取模式，默认 `RoiFeatureMode::CropMaskedMean`。
   - `model_name`：默认 `dinov3_vits16`。
   - `feature_name`：默认 `x_norm_patchtokens`。
   - `patch_size`：默认 `16`。
