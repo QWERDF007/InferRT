@@ -1,5 +1,16 @@
 #pragma once
 
+/**
+ * @file ExecutionContract.hpp
+ * @brief 后端无关的模型与执行引擎核心执行契约。
+ *
+ * 定义张量方向与元信息（``TensorIOMode``、``TensorInfo``）、执行选项与能力标志
+ * （``ExecuteOptions``、``ExecutionCapabilities``）、具名缓冲区归一化入口
+ * （``normalizeExecutionBuffers``），以及四层抽象执行接口（``IExecutionDescriptor``、
+ * ``IExecutionPlan``、``IExecutableModel``、``ITensorRuntimeSession``），
+ * 将不可变执行计划与并发隔离会话解耦，供 ``model`` 与 ``engine`` 模块共同遵循。
+ */
+
 #include <inferrt/core/Export.h>
 #include <inferrt/core/Tensor.hpp>
 

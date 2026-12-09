@@ -1,5 +1,14 @@
 #pragma once
 
+/**
+ * @file IModel.hpp
+ * @brief 模型模块对外统一门面 ``IModel`` 公共接口声明。
+ *
+ * 基于 ``core`` 层的 ``irt::IExecutableModel`` 契约与不透明 PImpl 实现指针，
+ * 将具体网络拓扑与底层推理后端（TensorRT、ONNX Runtime、OpenVINO）隔离在库内部，
+ * 向外部提供统一的模型构建、缓存加载、配置管理、张量查询、流控制与同步/并发推理入口。
+ */
+
 #include "IModelConfig.hpp"
 
 #include <inferrt/core/ExecutionContract.hpp>

@@ -1,5 +1,15 @@
 #pragma once
 
+/**
+ * @file PreprocessSpec.hpp
+ * @brief 跨 CPU 与 CUDA 后端共享的图像预处理规范与几何映射契约（单一真相源）。
+ *
+ * 定义色彩格式、插值方式、缩放/填充模式与归一化参数配置（``PreprocessSpec``），
+ * 以及统一的源图到目标张量几何解析结果与计算入口（``PreprocessGeometry``、
+ * ``resolvePreprocessGeometry``），确保 CPU 预处理、``cvcuda`` GPU 核函数、
+ * ``engine`` 流水线、``model`` 工具类与后处理坐标反算保持严格一致。
+ */
+
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/Status.hpp>
 #include <inferrt/core/Tensor.hpp>
@@ -14,15 +24,23 @@
 
 namespace irt {
 
+/**
+ * @brief 图像像素通道色彩格式枚举。
+ */
 enum class ColorFormat
 {
-    BGR,
-    RGB,
-    GRAY,
-    BGRA,
-    RGBA,
+    BGR,  ///< 3 通道蓝-绿-红顺序（OpenCV 默认格式）。
+    RGB,  ///< 3 通道红-绿-蓝顺序。
+    GRAY, ///< 单通道灰度格式。
+    BGRA, ///< 4 通道蓝-绿-红-透明度顺序。
+    RGBA, ///< 4 通道红-绿-蓝-透明度顺序。
 };
 
+/**
+ * @brief 获取指定色彩格式对应的通道数。
+ * @param format 图像色彩格式枚举值。
+ * @return 对应的通道数量（``GRAY`` 为 ``1``，``BGR``/``RGB`` 为 ``3``，``BGRA``/``RGBA`` 为 ``4``；未知值返回 ``0``）。
+ */
 [[nodiscard]] inline constexpr int colorChannels(const ColorFormat format) noexcept
 {
     switch (format)
@@ -39,57 +57,80 @@ enum class ColorFormat
     return 0;
 }
 
+/**
+ * @brief 图像缩放重采样插值方式枚举。
+ */
 enum class Interpolation
 {
-    Nearest,
-    Linear,
-    Cubic,
-    Area,
+    Nearest, ///< 最近邻插值。
+    Linear,  ///< 双线性插值。
+    Cubic,   ///< 双三次插值。
+    Area,    ///< 区域像素关系重采样（常用于下采样）。
 };
 
+/**
+ * @brief 源图到目标输入尺寸的几何适配模式枚举。
+ */
 enum class PaddingMode
 {
-    DirectResize,
-    Letterbox,
-    CenterCrop,
+    DirectResize, ///< 两轴独立直接拉伸至目标宽高，无填充与裁剪。
+    Letterbox,    ///< 保持纵横比等比缩放至目标框内，并在剩余区域补边。
+    CenterCrop,   ///< 保持纵横比按短边对齐缩放后，从中心裁剪出目标宽高。
 };
 
+/**
+ * @brief ``PaddingMode::Letterbox`` 模式下缩放图像的对齐方式枚举。
+ */
 enum class PaddingAlignment
 {
-    Center,
-    TopLeft,
+    Center,  ///< 缩放图居中放置，四周均匀补边。
+    TopLeft, ///< 缩放图贴齐左上角（``pad_left = pad_top = 0``），仅在右侧和底部补边。
 };
 
+/**
+ * @brief 图像预处理的执行后端枚举。
+ */
 enum class PreprocessBackend
 {
-    CPU,
-    CUDA,
+    CPU,  ///< 在 CPU 侧执行预处理（通常基于 OpenCV）。
+    CUDA, ///< 在 GPU 侧执行预处理（基于 ``cvcuda`` CUDA 核函数）。
 };
 
+/**
+ * @brief 跨 CPU 与 CUDA 后端共享的图像预处理规范（单一真相源）。
+ *
+ * 统一定义源图与目标张量的尺寸、色彩转换、缩放/填充模式、线性归一化参数
+ * ``(pixel * scale - mean[c]) / stddev[c]`` 以及输出张量布局与数据类型。
+ */
 struct PreprocessSpec
 {
-    int             input_width{0};
-    int             input_height{0};
-    int             input_channels{3};
-    // Zero means the source channel count is derived from src_color.
-    int             source_channels{0};
-    ColorFormat     src_color{ColorFormat::BGR};
-    ColorFormat     dst_color{ColorFormat::RGB};
-    Interpolation   interpolation{Interpolation::Linear};
-    PaddingMode     padding_mode{PaddingMode::DirectResize};
-    PaddingAlignment padding_alignment{PaddingAlignment::Center};
-    PreprocessBackend backend{PreprocessBackend::CPU};
-    int             source_width{0};
-    int             source_height{0};
-    float           pad_value{114.0f};
-    // When true, letterbox padding is inserted after normalization and is zero in tensor space.
-    bool            pad_after_normalize{false};
-    std::vector<float> mean{0.485f, 0.456f, 0.406f};
-    std::vector<float> stddev{0.229f, 0.224f, 0.225f};
-    float           scale{1.0f / 255.0f};
-    TensorLayout    output_layout{TensorLayout::NCHW};
-    TensorDataType  output_dtype{TensorDataType::F32};
+    int               input_width{0};                         ///< 目标网络输入宽度（像素）。
+    int               input_height{0};                        ///< 目标网络输入高度（像素）。
+    int               input_channels{3};                      ///< 目标输出通道数，须与 ``colorChannels(dst_color)`` 一致。
+    int               source_channels{0};                     ///< 源图通道数；为 ``0`` 时按 ``src_color`` 自动推导。
+    ColorFormat       src_color{ColorFormat::BGR};            ///< 源图像色彩格式。
+    ColorFormat       dst_color{ColorFormat::RGB};            ///< 目标张量色彩格式。
+    Interpolation     interpolation{Interpolation::Linear};   ///< 缩放阶段使用的插值算法。
+    PaddingMode       padding_mode{PaddingMode::DirectResize};///< 几何缩放与填充/裁剪模式。
+    PaddingAlignment  padding_alignment{PaddingAlignment::Center}; ///< Letterbox 模式下的对齐方式。
+    PreprocessBackend backend{PreprocessBackend::CPU};        ///< 预处理执行后端（CPU 或 CUDA）。
+    int               source_width{0};                        ///< 预期源图宽度；为 ``0`` 表示不固定源图尺寸（需与 ``source_height`` 同时省略或同时为正）。
+    int               source_height{0};                       ///< 预期源图高度；为 ``0`` 表示不固定源图尺寸（需与 ``source_width`` 同时省略或同时为正）。
+    float             pad_value{114.0f};                      ///< Letterbox 像素空间填充值（``pad_after_normalize == false`` 时生效）。
+    bool              pad_after_normalize{false};             ///< 为 ``true`` 时先归一化再在张量空间对 Letterbox 填充区补 ``0.0f``（仅允许配合 ``PaddingMode::Letterbox``）。
+    std::vector<float> mean{0.485f, 0.456f, 0.406f};          ///< 各通道归一化均值，长度须等于 ``input_channels``。
+    std::vector<float> stddev{0.229f, 0.224f, 0.225f};        ///< 各通道归一化标准差，长度须等于 ``input_channels`` 且绝对值不小于 ``1e-7f``。
+    float             scale{1.0f / 255.0f};                   ///< 像素值缩放系数（归一化前与像素相乘）。
+    TensorLayout      output_layout{TensorLayout::NCHW};      ///< 输出张量内存布局（仅支持 ``NCHW`` 或 ``CHW``）。
+    TensorDataType    output_dtype{TensorDataType::F32};      ///< 输出张量数据类型（当前固定要求 ``TensorDataType::F32``）。
 
+    /**
+     * @brief 校验当前预处理规范各字段的合法性与自洽性。
+     * @param require_geometry 为 ``true`` 时要求 ``input_width`` 与 ``input_height`` 均严格为正；
+     *                         为 ``false`` 时允许两者同时为 ``0``（延迟绑定几何尺寸）。
+     * @throws irt::Exception 当尺寸、通道与色彩匹配、均值/标准差、填充对齐、布局、输出类型或有限数值检查
+     *                        任一项不满足时抛出 ``Status::ERROR_INVALID_ARGUMENT``。
+     */
     void validate(bool require_geometry = true) const
     {
         if (input_channels <= 0
@@ -157,29 +198,35 @@ struct PreprocessSpec
 };
 
 /**
- * @brief Resolved image geometry shared by all preprocessing backends.
+ * @brief 所有预处理后端与后处理坐标反算共享的已解析图像几何信息。
  *
- * The resize dimensions are the concrete raster dimensions after rounding.
- * Padding and crop offsets are measured in the target raster coordinate
- * system.  `scale` is the isotropic source-to-resized scale used by
- * letterbox and center-crop; direct resize keeps the historical minimum-axis
- * value because its two axes may be stretched independently.
+ * ``resized_width`` / ``resized_height`` 为取整后的实际缩放栅格尺寸；
+ * 填充与裁剪偏移均以目标栅格坐标系计量。``scale`` 在 ``Letterbox`` 与 ``CenterCrop`` 模式下
+ * 表示源图到缩放图的各向同性缩放比；在 ``DirectResize`` 模式下保留两轴缩放比的较小值
+ * （因为两轴可能独立拉伸）。
  */
 struct PreprocessGeometry
 {
-    int   original_width{0};
-    int   original_height{0};
-    int   resized_width{0};
-    int   resized_height{0};
-    int   pad_left{0};
-    int   pad_top{0};
-    int   crop_left{0};
-    int   crop_top{0};
-    float scale{1.0F};
+    int   original_width{0};  ///< 源图像原始宽度（像素）。
+    int   original_height{0}; ///< 源图像原始高度（像素）。
+    int   resized_width{0};   ///< 缩放后的图像宽度（像素）。
+    int   resized_height{0};  ///< 缩放后的图像高度（像素）。
+    int   pad_left{0};        ///< Letterbox 左侧填充像素数。
+    int   pad_top{0};         ///< Letterbox 顶部填充像素数。
+    int   crop_left{0};       ///< CenterCrop 左侧裁剪起始偏移（像素）。
+    int   crop_top{0};        ///< CenterCrop 顶部裁剪起始偏移（像素）。
+    float scale{1.0F};        ///< 源图到缩放图的缩放比例。
 };
 
 namespace detail {
 
+/**
+ * @brief 将浮点缩放尺寸安全舍入为合法正整数像素维度。
+ * @param value 待舍入的浮点尺寸值（须有限且大于 ``0``；小于 ``1.0`` 时下限钳位为 ``1``）。
+ * @param axis 维度名称（如 ``"width"`` / ``"height"``），用于异常信息定位。
+ * @return 四舍五入且在 ``[1, INT_MAX]`` 范围内的整数维度。
+ * @throws irt::Exception 当 ``value`` 非有限、非正或舍入结果超出 ``int`` 范围时抛出 ``Status::ERROR_INVALID_ARGUMENT``。
+ */
 [[nodiscard]] inline int roundPreprocessDimension(const double value, const char *axis)
 {
     if (!std::isfinite(value) || value <= 0.0)
@@ -202,7 +249,18 @@ namespace detail {
 
 } // namespace detail
 
-/** Resolve concrete resize, padding, and crop geometry for one source image. */
+/**
+ * @brief 根据预处理规范与单张源图尺寸，解析具体的缩放、填充与裁剪几何参数。
+ * @param spec 预处理规范（函数内部会先调用 ``spec.validate()`` 校验）。
+ * @param source_width 源图像实际宽度（须为正；若 ``spec.source_width != 0`` 则须精确相等）。
+ * @param source_height 源图像实际高度（须为正；若 ``spec.source_height != 0`` 则须精确相等）。
+ * @return 已解析的 ``PreprocessGeometry``，按 ``spec.padding_mode`` 分别计算：
+ *   - ``DirectResize``：直接拉伸至目标宽高，``pad``/``crop`` 均为 ``0``；
+ *   - ``Letterbox``：按 ``min(dst_w / src_w, dst_h / src_h)`` 等比缩放，按 ``padding_alignment`` 计算补边偏移；
+ *   - ``CenterCrop``：按 ``max(dst_w / src_w, dst_h / src_h)`` 短边对齐缩放，并计算居中裁剪偏移。
+ * @throws irt::Exception 当规范非法、源图尺寸非正、与 ``spec`` 预期源尺寸不一致或填充模式不受支持时抛出
+ *                        ``Status::ERROR_INVALID_ARGUMENT``。
+ */
 [[nodiscard]] inline PreprocessGeometry resolvePreprocessGeometry(const PreprocessSpec &spec, const int source_width,
                                                                   const int source_height)
 {
