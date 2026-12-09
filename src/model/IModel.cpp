@@ -9,6 +9,11 @@ namespace irt::model {
 
 namespace {
 
+/**
+ * @brief 校验 IModel 句柄是否持有有效的内部实现。
+ * @param impl 指向底层模型实现的独占指针。
+ * @throws irt::Exception 当 ``impl`` 为空（默认构造或已移动状态）时抛出 ``Status::INVALID_OPERATION``。
+ */
 void ensureValid(const IModel::ImplementationPtr &impl)
 {
     if (!impl)
