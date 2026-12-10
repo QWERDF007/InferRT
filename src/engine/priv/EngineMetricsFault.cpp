@@ -12,13 +12,12 @@ EngineMetricsFault::EngineMetricsFault(const size_t fault_history_capacity) noex
 
 bool EngineMetricsFault::tryStartBatch(const size_t max_inflight_batches)
 {
-    std::lock_guard lock(metrics_mutex_);
-    if (metrics_.inflight_batches >= max_inflight_batches)
+    auto count = inflightBatches();
+    while (count < max_inflight_batches)
     {
-        return false;
+        if (inflight_batches_.compare_exchange_weak(count, count + 1)) return true;
     }
-    ++metrics_.inflight_batches;
-    return true;
+    return false;
 }
 
 bool EngineMetricsFault::finishBatch(const BatchPtr &batch)
@@ -28,18 +27,22 @@ bool EngineMetricsFault::finishBatch(const BatchPtr &batch)
         return false;
     }
     std::lock_guard lock(metrics_mutex_);
-    if (metrics_.inflight_batches > 0)
-    {
-        --metrics_.inflight_batches;
-    }
+    auto count = inflightBatches();
+    while (count && !inflight_batches_.compare_exchange_weak(count, count - 1)) {}
+    metrics_.d2h_bytes += batch->d2h_bytes;
+    metrics_.materialized_bytes += batch->materialized_bytes.load(std::memory_order_relaxed);
     ++metrics_.completed_batches;
     return true;
 }
 
+size_t EngineMetricsFault::inflightBatches() const noexcept
+{
+    return inflight_batches_.load(std::memory_order_acquire);
+}
+
 void EngineMetricsFault::clearInflightBatches() noexcept
 {
-    std::lock_guard lock(metrics_mutex_);
-    metrics_.inflight_batches = 0;
+    inflight_batches_.store(0, std::memory_order_release);
 }
 
 void EngineMetricsFault::recordBatchLatency(const BatchState &batch)
@@ -111,7 +114,9 @@ void EngineMetricsFault::recordRequestTerminal(const FailureKind kind)
 EngineMetricsSnapshot EngineMetricsFault::snapshot() const
 {
     std::lock_guard lock(metrics_mutex_);
-    return metrics_;
+    auto snapshot = metrics_;
+    snapshot.inflight_batches = inflightBatches();
+    return snapshot;
 }
 
 void EngineMetricsFault::recordFault(const FaultStage stage, const int device_id, const RequestPtr &request,

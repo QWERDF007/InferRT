@@ -8,6 +8,23 @@ namespace irt::cvcuda {
 
 using irt::ProtectCall;
 
+IRTStatus resizeRegion(const uint8_t *src, uint8_t *dst, cv::Size source, cv::Size resized, cv::Rect window,
+                       int channels, int interpolation, cudaStream_t stream)
+{
+    return ProtectCall([&] {
+        if (!src || !dst || channels < 1 || channels > 4 || source.width <= 0 || source.height <= 0 ||
+            window.width <= 0 || window.height <= 0 || window.x < 0 || window.y < 0 ||
+            resized.width <= 0 || resized.height <= 0 || window.x > resized.width - window.width ||
+            window.y > resized.height - window.height ||
+            int64_t(source.width) * source.height > INT_MAX / channels ||
+            int64_t(window.width) * window.height > INT_MAX / channels)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid resize source or output window");
+        priv::ResizeImpl<uint8_t>::RunResize(src, dst, {source.width, source.height}, source.width * channels,
+            {window.width, window.height, window.x, window.y, resized.width, resized.height}, window.width * channels,
+            channels, interpolation, stream);
+    });
+}
+
 template<typename T>
 IRTStatus resize(const T *d_src, T *d_dst, cv::Size ssize, cv::Size dsize, const int CH, const int interpolation,
                  cudaStream_t stream)

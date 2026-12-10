@@ -2,10 +2,13 @@
 
 #include <inferrt/core/Exception.hpp>
 
+#include <iterator>
+
 namespace irt::engine::priv {
 
-CompletionOrder::CompletionOrder(EngineMetricsFault &metrics) noexcept
+CompletionOrder::CompletionOrder(EngineMetricsFault &metrics, const size_t max_idle_sources) noexcept
     : metrics_(metrics)
+    , max_idle_sources_(max_idle_sources)
 {
 }
 
@@ -28,8 +31,14 @@ void CompletionOrder::registerRequest(const RequestPtr &request)
                              static_cast<unsigned long long>(request->id));
     }
 
-    request->source_sequence = next_source_submit_[request->source_id]++;
-    next_source_deliver_.try_emplace(request->source_id, 0);
+    auto &source = sources_[request->source_id];
+    if (source.in_idle_list)
+    {
+        idle_sources_.erase(source.idle_it);
+        source.in_idle_list = false;
+    }
+    request->source_sequence = source.next_submit++;
+    ++source.active_count;
     active_requests_.emplace(request->id, request);
 }
 
@@ -60,20 +69,26 @@ bool CompletionOrder::cancel(const uint64_t request_id)
         request->finished.store(true);
         active_requests_.erase(found);
         metrics_.recordRequestTerminal(FailureKind::Cancelled);
+        auto [source_it, _] = sources_.try_emplace(request->source_id);
+        auto &source        = source_it->second;
+        if (source.active_count > 0)
+        {
+            --source.active_count;
+        }
         PendingCompletion completion{request, false, {}, cancelledError()};
         if (request->preserve_source_order)
         {
-            pending_source_completions_[request->source_id].emplace(request->source_sequence,
-                                                                      std::move(completion));
+            source.pending_completions.emplace(request->source_sequence, std::move(completion));
         }
         else
         {
             ready.push_back(std::move(completion));
-            unordered_delivered_sequences_[request->source_id].insert(request->source_sequence);
+            source.unordered_delivered.insert(request->source_sequence);
         }
-        collectOrderedCompletionsLocked(ready, request->source_id);
+        collectOrderedCompletionsLocked(ready, source_it);
+        fulfill(std::move(ready));
+        markIdleIfDrainedLocked(source_it);
     }
-    fulfill(std::move(ready));
     return true;
 }
 
@@ -96,19 +111,26 @@ void CompletionOrder::completeSuccess(const RequestPtr &request, InferenceResult
         result.source_sequence = request->source_sequence;
         active_requests_.erase(request->id);
         metrics_.recordRequestSuccess();
+        auto [source_it, _] = sources_.try_emplace(request->source_id);
+        auto &source        = source_it->second;
+        if (source.active_count > 0)
+        {
+            --source.active_count;
+        }
         PendingCompletion completion{request, true, std::move(result), nullptr};
         if (request->preserve_source_order)
         {
-            pending_source_completions_[request->source_id].emplace(request->source_sequence, std::move(completion));
+            source.pending_completions.emplace(request->source_sequence, std::move(completion));
         }
         else
         {
             ready.push_back(std::move(completion));
-            unordered_delivered_sequences_[request->source_id].insert(request->source_sequence);
+            source.unordered_delivered.insert(request->source_sequence);
         }
-        collectOrderedCompletionsLocked(ready, request->source_id);
+        collectOrderedCompletionsLocked(ready, source_it);
+        fulfill(std::move(ready));
+        markIdleIfDrainedLocked(source_it);
     }
-    fulfill(std::move(ready));
 }
 
 void CompletionOrder::completeFailure(const RequestPtr &request, const std::exception_ptr error,
@@ -148,44 +170,75 @@ void CompletionOrder::completeFailure(const RequestPtr &request, const std::exce
         }
         active_requests_.erase(request->id);
         metrics_.recordRequestTerminal(kind);
+        auto [source_it, _] = sources_.try_emplace(request->source_id);
+        auto &source        = source_it->second;
+        if (source.active_count > 0)
+        {
+            --source.active_count;
+        }
         PendingCompletion completion{request, false, {}, std::move(resolved_error)};
         if (request->preserve_source_order)
         {
-            pending_source_completions_[request->source_id].emplace(request->source_sequence, std::move(completion));
+            source.pending_completions.emplace(request->source_sequence, std::move(completion));
         }
         else
         {
             ready.push_back(std::move(completion));
-            unordered_delivered_sequences_[request->source_id].insert(request->source_sequence);
+            source.unordered_delivered.insert(request->source_sequence);
         }
-        collectOrderedCompletionsLocked(ready, request->source_id);
+        collectOrderedCompletionsLocked(ready, source_it);
+        fulfill(std::move(ready));
+        markIdleIfDrainedLocked(source_it);
     }
-    fulfill(std::move(ready));
 }
 
 void CompletionOrder::collectOrderedCompletionsLocked(std::vector<PendingCompletion> &ready,
-                                                       const std::string &source_id)
+                                                       const SourceMap::iterator       source_it)
 {
-    auto &next_sequence = next_source_deliver_[source_id];
-    auto &unordered     = unordered_delivered_sequences_[source_id];
-    auto &pending       = pending_source_completions_[source_id];
+    auto &source = source_it->second;
     for (;;)
     {
-        const auto unordered_it = unordered.find(next_sequence);
-        if (unordered_it != unordered.end())
+        const auto unordered_it = source.unordered_delivered.find(source.next_deliver);
+        if (unordered_it != source.unordered_delivered.end())
         {
-            unordered.erase(unordered_it);
-            ++next_sequence;
+            source.unordered_delivered.erase(unordered_it);
+            ++source.next_deliver;
             continue;
         }
-        const auto pending_it = pending.find(next_sequence);
-        if (pending_it == pending.end())
+        const auto pending_it = source.pending_completions.find(source.next_deliver);
+        if (pending_it == source.pending_completions.end())
         {
             break;
         }
         ready.push_back(std::move(pending_it->second));
-        pending.erase(pending_it);
-        ++next_sequence;
+        source.pending_completions.erase(pending_it);
+        ++source.next_deliver;
+    }
+}
+
+void CompletionOrder::markIdleIfDrainedLocked(const SourceMap::iterator source_it)
+{
+    auto &source = source_it->second;
+    if (source.active_count != 0 || !source.pending_completions.empty() || !source.unordered_delivered.empty())
+    {
+        return;
+    }
+    if (max_idle_sources_ == 0)
+    {
+        sources_.erase(source_it);
+        return;
+    }
+    if (source.in_idle_list)
+    {
+        idle_sources_.erase(source.idle_it);
+    }
+    idle_sources_.push_back(source_it->first);
+    source.idle_it      = std::prev(idle_sources_.end());
+    source.in_idle_list = true;
+    while (idle_sources_.size() > max_idle_sources_)
+    {
+        sources_.erase(idle_sources_.front());
+        idle_sources_.pop_front();
     }
 }
 
@@ -239,15 +292,15 @@ void CompletionOrder::shutdown()
             }
         }
         active_requests_.clear();
-        for (auto &[source_id, pending] : pending_source_completions_)
+        for (auto &[source_id, source] : sources_)
         {
-            for (auto &[sequence, completion] : pending)
+            for (auto &[sequence, completion] : source.pending_completions)
             {
                 remaining_by_source[source_id].emplace(sequence, std::move(completion));
             }
         }
-        pending_source_completions_.clear();
-        unordered_delivered_sequences_.clear();
+        sources_.clear();
+        idle_sources_.clear();
 
         for (auto &[source_id, completions] : remaining_by_source)
         {
@@ -256,14 +309,20 @@ void CompletionOrder::shutdown()
                 remaining.push_back(std::move(completion));
             }
         }
+        fulfill(std::move(remaining));
     }
-    fulfill(std::move(remaining));
 }
 
 size_t CompletionOrder::activeCount() const
 {
     std::lock_guard lock(mutex_);
     return active_requests_.size();
+}
+
+size_t CompletionOrder::trackedSourceCount() const
+{
+    std::lock_guard lock(mutex_);
+    return sources_.size();
 }
 
 } // namespace irt::engine::priv

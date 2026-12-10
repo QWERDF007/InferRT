@@ -121,24 +121,31 @@ private:
     std::vector<irt::BufferView>          buffers_;
 };
 
-template<typename Run>
-double measure(int repeat, Run &&run)
+double percentile(const std::vector<double> &sorted, double q)
 {
-    const auto start = std::chrono::steady_clock::now();
-    for (int index = 0; index < repeat; ++index)
-    {
-        run();
-    }
-    const auto end = std::chrono::steady_clock::now();
-    return std::chrono::duration<double, std::milli>(end - start).count();
+    return sorted[static_cast<size_t>(std::ceil(q * sorted.size())) - 1];
 }
 
-void printSyncResult(std::string_view name, int repeat, double elapsed_ms)
+template<typename Run>
+void measureSync(std::string_view name, int repeat, Run &&run)
 {
-    const double latency = elapsed_ms / static_cast<double>(repeat);
-    const double fps     = 1000.0 / latency;
+    std::vector<double> samples;
+    samples.reserve(repeat);
+    const auto start = std::chrono::steady_clock::now();
+    auto previous = start;
+    for (int i = 0; i < repeat; ++i)
+    {
+        run();
+        const auto now = std::chrono::steady_clock::now();
+        samples.push_back(std::chrono::duration<double, std::milli>(now - previous).count());
+        previous = now;
+    }
+    const double mean = std::chrono::duration<double, std::milli>(previous - start).count() / repeat;
+    std::sort(samples.begin(), samples.end());
     std::cout << std::left << std::setw(22) << name << " average_latency=" << std::fixed << std::setprecision(3)
-              << latency << " ms, throughput=" << std::setprecision(2) << fps << " images/s" << '\n';
+              << mean << " ms, p50=" << percentile(samples, .50) << " ms, p95=" << percentile(samples, .95)
+              << " ms, p99=" << percentile(samples, .99) << " ms, throughput=" << std::setprecision(2)
+              << 1000.0 / mean << " images/s" << '\n';
 }
 
 } // namespace
@@ -146,7 +153,7 @@ void printSyncResult(std::string_view name, int repeat, double elapsed_ms)
 int main(int argc, char **argv)
 {
     cxxopts::Options options("inferrt_benchmark_engine", "End-to-end IModel and Engine comparison");
-    options.add_options()("example", "resnet18 | yolov8n | dinov2_vits14",
+    options.add_options()("example", "resnet18 | yolov8n | dinov2_vits14 | rfdetr_nano",
                           cxxopts::value<std::string>()->default_value("resnet18"))("engine", "TensorRT engine file",
                                                                                     cxxopts::value<std::string>())(
         "image", "Input image", cxxopts::value<std::string>())("device", "CUDA device id",
@@ -162,6 +169,7 @@ int main(int argc, char **argv)
         "batch-max", "Optional dynamic batch profile maximum", cxxopts::value<int>()->default_value("0"))("help",
                                                                                                          "Show help");
 
+    options.add_options()("max-wait-us", "Maximum time to wait for batching (0 dispatches immediately)", cxxopts::value<int>());
     const auto args = options.parse(argc, argv);
     if (args.count("help") || !args.count("engine") || !args.count("image"))
     {
@@ -193,10 +201,16 @@ int main(int argc, char **argv)
         const int  repeat     = args["repeat"].as<int>();
         const int  inflight   = args["inflight"].as<int>();
         const auto preprocess = args["preprocess"].as<std::string>();
-        const auto config     = irt::sample::engine::makeConfig(args["example"].as<std::string>(),
+        auto       config     = irt::sample::engine::makeConfig(args["example"].as<std::string>(),
                                                                 args["engine"].as<std::string>(), args["device"].as<int>(),
                                                                 args["input-size"].as<int>(), args["batch-min"].as<int>(),
                                                                 args["batch-opt"].as<int>(), args["batch-max"].as<int>());
+        if (args.count("max-wait-us"))
+        {
+            const auto us = args["max-wait-us"].as<int>();
+            if (us < 0) throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "--max-wait-us must be nonnegative");
+            config.max_wait = std::chrono::microseconds(us);
+        }
         if (warmup < 0 || repeat <= 0 || inflight <= 0 || static_cast<size_t>(inflight) > config.queue_capacity)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
@@ -211,12 +225,11 @@ int main(int argc, char **argv)
                      "It includes preprocessing, transfers, inference, output materialization, and Engine queueing."
                   << '\n';
 
-        DirectRunner direct(config);
-        for (int index = 0; index < warmup; ++index)
         {
-            direct.run(display_image);
+            DirectRunner direct(config);
+            for (int i = 0; i < warmup; ++i) direct.run(display_image);
+            measureSync("IModel direct (CPU)", repeat, [&] { direct.run(display_image); });
         }
-        printSyncResult("IModel direct (CPU)", repeat, measure(repeat, [&] { direct.run(display_image); }));
 
         const auto runEngine = [&](const bool cuda_preprocess, const std::string_view backend_name)
         {
@@ -227,8 +240,8 @@ int main(int argc, char **argv)
             {
                 (void)engine->infer(display_image, std::chrono::seconds(30));
             }
-            printSyncResult(std::string("Engine ") + std::string(backend_name) + " sync", repeat,
-                            measure(repeat, [&] { (void)engine->infer(display_image, std::chrono::seconds(30)); }));
+            measureSync(std::string("Engine ") + std::string(backend_name) + " sync", repeat,
+                        [&] { (void)engine->infer(display_image, std::chrono::seconds(30)); });
 
             const auto async_start = std::chrono::steady_clock::now();
             std::deque<std::pair<std::future<irt::engine::InferenceResult>, std::chrono::steady_clock::time_point>>
@@ -258,17 +271,10 @@ int main(int argc, char **argv)
             }
             const auto async_end = std::chrono::steady_clock::now();
             std::sort(completion_latencies_ms.begin(), completion_latencies_ms.end());
-            const auto percentile = [&completion_latencies_ms](double quantile)
-            {
-                const size_t index
-                    = static_cast<size_t>(std::ceil(quantile * static_cast<double>(completion_latencies_ms.size())))
-                    - 1;
-                return completion_latencies_ms[index];
-            };
             const double elapsed_ms = std::chrono::duration<double, std::milli>(async_end - async_start).count();
             std::cout << std::left << std::setw(22) << std::string("Engine ") + std::string(backend_name) + " async"
-                      << " p50=" << std::fixed << std::setprecision(3) << percentile(0.50)
-                      << " ms, p95=" << percentile(0.95) << " ms, p99=" << percentile(0.99)
+                      << " p50=" << std::fixed << std::setprecision(3) << percentile(completion_latencies_ms, 0.50)
+                      << " ms, p95=" << percentile(completion_latencies_ms, 0.95) << " ms, p99=" << percentile(completion_latencies_ms, 0.99)
                       << " ms, wall_throughput=" << std::setprecision(2)
                       << 1000.0 * static_cast<double>(repeat) / elapsed_ms << " images/s" << '\n';
             const auto metrics = engine->metrics();

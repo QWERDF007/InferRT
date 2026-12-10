@@ -4,6 +4,7 @@
 
 #include <inferrt/engine/Export.h>
 
+#include <atomic>
 #include <cstddef>
 #include <deque>
 #include <exception>
@@ -18,9 +19,10 @@ class INFERRT_ENGINE_API EngineMetricsFault final
 public:
     explicit EngineMetricsFault(size_t fault_history_capacity) noexcept;
 
-    [[nodiscard]] bool tryStartBatch(size_t max_inflight_batches);
-    [[nodiscard]] bool finishBatch(const BatchPtr &batch);
-    void               clearInflightBatches() noexcept;
+    [[nodiscard]] bool   tryStartBatch(size_t max_inflight_batches);
+    [[nodiscard]] bool   finishBatch(const BatchPtr &batch);
+    [[nodiscard]] size_t inflightBatches() const noexcept;
+    void                 clearInflightBatches() noexcept;
     void               recordBatchLatency(const BatchState &batch);
 
     void recordRequestAccepted(size_t queued_requests);
@@ -36,8 +38,9 @@ public:
     [[nodiscard]] std::vector<FaultRecord> faults() const;
 
 private:
-    mutable std::mutex metrics_mutex_;
+    mutable std::mutex    metrics_mutex_;
     EngineMetricsSnapshot metrics_;
+    std::atomic<size_t>   inflight_batches_{0};
 
     const size_t             fault_history_capacity_;
     mutable std::mutex       fault_mutex_;

@@ -91,10 +91,10 @@ void ValidateOrtBuffer(const irt::BufferView &view, const TensorInfo &info, cons
                              tensor_name.c_str());
     }
 
-    (void)view.byteSize();
+    const auto available_bytes = view.byteSize();
     const auto bytes = irt::checkedSizeMul(info.shape.elementCount(), irt::dataTypeSize(OrtTypeToCore(info.element_type)),
                                            "ONNX Runtime tensor bytes");
-    if (view.bytes_per_request < bytes)
+    if (available_bytes < bytes)
     {
         throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "%s buffer is too small: %s", tensor_kind,
                              tensor_name.c_str());

@@ -10,7 +10,10 @@
 #include <inferrt/engine/Export.h>
 #include <inferrt/engine/Pipeline.hpp>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -65,8 +68,61 @@ public:
     [[nodiscard]] Snapshot snapshot() const;
 
 private:
+    struct PrepareJob
+    {
+        BatchPtr           batch;
+        int                total_items{0};
+        int                next_index{0};
+        int                remaining{0};
+        std::atomic_bool   aborted{false};
+        std::mutex         error_mutex;
+        std::exception_ptr first_error;
+        RequestPtr         failed_request;
+    };
+
+    struct PreparePool
+    {
+        std::mutex                              mutex;
+        std::condition_variable                 cv;
+        std::deque<std::shared_ptr<PrepareJob>> jobs;
+        bool                                    leader_active{false};
+        bool                                    queue_exhausted{false};
+        size_t                                  worker_count{0};
+    };
+
+    struct PostprocessJob
+    {
+        BatchPtr      batch;
+        TensorViewMap tensors;
+        int           total_items{0};
+        int           next_index{0};
+        int           remaining{0};
+    };
+
+    struct PostprocessPool
+    {
+        std::mutex                                  mutex;
+        std::condition_variable                     cv;
+        std::deque<std::shared_ptr<PostprocessJob>> jobs;
+        bool                                        leader_active{false};
+        bool                                        queue_exhausted{false};
+        size_t                                      worker_count{0};
+    };
+
     void prepareLoop(std::vector<std::unique_ptr<IOperator>> operators);
+    void runPrepareLeader(std::vector<std::unique_ptr<IOperator>> &operators);
+    void runPrepareSlice(std::vector<std::unique_ptr<IOperator>> &operators, const std::shared_ptr<PrepareJob> &job,
+                         int slice_index);
+    void finalizePrepareJob(PrepareJob &job);
+
     void postprocessLoop(std::vector<std::unique_ptr<IOperator>> operators);
+    void runPostprocessLeader(std::vector<std::unique_ptr<IOperator>> &operators);
+    void runPostprocessSlice(std::vector<std::unique_ptr<IOperator>> &operators,
+                             const std::shared_ptr<PostprocessJob> &job, int slice_index);
+    void finalizePostprocessJob(PostprocessJob &job);
+
+    void completeRequestSuccess(const RequestPtr &request, InferenceResult result);
+    void completeRequestFailure(const RequestPtr &request, std::exception_ptr error, FailureKind kind);
 
     [[nodiscard]] bool prepareBatch(const BatchPtr &batch);
     [[nodiscard]] bool removeInvalidBeforeSubmit(BatchState &batch);
@@ -74,21 +130,23 @@ private:
 
     void joinWorkers(std::vector<std::thread> &workers) noexcept;
 
-    EngineConfig                     config_;
+    EngineConfig                        config_;
     std::shared_ptr<const PipelinePlan> pipeline_;
-    StageQueue                      &prepare_queue_;
-    StageQueue                      &gpu_queue_;
-    StageQueue                      &postprocess_queue_;
-    TicketPool                      &ticket_pool_;
-    CompletionOrder                 &completion_order_;
-    EngineMetricsFault              &metrics_fault_;
-    const int                        fixed_batch_size_;
-    EngineTestOptions                test_options_;
-    FailureStateReader               state_reader_;
-    FaultRecorder                    record_fault_;
-    BatchFinishedHandler             batch_finished_;
+    StageQueue                         &prepare_queue_;
+    StageQueue                         &gpu_queue_;
+    StageQueue                         &postprocess_queue_;
+    TicketPool                         &ticket_pool_;
+    CompletionOrder                    &completion_order_;
+    EngineMetricsFault                 &metrics_fault_;
+    const int                           fixed_batch_size_;
+    EngineTestOptions                   test_options_;
+    FailureStateReader                  state_reader_;
+    FaultRecorder                       record_fault_;
+    BatchFinishedHandler                batch_finished_;
 
-    mutable std::mutex      lifecycle_mutex_;
+    mutable std::mutex       lifecycle_mutex_;
+    PreparePool              prepare_pool_;
+    PostprocessPool          postprocess_pool_;
     std::vector<std::thread> prepare_workers_;
     std::vector<std::thread> postprocess_workers_;
 };

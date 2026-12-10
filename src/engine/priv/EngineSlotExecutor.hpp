@@ -9,6 +9,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <exception>
 #include <functional>
@@ -29,7 +30,9 @@ public:
         size_t idle_slot_count{0};
         size_t active_slot_count{0};
         bool   dispatcher_joinable{false};
-        bool   completion_poller_joinable{false};
+        size_t completion_workers{0};
+        size_t host_worker_count{0};
+        size_t joinable_host_workers{0};
     };
 
     using FailureStateReader  = std::function<bool()>;
@@ -48,7 +51,7 @@ public:
     SlotExecutor &operator=(const SlotExecutor &) = delete;
 
     void startDispatcher();
-    void startCompletionPoller();
+    void startCompletionWorkers();
     void stop() noexcept;
     void notifyFailure() noexcept;
 
@@ -56,7 +59,8 @@ public:
 
 private:
     void dispatcherLoop();
-    void completionPollerLoop();
+    void completeSlot(Slot &slot);
+    void hostWorkerLoop(Slot &slot);
 
     [[nodiscard]] Slot *acquireIdleSlot();
     void                returnSlot(Slot &slot);
@@ -76,20 +80,18 @@ private:
     FailureTransition    transition_failed_;
     BatchFinishedHandler finish_batch_;
 
-    mutable std::mutex lifecycle_mutex_;
-    std::thread         dispatcher_;
-    std::thread         completion_poller_;
-    bool                dispatcher_started_{false};
-    bool                completion_poller_started_{false};
+    mutable std::mutex       lifecycle_mutex_;
+    ExecutionDomain          execution_domain_{ExecutionDomain::Device};
+    std::thread              dispatcher_;
+    std::vector<std::thread> completion_workers_;
+    std::vector<std::thread> host_workers_;
+    bool                     dispatcher_started_{false};
 
     mutable std::mutex       slot_mutex_;
     std::condition_variable  slot_condition_;
     std::atomic_bool         stop_requested_{false};
     std::atomic_bool         failure_requested_{false};
 
-    std::mutex              completion_mutex_;
-    std::condition_variable completion_condition_;
-    bool                    dispatcher_closed_{false};
     std::atomic_bool        completion_fault_injected_{false};
 };
 

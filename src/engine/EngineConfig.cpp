@@ -140,6 +140,8 @@ void readPreprocess(const Json &input, const Json &p, PreprocessSpec &spec)
           {"topleft", PaddingAlignment::TopLeft}, {"top-left", PaddingAlignment::TopLeft}});
     read(first({field(p, "source_width"), field(input, "source_width")}), spec.source_width);
     read(first({field(p, "source_height"), field(input, "source_height")}), spec.source_height);
+    read(first({field(p, "max_source_width"), field(input, "max_source_width")}), spec.max_source_width);
+    read(first({field(p, "max_source_height"), field(input, "max_source_height")}), spec.max_source_height);
     read(first({field(p, "pad_value"), field(input, "pad_value")}), spec.pad_value);
     read(first({field(p, "pad_after_normalize"), field(p, "padding_after_normalize")}), spec.pad_after_normalize);
     read(first({field(p, "scale"), field(normalize, "scale"), field(input, "scale")}), spec.scale);
@@ -171,10 +173,10 @@ EngineConfig EngineConfig::load(const std::filesystem::path &path)
     read(field(model, "feature_only"), config.feature_only);
     if (const auto *value = field(model, "runtime"))
     {
-        const auto runtime = irt::model::ModelRuntime::parse(scalar<std::string>(*value));
-        if (!runtime.isGpu() || runtime.backend() != irt::model::ModelRuntime::Backend::TensorRT)
-            throw Exception(Status::ERROR_INVALID_ARGUMENT, "engine supports only a TensorRT GPU runtime");
-        config.device_id = runtime.deviceId();
+        const auto parsed = irt::model::ModelRuntime::parse(scalar<std::string>(*value));
+        parsed.validate();
+        config.runtime   = parsed;
+        config.device_id = parsed.deviceId();
     }
 
     readPreprocess(section(root, "input"), section(root, "preprocess"), config.preprocess);
@@ -208,14 +210,20 @@ EngineConfig EngineConfig::load(const std::filesystem::path &path)
 
 void EngineConfig::validate() const
 {
+    validate(true);
+}
+
+void EngineConfig::validate(const bool require_engine_file) const
+{
     const auto &preprocess_spec = preprocessSpec();
     preprocess_spec.validate();
+    runtime.validate();
 
     if (model_name.empty())
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "model_name must not be empty");
     }
-    if (engine_file.empty())
+    if (require_engine_file && engine_file.empty())
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "engine_file must not be empty");
     }

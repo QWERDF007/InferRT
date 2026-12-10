@@ -21,8 +21,8 @@
 - GPU 执行：[`priv/EngineSlotExecutor.hpp`](priv/EngineSlotExecutor.hpp)、[`priv/EngineSlotExecutor.cpp`](priv/EngineSlotExecutor.cpp)
 - 完成顺序与结果交付：[`priv/EngineCompletionOrder.hpp`](priv/EngineCompletionOrder.hpp)、[`priv/EngineCompletionOrder.cpp`](priv/EngineCompletionOrder.cpp)
 - 指标和故障记录：[`priv/EngineMetricsFault.hpp`](priv/EngineMetricsFault.hpp)、[`priv/EngineMetricsFault.cpp`](priv/EngineMetricsFault.cpp)
-- TensorRT runtime plan：[`priv/EngineRuntimePlan.hpp`](priv/EngineRuntimePlan.hpp)、[`priv/TensorRTRuntimePlan.hpp`](priv/TensorRTRuntimePlan.hpp)、[`priv/TensorRTRuntimePlan.cpp`](priv/TensorRTRuntimePlan.cpp)
-- 测试用默认流水线构造：[`priv/EngineLegacyPipeline.cpp`](priv/EngineLegacyPipeline.cpp)、[`priv/EngineTestHooks.cpp`](priv/EngineTestHooks.cpp)
+- Model runtime plan：[`priv/EngineRuntimePlan.hpp`](priv/EngineRuntimePlan.hpp)、[`priv/ModelRuntimePlan.hpp`](priv/ModelRuntimePlan.hpp)、[`priv/ModelRuntimePlan.cpp`](priv/ModelRuntimePlan.cpp)
+- 测试用默认流水线构造：[`ImagePipeline.cpp`](ImagePipeline.cpp)、[`priv/EngineTestHooks.cpp`](priv/EngineTestHooks.cpp)
 
 ## 依赖关系
 

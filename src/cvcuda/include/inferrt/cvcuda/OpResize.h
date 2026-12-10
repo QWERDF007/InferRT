@@ -12,4 +12,8 @@ template<typename T>
                                                   const int CH, const int interpolation = cv::INTER_LINEAR,
                                                   cudaStream_t stream = nullptr);
 
+/** Write a rectangular window of the resized image into a packed destination. */
+[[nodiscard]] INFERRT_CVCUDA_API IRTStatus resizeRegion(const uint8_t *src, uint8_t *dst, cv::Size source_size,
+    cv::Size resized_size, cv::Rect window, int channels, int interpolation, cudaStream_t stream);
+
 } // namespace irt::cvcuda

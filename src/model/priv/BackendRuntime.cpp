@@ -32,7 +32,12 @@ std::vector<irt::TensorInfo> describeIo(const IBackendRuntime &backend, const Te
 
 std::vector<irt::TensorInfo> IBackendRuntime::inputs() const
 {
-    return describeIo(*this, *this, irt::TensorIOMode::Input);
+    auto infos = describeIo(*this, *this, irt::TensorIOMode::Input);
+    for (auto &info : infos)
+    {
+        if (!info.desc.shape.empty() && isInputBatchDynamic(info.name)) info.desc.shape[0] = -1;
+    }
+    return infos;
 }
 
 std::vector<irt::TensorInfo> IBackendRuntime::outputs() const
@@ -97,7 +102,7 @@ void IBackendRuntime::setInputShape(const std::string &tensor_name, irt::Shape s
 
 void IBackendRuntime::execute(const std::span<const irt::BufferView> buffers, const irt::ExecuteOptions options)
 {
-    auto normalized = irt::normalizeExecutionBuffers(buffers, inputs(), outputs());
+    auto normalized = irt::normalizeExecutionBuffers(buffers, describeIo(*this, *this, irt::TensorIOMode::Input), outputs());
     executeNormalized(normalized, options);
 }
 

@@ -31,7 +31,7 @@ void ResizeImpl<T>::operator()(const T *d_src, T *d_dst, const int2 ssize, const
     }
 
     // 调用 CUDA 实现
-    RunResize(d_src, d_dst, ssize, sstride, dsize, dstride, CH, interpolation, stream);
+    RunResize(d_src, d_dst, ssize, sstride, {dsize.x, dsize.y, 0, 0, dsize.x, dsize.y}, dstride, CH, interpolation, stream);
 }
 
 // 显式实例化

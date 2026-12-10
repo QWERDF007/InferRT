@@ -230,11 +230,16 @@ PipelineBuilder &PipelineBuilder::addNode(std::string type, NodeConfig config)
     return *this;
 }
 
-PipelineBuilder &PipelineBuilder::addResult(std::string tensor_name, std::string result_name)
+PipelineBuilder &PipelineBuilder::addResult(std::string tensor_name, std::string result_name,
+                                            const ResultDelivery delivery)
 {
     if (tensor_name.empty())
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Pipeline result tensor name must not be empty");
+    }
+    if (delivery != ResultDelivery::OutputAndPostprocess && delivery != ResultDelivery::PostprocessOnly)
+    {
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported pipeline result delivery mode");
     }
     if (result_name.empty())
     {
@@ -242,13 +247,67 @@ PipelineBuilder &PipelineBuilder::addResult(std::string tensor_name, std::string
     }
     for (const auto &existing : results_)
     {
-        if (existing.second == result_name)
+        if (existing.result_name == result_name)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Duplicate pipeline result name: %s",
                                  result_name.c_str());
         }
     }
-    results_.emplace_back(std::move(tensor_name), std::move(result_name));
+    results_.push_back({std::move(tensor_name), std::move(result_name), delivery});
+    return *this;
+}
+
+PipelineBuilder &PipelineBuilder::setModelOutputMode(const ModelOutputMode mode)
+{
+    if (mode != ModelOutputMode::All && mode != ModelOutputMode::ExplicitOnly)
+    {
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported pipeline model output mode");
+    }
+    if (mode == ModelOutputMode::All && !model_outputs_.empty())
+    {
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                             "ModelOutputMode::All conflicts with explicit addModelOutput() bindings");
+    }
+    model_output_mode_          = mode;
+    model_output_mode_explicit_ = true;
+    return *this;
+}
+
+PipelineBuilder &PipelineBuilder::addModelOutput(std::string engine_tensor_name, std::string result_name)
+{
+    if (engine_tensor_name.empty())
+    {
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Pipeline model output tensor name must not be empty");
+    }
+    if (isModelTensor(engine_tensor_name) || isResultTensor(engine_tensor_name))
+    {
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                             "Pipeline model output must use bare engine tensor name: %s", engine_tensor_name.c_str());
+    }
+    if (model_output_mode_explicit_ && model_output_mode_ == ModelOutputMode::All)
+    {
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                             "addModelOutput() conflicts with explicit ModelOutputMode::All");
+    }
+    if (result_name.empty())
+    {
+        result_name = engine_tensor_name;
+    }
+    for (const auto &existing : model_outputs_)
+    {
+        if (existing.engine_tensor_name == engine_tensor_name)
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Duplicate pipeline model output tensor: %s",
+                                 engine_tensor_name.c_str());
+        }
+        if (existing.result_name == result_name)
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Duplicate pipeline model output result name: %s",
+                                 result_name.c_str());
+        }
+    }
+    model_output_mode_ = ModelOutputMode::ExplicitOnly;
+    model_outputs_.push_back({std::move(engine_tensor_name), std::move(result_name)});
     return *this;
 }
 
@@ -305,6 +364,7 @@ std::shared_ptr<const PipelinePlan> PipelineBuilder::build(std::shared_ptr<Opera
     }
     std::unordered_map<std::string, bool> bound_pipeline_tensors;
     std::unordered_map<std::string, bool> bound_engine_tensors;
+    std::optional<MemoryKind>             model_input_memory_kind;
     for (const auto &binding : model_inputs)
     {
         const auto model_input = tensors_.find(binding.tensor_name);
@@ -314,12 +374,24 @@ std::shared_ptr<const PipelinePlan> PipelineBuilder::build(std::shared_ptr<Opera
                                  binding.tensor_name.c_str());
         }
         if (model_input->second.memory_kind != MemoryKind::DEVICE
-            || model_input->second.data_type != TensorDataType::F32 || model_input->second.layout != TensorLayout::NCHW)
+            && model_input->second.memory_kind != MemoryKind::HOST)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Pipeline model input must be a device float32 NCHW tensor: %s",
+                                 "Pipeline model input must use host or device memory: %s",
                                  binding.tensor_name.c_str());
         }
+        if (irt::dataTypeSize(model_input->second.data_type) == 0)
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "Pipeline model input has unsupported data type: %s",
+                                 binding.tensor_name.c_str());
+        }
+        if (model_input_memory_kind.has_value() && *model_input_memory_kind != model_input->second.memory_kind)
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "All pipeline model inputs must share the same memory kind");
+        }
+        model_input_memory_kind = model_input->second.memory_kind;
         if (!bound_pipeline_tensors.emplace(binding.tensor_name, true).second)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
@@ -364,30 +436,61 @@ std::shared_ptr<const PipelinePlan> PipelineBuilder::build(std::shared_ptr<Opera
     std::vector<PipelinePlan::ResultBinding> results;
     results.reserve(results_.size());
     std::unordered_map<std::string, bool> result_names;
-    for (const auto &[tensor_name, result_name] : results_)
+    std::unordered_set<std::string>       materialized_result_names;
+    for (const auto &entry : results_)
     {
-        const auto tensor = tensors_.find(tensor_name);
+        const auto tensor = tensors_.find(entry.tensor_name);
         if (tensor == tensors_.end())
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Pipeline result tensor is not declared: %s",
-                                 tensor_name.c_str());
+                                 entry.tensor_name.c_str());
         }
         if (tensor->second.memory_kind != MemoryKind::DEVICE)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Pipeline result tensor must be a device tensor: %s", tensor_name.c_str());
+                                 "Pipeline result tensor must be a device tensor: %s", entry.tensor_name.c_str());
         }
-        if (!producer.contains(tensor_name))
+        if (!producer.contains(entry.tensor_name))
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Pipeline result tensor must be produced by a pipeline node: %s", tensor_name.c_str());
+                                 "Pipeline result tensor must be produced by a pipeline node: %s",
+                                 entry.tensor_name.c_str());
         }
-        if (!result_names.emplace(result_name, true).second)
+        if (!result_names.emplace(entry.result_name, true).second)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Pipeline result name is duplicated: %s",
-                                 result_name.c_str());
+                                 entry.result_name.c_str());
         }
-        results.push_back({tensor_name, result_name});
+        if (entry.delivery == ResultDelivery::OutputAndPostprocess)
+        {
+            materialized_result_names.insert(entry.result_name);
+        }
+        results.push_back({entry.tensor_name, entry.result_name, entry.delivery});
+    }
+
+    std::vector<PipelinePlan::ModelOutputBinding> model_outputs;
+    model_outputs.reserve(model_outputs_.size());
+    std::unordered_set<std::string> model_output_engines;
+    std::unordered_set<std::string> model_output_result_names;
+    for (const auto &entry : model_outputs_)
+    {
+        if (!model_output_engines.insert(entry.engine_tensor_name).second)
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Duplicate pipeline model output tensor: %s",
+                                 entry.engine_tensor_name.c_str());
+        }
+        if (!model_output_result_names.insert(entry.result_name).second)
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "Duplicate pipeline model output result name: %s", entry.result_name.c_str());
+        }
+        if (materialized_result_names.contains(entry.result_name))
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "Pipeline model output name '%s' conflicts with materialized pipeline result",
+                                 entry.result_name.c_str());
+        }
+        model_outputs.push_back({entry.engine_tensor_name, entry.result_name});
     }
 
     std::vector<std::vector<size_t>> edges(nodes_.size());
@@ -528,28 +631,91 @@ std::shared_ptr<const PipelinePlan> PipelineBuilder::build(std::shared_ptr<Opera
 
     std::vector<PipelinePlan::Node> sorted;
     sorted.reserve(sorted_indices.size());
+    std::unordered_set<std::string> cpu_consumed_model_outputs;
+    std::unordered_set<std::string> cpu_consumed_results;
+    bool                            has_cpu_postprocess = false;
     for (const size_t index : sorted_indices)
     {
         const auto &node = nodes_[index];
         sorted.push_back({node.type, node.config, contracts[index]});
+        if (contracts[index].stage == PipelineStage::CPU_POSTPROCESS)
+        {
+            has_cpu_postprocess = true;
+            for (const auto &input : node.config.inputs)
+            {
+                if (isModelTensor(input))
+                {
+                    const std::string name = input.substr(std::string("model.").size());
+                    if (name.empty())
+                    {
+                        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                             "Pipeline model output tensor name must not be empty");
+                    }
+                    cpu_consumed_model_outputs.insert(name);
+                }
+                else if (isResultTensor(input))
+                {
+                    cpu_consumed_results.insert(input.substr(std::string("result.").size()));
+                }
+            }
+        }
+    }
+
+    for (const auto &binding : results)
+    {
+        if (binding.delivery == ResultDelivery::PostprocessOnly && !cpu_consumed_results.contains(binding.result_name))
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "PostprocessOnly pipeline result '%s' is not consumed by any CPU_POSTPROCESS node",
+                                 binding.result_name.c_str());
+        }
+    }
+    const bool consumes_model = std::any_of(sorted.begin(), sorted.end(), [](const auto &node) {
+        return std::any_of(node.config.inputs.begin(), node.config.inputs.end(), isModelTensor);
+    });
+    const auto output_mode = !model_output_mode_explicit_ && !results.empty() && consumes_model
+                                 ? ModelOutputMode::ExplicitOnly : model_output_mode_;
+    if (output_mode == ModelOutputMode::ExplicitOnly && model_outputs.empty()
+        && materialized_result_names.empty() && !has_cpu_postprocess)
+    {
+        throw irt::Exception(
+            irt::Status::ERROR_INVALID_ARGUMENT,
+            "ExplicitOnly pipeline must declare at least one model output, materialized result, or CPU_POSTPROCESS node");
     }
 
     registry->freeze();
     return std::shared_ptr<const PipelinePlan>(new PipelinePlan(
-        std::move(registry), tensors_, std::move(sorted), std::move(results), model_input_, std::move(model_inputs)));
+        std::move(registry), tensors_, std::move(sorted), std::move(results), output_mode,
+        std::move(model_outputs), std::move(cpu_consumed_model_outputs), model_input_, std::move(model_inputs)));
 }
 
 PipelinePlan::PipelinePlan(std::shared_ptr<const OperatorRegistry>     registry,
                            std::unordered_map<std::string, TensorDesc> tensors, std::vector<Node> nodes,
-                           std::vector<ResultBinding> results, std::string model_input,
+                           std::vector<ResultBinding> results, const ModelOutputMode model_output_mode,
+                           std::vector<ModelOutputBinding> model_outputs,
+                           std::unordered_set<std::string> cpu_consumed_model_outputs, std::string model_input,
                            std::vector<ModelInputBinding> model_inputs)
     : registry_(std::move(registry))
     , tensors_(std::move(tensors))
     , nodes_(std::move(nodes))
     , results_(std::move(results))
+    , model_output_mode_(model_output_mode)
+    , model_outputs_(std::move(model_outputs))
+    , cpu_consumed_model_outputs_(std::move(cpu_consumed_model_outputs))
     , model_input_(std::move(model_input))
     , model_inputs_(std::move(model_inputs))
 {
+    std::unordered_set<std::string> prepared;
+    for (const auto &node : nodes_)
+    {
+        if (node.contract.stage < PipelineStage::CUDA_POSTPROCESS)
+            prepared.insert(node.config.outputs.begin(), node.config.outputs.end());
+        else
+            for (const auto &name : node.config.inputs)
+                if (prepared.contains(name)) accepts_prepared_inputs_ = false;
+    }
+    for (const auto &result : results_)
+        if (prepared.contains(result.tensor_name)) accepts_prepared_inputs_ = false;
 }
 
 const std::unordered_map<std::string, TensorDesc> &PipelinePlan::tensors() const noexcept
@@ -565,6 +731,21 @@ const std::vector<PipelinePlan::Node> &PipelinePlan::nodes() const noexcept
 const std::vector<PipelinePlan::ResultBinding> &PipelinePlan::results() const noexcept
 {
     return results_;
+}
+
+ModelOutputMode PipelinePlan::modelOutputMode() const noexcept
+{
+    return model_output_mode_;
+}
+
+const std::vector<PipelinePlan::ModelOutputBinding> &PipelinePlan::modelOutputs() const noexcept
+{
+    return model_outputs_;
+}
+
+const std::unordered_set<std::string> &PipelinePlan::cpuConsumedModelOutputs() const noexcept
+{
+    return cpu_consumed_model_outputs_;
 }
 
 const std::string &PipelinePlan::modelInput() const noexcept

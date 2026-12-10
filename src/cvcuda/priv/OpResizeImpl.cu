@@ -116,14 +116,14 @@ __device__ __forceinline__ void cal_bilinear_interpolation(const int2 ssize, con
  */
 template<typename T, typename CT, int CH>
 __global__ void resize_bilinear_kernel(const T *src, T *dst, const double2 scale, const int2 ssize, const int sstride,
-                                       const int2 dsize, const int dstride, const int dst_N)
+                                       const ResizeWindow dsize, const int dstride, const int dst_N)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= dst_N) // 越界
         return;
     int2 dst_coord;
-    dst_coord.x = idx % dsize.x;
-    dst_coord.y = idx / dsize.x;
+    dst_coord.x = dsize.left + idx % dsize.width;
+    dst_coord.y = dsize.top + idx / dsize.width;
 
     int2 s;  // sx, sy
     int2 s1; // sx+1, sy+1
@@ -147,7 +147,7 @@ __global__ void resize_bilinear_kernel(const T *src, T *dst, const double2 scale
     T *v3 = const_cast<T *>(src) + s1.y * sstride + s.x * CH;
     T *v4 = const_cast<T *>(src) + s1.y * sstride + s1.x * CH;
 
-    const int dst_base = dst_coord.y * dstride + dst_coord.x * CH;
+    const int dst_base = (dst_coord.y - dsize.top) * dstride + (dst_coord.x - dsize.left) * CH;
 
 #pragma unroll
     for (int i = 0; i < CH; ++i)
@@ -173,15 +173,15 @@ __global__ void resize_bilinear_kernel(const T *src, T *dst, const double2 scale
  */
 template<typename CT, int CH>
 __global__ void u8_resize_bilinear_kernel(const uint8_t *src, uint8_t *dst, const double2 scale, const int2 ssize,
-                                          const int sstride, const int2 dsize, const int dstride, const int dst_N)
+                                          const int sstride, const ResizeWindow dsize, const int dstride, const int dst_N)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= dst_N)
         return;
 
     int2 dst_coord;
-    dst_coord.x = idx % dsize.x;
-    dst_coord.y = idx / dsize.x;
+    dst_coord.x = dsize.left + idx % dsize.width;
+    dst_coord.y = dsize.top + idx / dsize.width;
 
     int2 s;  // sx, sy
     int2 s1; // sx+1, sy+1
@@ -204,7 +204,7 @@ __global__ void u8_resize_bilinear_kernel(const uint8_t *src, uint8_t *dst, cons
     uint8_t *row0 = const_cast<uint8_t *>(src) + s.y * sstride;
     uint8_t *row1 = const_cast<uint8_t *>(src) + s1.y * sstride;
 
-    const int dst_base = dst_coord.y * dstride + dst_coord.x * CH;
+    const int dst_base = (dst_coord.y - dsize.top) * dstride + (dst_coord.x - dsize.left) * CH;
 
 #pragma unroll
     for (int i = 0; i < CH; ++i)
@@ -244,15 +244,15 @@ __global__ void u8_resize_bilinear_kernel(const uint8_t *src, uint8_t *dst, cons
  */
 template<typename T, typename CT, int CH>
 __global__ void resize_nearest_kernel(const T *src, T *dst, const double2 scale, const int2 ssize, const int sstride,
-                                      const int2 dsize, const int dstride, const int dst_N)
+                                      const ResizeWindow dsize, const int dstride, const int dst_N)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= dst_N)
         return;
 
     int2 dst_coord;
-    dst_coord.x = idx % dsize.x;
-    dst_coord.y = idx / dsize.x;
+    dst_coord.x = dsize.left + idx % dsize.width;
+    dst_coord.y = dsize.top + idx / dsize.width;
 
     using CT2 = make_vector2_t<CT>;
     CT2 src_coord;
@@ -281,7 +281,7 @@ __global__ void resize_nearest_kernel(const T *src, T *dst, const double2 scale,
     s.y = max(0, min(s.y, ssize.y - 1));
 
     const int src_base = s.y * sstride + s.x * CH;
-    const int dst_base = dst_coord.y * dstride + dst_coord.x * CH;
+    const int dst_base = (dst_coord.y - dsize.top) * dstride + (dst_coord.x - dsize.left) * CH;
 #pragma unroll
     for (int i = 0; i < CH; ++i)
     {
@@ -324,15 +324,15 @@ __device__ __forceinline__ void interpolateCubic(CT x, CT coeffs[4])
  */
 template<typename T, typename CT, int CH>
 __global__ void resize_bicubic_kernel(const T *src, T *dst, const double2 scale, const int2 ssize, const int sstride,
-                                      const int2 dsize, const int dstride, const int dst_N)
+                                      const ResizeWindow dsize, const int dstride, const int dst_N)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= dst_N)
         return;
 
     int2 dst_coord;
-    dst_coord.x = idx % dsize.x;
-    dst_coord.y = idx / dsize.x;
+    dst_coord.x = dsize.left + idx % dsize.width;
+    dst_coord.y = dsize.top + idx / dsize.width;
 
     int2 s; // 源图像中对应的整数坐标
     using CT2 = make_vector2_t<CT>;
@@ -343,7 +343,7 @@ __global__ void resize_bicubic_kernel(const T *src, T *dst, const double2 scale,
     interpolateCubic<CT>(f.x, alpha);
     interpolateCubic<CT>(f.y, beta);
 
-    const int dst_base = dst_coord.y * dstride + dst_coord.x * CH;
+    const int dst_base = (dst_coord.y - dsize.top) * dstride + (dst_coord.x - dsize.left) * CH;
 
 #pragma unroll
     for (int ch = 0; ch < CH; ++ch)
@@ -386,15 +386,15 @@ __global__ void resize_bicubic_kernel(const T *src, T *dst, const double2 scale,
  */
 template<typename CT, int CH>
 __global__ void u8_resize_bicubic_kernel(const uint8_t *src, uint8_t *dst, const double2 scale, const int2 ssize,
-                                         const int sstride, const int2 dsize, const int dstride, const int dst_N)
+                                         const int sstride, const ResizeWindow dsize, const int dstride, const int dst_N)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= dst_N)
         return;
 
     int2 dst_coord;
-    dst_coord.x = idx % dsize.x;
-    dst_coord.y = idx / dsize.x;
+    dst_coord.x = dsize.left + idx % dsize.width;
+    dst_coord.y = dsize.top + idx / dsize.width;
 
     int2 s; // 源图像中对应的整数坐标
     using CT2 = make_vector2_t<CT>;
@@ -414,7 +414,7 @@ __global__ void u8_resize_bicubic_kernel(const uint8_t *src, uint8_t *dst, const
         ibeta[k]  = saturate_cast<short>(beta[k] * INTER_RESIZE_COEF_SCALE);
     }
 
-    const int dst_base = dst_coord.y * dstride + dst_coord.x * CH;
+    const int dst_base = (dst_coord.y - dsize.top) * dstride + (dst_coord.x - dsize.left) * CH;
 
 #pragma unroll
     for (int ch = 0; ch < CH; ++ch)
@@ -518,15 +518,15 @@ __device__ __forceinline__ void interpolateLanczos4(CT x, CT *coeffs)
  */
 template<typename T, typename CT, int CH>
 __global__ void resize_lanczos_kernel(const T *src, T *dst, const double2 scale, const int2 ssize, const int sstride,
-                                      const int2 dsize, const int dstride, const int dst_N)
+                                      const ResizeWindow dsize, const int dstride, const int dst_N)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= dst_N)
         return;
 
     int2 dst_coord;
-    dst_coord.x = idx % dsize.x;
-    dst_coord.y = idx / dsize.x;
+    dst_coord.x = dsize.left + idx % dsize.width;
+    dst_coord.y = dsize.top + idx / dsize.width;
 
     int2 s; // 源图像中对应的整数坐标
     using CT2 = make_vector2_t<CT>;
@@ -538,7 +538,7 @@ __global__ void resize_lanczos_kernel(const T *src, T *dst, const double2 scale,
     interpolateLanczos4<CT>(f.x, alpha);
     interpolateLanczos4<CT>(f.y, beta);
 
-    const int dst_base = dst_coord.y * dstride + dst_coord.x * CH;
+    const int dst_base = (dst_coord.y - dsize.top) * dstride + (dst_coord.x - dsize.left) * CH;
 
 #pragma unroll
     for (int ch = 0; ch < CH; ++ch)
@@ -581,15 +581,15 @@ __global__ void resize_lanczos_kernel(const T *src, T *dst, const double2 scale,
  */
 template<typename CT, int CH>
 __global__ void u8_resize_lanczos_kernel(const uint8_t *src, uint8_t *dst, const double2 scale, const int2 ssize,
-                                         const int sstride, const int2 dsize, const int dstride, const int dst_N)
+                                         const int sstride, const ResizeWindow dsize, const int dstride, const int dst_N)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= dst_N)
         return;
 
     int2 dst_coord;
-    dst_coord.x = idx % dsize.x;
-    dst_coord.y = idx / dsize.x;
+    dst_coord.x = dsize.left + idx % dsize.width;
+    dst_coord.y = dsize.top + idx / dsize.width;
 
     int2 s; // 源图像中对应的整数坐标
     using CT2 = make_vector2_t<CT>;
@@ -609,7 +609,7 @@ __global__ void u8_resize_lanczos_kernel(const uint8_t *src, uint8_t *dst, const
         ibeta[k]  = saturate_cast<short>(beta[k] * INTER_RESIZE_COEF_SCALE);
     }
 
-    const int dst_base = dst_coord.y * dstride + dst_coord.x * CH;
+    const int dst_base = (dst_coord.y - dsize.top) * dstride + (dst_coord.x - dsize.left) * CH;
 
 #pragma unroll
     for (int ch = 0; ch < CH; ++ch)
@@ -767,22 +767,22 @@ __device__ __forceinline__ CT HResizeArea(const T *src, const int sy, const int 
  */
 template<typename T, typename CT, int CH>
 __global__ void resize_area_kernel(const T *src, T *dst, const double2 scale, const int2 ssize, const int sstride,
-                                   const int2 dsize, const int dstride, const int dst_N)
+                                   const ResizeWindow dsize, const int dstride, const int dst_N)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= dst_N)
         return;
 
     int2 dst_coord;
-    dst_coord.x = idx % dsize.x;
-    dst_coord.y = idx / dsize.x;
+    dst_coord.x = dsize.left + idx % dsize.width;
+    dst_coord.y = dsize.top + idx / dsize.width;
 
     using CT2 = make_vector2_t<CT>;
     CT2  fs1, fs2, cell;
     int2 s1, s2;
     cal_area_interpolation<CT>(ssize, dst_coord, scale, fs1, fs2, cell, s1, s2);
 
-    const int dst_base = dst_coord.y * dstride + dst_coord.x * CH;
+    const int dst_base = (dst_coord.y - dsize.top) * dstride + (dst_coord.x - dsize.left) * CH;
 
 #pragma unroll
     for (int ch = 0; ch < CH; ++ch)
@@ -836,21 +836,21 @@ __global__ void resize_area_kernel(const T *src, T *dst, const double2 scale, co
  */
 template<int CH>
 __global__ void u8_resize_area_exact_kernel(const uint8_t *src, uint8_t *dst, const double2 scale, const int2 ssize,
-                                            const int sstride, const int2 dsize, const int dstride, const int dst_N)
+                                            const int sstride, const ResizeWindow dsize, const int dstride, const int dst_N)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= dst_N)
         return;
 
     int2 dst_coord;
-    dst_coord.x = idx % dsize.x;
-    dst_coord.y = idx / dsize.x;
+    dst_coord.x = dsize.left + idx % dsize.width;
+    dst_coord.y = dsize.top + idx / dsize.width;
 
     double2 fs1, fs2, cell;
     int2    s1, s2;
     cal_area_interpolation<double>(ssize, dst_coord, scale, fs1, fs2, cell, s1, s2);
 
-    const int dst_base = dst_coord.y * dstride + dst_coord.x * CH;
+    const int dst_base = (dst_coord.y - dsize.top) * dstride + (dst_coord.x - dsize.left) * CH;
 
 #pragma unroll
     for (int ch = 0; ch < CH; ++ch)
@@ -966,15 +966,15 @@ __device__ __forceinline__ void cal_area_bilinear_interpolation(const int2 ssize
  */
 template<typename T, typename CT, int CH>
 __global__ void resize_area_bilinear_kernel(const T *src, T *dst, const double2 scale, const int2 ssize,
-                                            const int sstride, const int2 dsize, const int dstride, const int dst_N)
+                                            const int sstride, const ResizeWindow dsize, const int dstride, const int dst_N)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= dst_N)
         return;
 
     int2 dst_coord;
-    dst_coord.x = idx % dsize.x;
-    dst_coord.y = idx / dsize.x;
+    dst_coord.x = dsize.left + idx % dsize.width;
+    dst_coord.y = dsize.top + idx / dsize.width;
 
     int2 s, s1;
     using CT4 = make_vector4_t<CT>;
@@ -994,7 +994,7 @@ __global__ void resize_area_bilinear_kernel(const T *src, T *dst, const double2 
     const T *v3 = src + s1.y * sstride + s.x * CH;  // 左下
     const T *v4 = src + s1.y * sstride + s1.x * CH; // 右下
 
-    const int dst_base = dst_coord.y * dstride + dst_coord.x * CH;
+    const int dst_base = (dst_coord.y - dsize.top) * dstride + (dst_coord.x - dsize.left) * CH;
 
 #pragma unroll
     for (int i = 0; i < CH; ++i)
@@ -1023,15 +1023,15 @@ __global__ void resize_area_bilinear_kernel(const T *src, T *dst, const double2 
  */
 template<typename CT, int CH>
 __global__ void u8_resize_area_bilinear_kernel(const uint8_t *src, uint8_t *dst, const double2 scale, const int2 ssize,
-                                               const int sstride, const int2 dsize, const int dstride, const int dst_N)
+                                               const int sstride, const ResizeWindow dsize, const int dstride, const int dst_N)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= dst_N)
         return;
 
     int2 dst_coord;
-    dst_coord.x = idx % dsize.x;
-    dst_coord.y = idx / dsize.x;
+    dst_coord.x = dsize.left + idx % dsize.width;
+    dst_coord.y = dsize.top + idx / dsize.width;
 
     int2   s, s1;
     float2 f;
@@ -1051,7 +1051,7 @@ __global__ void u8_resize_area_bilinear_kernel(const uint8_t *src, uint8_t *dst,
     const uint8_t *row0 = src + s.y * sstride;
     const uint8_t *row1 = src + s1.y * sstride;
 
-    const int dst_base = dst_coord.y * dstride + dst_coord.x * CH;
+    const int dst_base = (dst_coord.y - dsize.top) * dstride + (dst_coord.x - dsize.left) * CH;
 
 #pragma unroll
     for (int i = 0; i < CH; ++i)
@@ -1089,18 +1089,18 @@ __global__ void u8_resize_area_bilinear_kernel(const uint8_t *src, uint8_t *dst,
  */
 template<typename CT, int CH>
 __global__ void resize_nearest_bitexact_kernel(const uint8_t *src, uint8_t *dst, const double2 scale, const int2 ssize,
-                                               const int sstride, const int2 dsize, const int dstride, const int dst_N)
+                                               const int sstride, const ResizeWindow dsize, const int dstride, const int dst_N)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= dst_N)
         return;
 
     int2 dst_coord;
-    dst_coord.x = idx % dsize.x;
-    dst_coord.y = idx / dsize.x;
+    dst_coord.x = dsize.left + idx % dsize.width;
+    dst_coord.y = dsize.top + idx / dsize.width;
 
     // 16 位定点缩放因子：((src_size << 16) + dst_size/2) / dst_size
-    const int2 ifactor  = {((ssize.x << 16) + dsize.x / 2) / dsize.x, ((ssize.y << 16) + dsize.y / 2) / dsize.y};
+    const int2 ifactor  = {((ssize.x << 16) + dsize.full_width / 2) / dsize.full_width, ((ssize.y << 16) + dsize.full_height / 2) / dsize.full_height};
     const int2 ifactor0 = {ifactor.x / 2 - 1, ifactor.y / 2 - 1}; // 偏移修正（使用中心像素坐标）
 
     int2 s;
@@ -1119,7 +1119,7 @@ __global__ void resize_nearest_bitexact_kernel(const uint8_t *src, uint8_t *dst,
     }
 
     const int src_base = s.y * sstride + s.x * CH;
-    const int dst_base = dst_coord.y * dstride + dst_coord.x * CH;
+    const int dst_base = (dst_coord.y - dsize.top) * dstride + (dst_coord.x - dsize.left) * CH;
 
 #pragma unroll
     for (int i = 0; i < CH; ++i)
@@ -1159,15 +1159,15 @@ struct ufixedpoint16
  */
 template<typename CT, int CH>
 __global__ void resize_bilinear_bitexact_kernel(const uint8_t *src, uint8_t *dst, const double2 scale, const int2 ssize,
-                                                const int sstride, const int2 dsize, const int dstride, const int dst_N)
+                                                const int sstride, const ResizeWindow dsize, const int dstride, const int dst_N)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= dst_N)
         return;
 
     int2 dst_coord;
-    dst_coord.x = idx % dsize.x;
-    dst_coord.y = idx / dsize.x;
+    dst_coord.x = dsize.left + idx % dsize.width;
+    dst_coord.y = dsize.top + idx / dsize.width;
 
     int2 s, s1;
     using CT2 = make_vector2_t<CT>;
@@ -1185,7 +1185,7 @@ __global__ void resize_bilinear_bitexact_kernel(const uint8_t *src, uint8_t *dst
     const uint8_t *v3 = src + s1.y * sstride + s.x * CH;
     const uint8_t *v4 = src + s1.y * sstride + s1.x * CH;
 
-    const int dst_base = dst_coord.y * dstride + dst_coord.x * CH;
+    const int dst_base = (dst_coord.y - dsize.top) * dstride + (dst_coord.x - dsize.left) * CH;
 
     const uint32_t round_y = (1u << (ufixedpoint16::fixedShift * 2 - 1));
 
@@ -1212,7 +1212,7 @@ __global__ void resize_bilinear_bitexact_kernel(const uint8_t *src, uint8_t *dst
  */
 template<typename T, typename CT, int C>
 inline void launch_bilinear_kernel(const T *d_src, T *d_dst, const double2 &scale, const int2 &ssize, const int sstride,
-                                   const int2 &dsize, const int dstride, const int dst_N, const int grid_size,
+                                   const ResizeWindow &dsize, const int dstride, const int dst_N, const int grid_size,
                                    const int block_size, cudaStream_t stream)
 {
     if constexpr (std::is_same_v<T, uint8_t>)
@@ -1238,7 +1238,7 @@ inline void launch_bilinear_kernel(const T *d_src, T *d_dst, const double2 &scal
  */
 template<typename T, typename CT, int C>
 inline void launch_bicubic_kernel(const T *d_src, T *d_dst, const double2 &scale, const int2 &ssize, const int sstride,
-                                  const int2 &dsize, const int dstride, const int dst_N, const int grid_size,
+                                  const ResizeWindow &dsize, const int dstride, const int dst_N, const int grid_size,
                                   const int block_size, cudaStream_t stream)
 {
     if constexpr (std::is_same_v<T, uint8_t>)
@@ -1264,7 +1264,7 @@ inline void launch_bicubic_kernel(const T *d_src, T *d_dst, const double2 &scale
  */
 template<typename T, typename CT, int C>
 inline void launch_lanczos_kernel(const T *d_src, T *d_dst, const double2 &scale, const int2 &ssize, const int sstride,
-                                  const int2 &dsize, const int dstride, const int dst_N, const int grid_size,
+                                  const ResizeWindow &dsize, const int dstride, const int dst_N, const int grid_size,
                                   const int block_size, cudaStream_t stream)
 {
     if constexpr (std::is_same_v<T, uint8_t>)
@@ -1281,7 +1281,7 @@ inline void launch_lanczos_kernel(const T *d_src, T *d_dst, const double2 &scale
 
 template<typename T, typename CT, int C>
 inline void launch_area_kernel(const T *d_src, T *d_dst, const double2 &scale, const int2 &ssize, const int sstride,
-                               const int2 &dsize, const int dstride, const int dst_N, const int grid_size,
+                               const ResizeWindow &dsize, const int dstride, const int dst_N, const int grid_size,
                                const int block_size, cudaStream_t stream)
 {
     const bool is_downscale = scale.x >= 1.0 && scale.y >= 1.0;
@@ -1315,7 +1315,7 @@ inline void launch_area_kernel(const T *d_src, T *d_dst, const double2 &scale, c
  */
 template<typename T, typename CT>
 void resize_bilinear(const T *d_src, T *d_dst, const double2 &scale, const int2 &ssize, const int sstride,
-                     const int2 &dsize, const int dstride, const int CH, const int dst_N, const int grid_size,
+                     const ResizeWindow &dsize, const int dstride, const int CH, const int dst_N, const int grid_size,
                      const int block_size, cudaStream_t stream)
 {
     switch (CH)
@@ -1345,7 +1345,7 @@ void resize_bilinear(const T *d_src, T *d_dst, const double2 &scale, const int2 
  */
 template<typename T, typename CT>
 void resize_bicubic(const T *d_src, T *d_dst, const double2 &scale, const int2 &ssize, const int sstride,
-                    const int2 &dsize, const int dstride, const int CH, const int dst_N, const int grid_size,
+                    const ResizeWindow &dsize, const int dstride, const int CH, const int dst_N, const int grid_size,
                     const int block_size, cudaStream_t stream)
 {
     switch (CH)
@@ -1375,7 +1375,7 @@ void resize_bicubic(const T *d_src, T *d_dst, const double2 &scale, const int2 &
  */
 template<typename T, typename CT>
 void resize_nearest(const T *d_src, T *d_dst, const double2 &scale, const int2 &ssize, const int sstride,
-                    const int2 &dsize, const int dstride, const int CH, const int dst_N, const int grid_size,
+                    const ResizeWindow &dsize, const int dstride, const int CH, const int dst_N, const int grid_size,
                     const int block_size, cudaStream_t stream)
 {
     switch (CH)
@@ -1405,7 +1405,7 @@ void resize_nearest(const T *d_src, T *d_dst, const double2 &scale, const int2 &
  */
 template<typename CT>
 void resize_nearest_bitexact(const uint8_t *d_src, uint8_t *d_dst, const double2 &scale, const int2 &ssize,
-                             const int sstride, const int2 &dsize, const int dstride, const int CH, const int dst_N,
+                             const int sstride, const ResizeWindow &dsize, const int dstride, const int CH, const int dst_N,
                              const int grid_size, const int block_size, cudaStream_t stream)
 {
     switch (CH)
@@ -1435,7 +1435,7 @@ void resize_nearest_bitexact(const uint8_t *d_src, uint8_t *d_dst, const double2
  */
 template<typename CT>
 void resize_bilinear_bitexact(const uint8_t *d_src, uint8_t *d_dst, const double2 &scale, const int2 &ssize,
-                              const int sstride, const int2 &dsize, const int dstride, const int CH, const int dst_N,
+                              const int sstride, const ResizeWindow &dsize, const int dstride, const int CH, const int dst_N,
                               const int grid_size, const int block_size, cudaStream_t stream)
 {
     switch (CH)
@@ -1459,7 +1459,7 @@ void resize_bilinear_bitexact(const uint8_t *d_src, uint8_t *d_dst, const double
 
 template<typename T, typename CT>
 void resize_area(const T *d_src, T *d_dst, const double2 &scale, const int2 &ssize, const int sstride,
-                 const int2 &dsize, const int dstride, const int CH, const int dst_N, const int grid_size,
+                 const ResizeWindow &dsize, const int dstride, const int CH, const int dst_N, const int grid_size,
                  const int block_size, cudaStream_t stream)
 {
     switch (CH)
@@ -1489,7 +1489,7 @@ void resize_area(const T *d_src, T *d_dst, const double2 &scale, const int2 &ssi
  */
 template<typename T, typename CT>
 void resize_lanczos(const T *d_src, T *d_dst, const double2 &scale, const int2 &ssize, const int sstride,
-                    const int2 &dsize, const int dstride, const int CH, const int dst_N, const int grid_size,
+                    const ResizeWindow &dsize, const int dstride, const int CH, const int dst_N, const int grid_size,
                     const int block_size, cudaStream_t stream)
 {
     switch (CH)
@@ -1526,18 +1526,18 @@ void resize_lanczos(const T *d_src, T *d_dst, const double2 &scale, const int2 &
  * @param[in] stream CUDA 流
  */
 template<typename T>
-void ResizeImpl<T>::RunResize(const T *d_src, T *d_dst, const int2 ssize, const int sstride, const int2 dsize,
+void ResizeImpl<T>::RunResize(const T *d_src, T *d_dst, const int2 ssize, const int sstride, const ResizeWindow dsize,
                               const int dstride, const int CH, const int interpolation, cudaStream_t stream)
 {
     // 计算缩放比例和网格参数
     // 注意此处不直接用 ssize / dsize, 因为可能由于精度问题导致和 OpenCV 存在精度差异, 特别是对于 LINE_NEAREST
     double2 scale;
-    scale.x = 1.0 / (static_cast<double>(dsize.x) / ssize.x);
-    scale.y = 1.0 / (static_cast<double>(dsize.y) / ssize.y);
+    scale.x = 1.0 / (static_cast<double>(dsize.full_width) / ssize.x);
+    scale.y = 1.0 / (static_cast<double>(dsize.full_height) / ssize.y);
 
-    const int dst_N      = dsize.x * dsize.y;                     // 目标图像总像素数
+    const int dst_N      = dsize.width * dsize.height;                     // 目标图像总像素数
     const int block_size = 256;                                   // 每个 CUDA 线程块的线程数
-    const int grid_size  = (dst_N + block_size - 1) / block_size; // 向上取整计算所需线程块数
+    const int grid_size  = 1 + (dst_N - 1) / block_size; // 向上取整计算所需线程块数
 
     // 根据插值方法选择对应的 resize 实现
     switch (interpolation)
@@ -1605,13 +1605,13 @@ void ResizeImpl<T>::RunResize(const T *d_src, T *d_dst, const int2 ssize, const 
     }
 
     // IRT_CHECK_THROW(cudaPeekAtLastError(), "Resize kernel launch failed: interpolation=%d ch=%d src=%dx%d dst=%dx%d",
-    //                 interpolation, CH, ssize.x, ssize.y, dsize.x, dsize.y);
+    //                 interpolation, CH, ssize.x, ssize.y, dsize.full_width, dsize.full_height);
 }
 
 // 显式模板实例化: uint8_t 和 float 两种图像数据类型
-template void ResizeImpl<uint8_t>::RunResize(const uint8_t *, uint8_t *, const int2, const int, const int2, const int,
+template void ResizeImpl<uint8_t>::RunResize(const uint8_t *, uint8_t *, const int2, const int, const ResizeWindow, const int,
                                              const int, const int, cudaStream_t);
-template void ResizeImpl<float>::RunResize(const float *, float *, const int2, const int, const int2, const int,
+template void ResizeImpl<float>::RunResize(const float *, float *, const int2, const int, const ResizeWindow, const int,
                                            const int, const int, cudaStream_t);
 
 } // namespace irt::cvcuda::priv

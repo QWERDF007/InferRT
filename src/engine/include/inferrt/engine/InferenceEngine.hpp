@@ -1,5 +1,6 @@
 #pragma once
 
+#include <inferrt/core/ExecutionContract.hpp>
 #include <inferrt/core/Status.hpp>
 #include <inferrt/engine/EngineConfig.hpp>
 #include <inferrt/engine/Export.h>
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -20,8 +22,9 @@ namespace irt::engine {
 /**
  * @brief 单张图像请求的推理输出。
  *
- * 首版仅接收和返回 float32 Tensor；每个输出以 TensorRT 的输出名称为 key，
- * 数据已经按 batch 维拆分为当前请求对应的一份。
+ * ``outputs`` 存放 float32 物化输出（兼容既有接口）；``tensors`` 存放非 float32
+ * （``I32``/``I64``/``F16``/``U8``/``I8``/``Bool``）物化输出及后处理写入的强类型宿主张量，
+ * 并保留真实数据类型与单请求形状。同一输出不会同时拷贝进两张表。
  */
 struct INFERRT_ENGINE_API InferenceResult
 {
@@ -29,6 +32,17 @@ struct INFERRT_ENGINE_API InferenceResult
     std::string                                         source_id;
     uint64_t                                            source_sequence{0};
     std::unordered_map<std::string, std::vector<float>> outputs;
+    std::unordered_map<std::string, irt::HostTensor>    tensors;
+
+    /// 原始 F32 输出的单请求描述；算子新建的浮点向量默认按一维解释。
+    std::unordered_map<std::string, irt::TensorDesc> float_descriptors;
+
+    /**
+     * @brief 统一按名称查找输出结果视图（兼容 ``tensors`` 与 ``outputs``）。
+     * @param name 输出名称。
+     * @return 若存在则返回指向当前对象内部存储的只读 ``TensorView``，否则返回 ``std::nullopt``。
+     */
+    [[nodiscard]] std::optional<irt::TensorView> findTensorView(const std::string &name) const;
 };
 
 /**
@@ -47,7 +61,19 @@ struct INFERRT_ENGINE_API RequestOptions
     /** 同一 source 的 future 按提交顺序兑现；空值归入 default source。 */
     std::string               source_id;
     bool                      preserve_source_order{true};
+    /** 可选：随请求附带的强类型命名输入张量（供 ``cpu.copy_typed_tensor`` 或自定义算子消费）。 */
+    TypedTensorInputMap       typed_inputs;
 };
+
+/** 已完成预处理的单请求模型输入。owner 保持数据与可选的生产者事件存活至请求结束。 */
+struct ExternalTensorInput
+{
+    irt::BufferView             view;
+    std::shared_ptr<const void> owner;
+    cudaEvent_t                 ready{nullptr}; ///< 已记录的事件；空表示数据现在可读。
+    int                         device_id{-1};  ///< DEVICE 指针所属的 CUDA 设备。
+};
+using ExternalInputs = std::unordered_map<std::string, ExternalTensorInput>;
 
 enum class FaultStage
 {
@@ -139,6 +165,8 @@ struct INFERRT_ENGINE_API EngineMetricsSnapshot
     size_t               pinned_output_high_watermark{0};
     size_t               pinned_memory_capacity_bytes{0};
     size_t               device_arena_bytes{0};
+    size_t               d2h_bytes{0};          ///< 累计提交的设备到主机复制字节。
+    size_t               materialized_bytes{0}; ///< 累计复制进请求结果的张量字节。
     StageLatencySnapshot queue_latency;
     StageLatencySnapshot cpu_preprocess_latency;
     StageLatencySnapshot gpu_latency;
@@ -162,8 +190,7 @@ struct INFERRT_ENGINE_API EngineMetricsSnapshot
 /**
  * @brief OpenCV 图像推理编排器。
  *
- * Engine 在启动时反序列化一次只读 TensorRT engine，并为每个 ExecutionSlot 创建
- * 独立 IExecutionContext。它负责图像所有权、动态组批、Pinned H2D/D2H、队列策略
+ * Engine 在启动时为每个设备准备只读执行计划，并为每个 ExecutionSlot 创建独立执行会话。它负责图像所有权、动态组批、Pinned H2D/D2H、队列策略
  * 和异步结果分发。
  */
 class INFERRT_ENGINE_API InferenceEngine final
@@ -176,6 +203,22 @@ public:
      * 新的 Engine，不支持运行期修改当前 Plan。
      */
     InferenceEngine(EngineConfig config, std::shared_ptr<const PipelinePlan> pipeline);
+    /**
+     * @brief 使用外部已加载的只读执行计划（如已构建的 ``IModel``、ONNX Runtime 或 OpenVINO 计划）创建 Engine。
+     * @param config 引擎配置；注入外部计划时 ``engine_file`` 允许留空。
+     * @param pipeline 已编译的不可变数据流水线。
+     * @param execution_plan 外部提供的只读 ``irt::IExecutionPlan``（``std::shared_ptr<irt::model::IModel>`` 可直接隐式转型传入）。
+     */
+    InferenceEngine(EngineConfig config, std::shared_ptr<const PipelinePlan> pipeline,
+                    std::shared_ptr<irt::IExecutionPlan> execution_plan);
+    /**
+     * @brief 使用按设备编号映射的多份外部执行计划创建 Engine。
+     * @param config 引擎配置；注入外部计划时 ``engine_file`` 允许留空。
+     * @param pipeline 已编译的不可变数据流水线。
+     * @param execution_plans 按非负设备编号索引的只读 ``irt::IExecutionPlan`` 映射表。
+     */
+    InferenceEngine(EngineConfig config, std::shared_ptr<const PipelinePlan> pipeline,
+                    std::unordered_map<int, std::shared_ptr<irt::IExecutionPlan>> execution_plans);
 
     ~InferenceEngine();
 
@@ -186,6 +229,18 @@ public:
 
     /** @brief 创建但不启动使用代码定义 DAG 的 engine。 */
     static std::unique_ptr<InferenceEngine> create(EngineConfig config, std::shared_ptr<const PipelinePlan> pipeline);
+    /** @brief 创建但不启动，注入单份外部只读 ``IExecutionPlan`` / ``IModel``。 */
+    static std::unique_ptr<InferenceEngine> create(EngineConfig config, std::shared_ptr<const PipelinePlan> pipeline,
+                                                   std::shared_ptr<irt::IExecutionPlan> execution_plan);
+    /** @brief 创建但不启动，注入按设备编号映射的多份外部只读 ``IExecutionPlan`` / ``IModel``。 */
+    static std::unique_ptr<InferenceEngine> create(
+        EngineConfig config, std::shared_ptr<const PipelinePlan> pipeline,
+        std::unordered_map<int, std::shared_ptr<irt::IExecutionPlan>> execution_plans);
+
+    /** 按流水线绑定名提交全部模型输入，跳过图像预处理。256 B 对齐的 DEVICE 单样本批直接绑定；
+     *  PINNED_HOST 与合批输入异步汇入槽。DEVICE 输入要求引擎仅调度该设备。
+     *  后处理的 image 为空，且不能依赖图像预处理生成的中间张量。 */
+    RequestHandle submit(ExternalInputs inputs, RequestOptions options = {});
 
     /** @brief 分配资源、加载每个执行槽并启动调度线程。 */
     void start();
@@ -198,6 +253,15 @@ public:
      */
     std::future<InferenceResult> submit(const cv::Mat &image);
     std::future<InferenceResult> submit(const cv::Mat &image, TensorInputMap inputs);
+    /**
+     * @brief 移交一张由调用方独占的 OpenCV 图像以避免深拷贝。
+     *
+     * 仅当传入的右值 ``cv::Mat`` 是 OpenCV 托管缓冲区的唯一引用且非 ROI 子矩阵时零拷贝接管
+     * （调用后源 ``cv::Mat`` 变为空）；其余情况（共享引用、子矩阵、外部裸指针）自动回退为安全深拷贝。
+     * 若请求因队列满或引擎未运行而被拒收，不会修改调用方原图。
+     */
+    std::future<InferenceResult> submit(cv::Mat &&image);
+    std::future<InferenceResult> submit(cv::Mat &&image, TensorInputMap inputs);
 
     /**
      * @brief 提交带 request id 和 deadline 的异步请求。
@@ -207,6 +271,18 @@ public:
      */
     RequestHandle submit(const cv::Mat &image, RequestOptions options);
     RequestHandle submit(const cv::Mat &image, TensorInputMap inputs, RequestOptions options);
+    /** @brief 右值移交版本的带调度约束提交接口，唯一所有权时零拷贝接管。 */
+    RequestHandle submit(cv::Mat &&image, RequestOptions options);
+    RequestHandle submit(cv::Mat &&image, TensorInputMap inputs, RequestOptions options);
+    /**
+     * @brief 提交附带强类型辅助输入张量（支持任意 ``TensorDataType`` 与任意秩 ``Shape``）的异步请求。
+     * @param image 输入图像（左值克隆，右值唯一所有权时零拷贝接管）。
+     * @param inputs 按名称索引的 ``irt::HostTensor`` 辅助输入表。
+     * @param options 可选调度约束（deadline、优先级、兼容组、同源保序等）。
+     * @return 带请求 ID 与 future 的 ``RequestHandle``。
+     */
+    RequestHandle submitTyped(const cv::Mat &image, TypedTensorInputMap inputs, RequestOptions options = {});
+    RequestHandle submitTyped(cv::Mat &&image, TypedTensorInputMap inputs, RequestOptions options = {});
 
     /** @brief 提交并等待结果；超时不会中断已经提交到 GPU 的工作。 */
     InferenceResult infer(const cv::Mat &image, std::chrono::milliseconds timeout);

@@ -148,6 +148,50 @@ TEST(EngineCompletionOrderTest, ShutdownFulfillsPendingAndActiveSourceCompletion
     ASSERT_EQ(second_future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
     EXPECT_THROW(first_future.get(), irt::Exception);
     EXPECT_EQ(second_future.get().outputs.at("value").front(), 2.0F);
+    EXPECT_EQ(completions.trackedSourceCount(), 0U);
+}
+
+TEST(EngineCompletionOrderTest, BoundsIdleSourceStateWithLruEviction)
+{
+    irt::engine::priv::EngineMetricsFault metrics(8);
+    irt::engine::priv::CompletionOrder    completions(metrics, /*max_idle_sources=*/2);
+
+    auto complete_one = [&](const char *source, const uint64_t id)
+    {
+        auto req    = makeRequest(source, id);
+        auto future = req->promise.get_future();
+        completions.registerRequest(req);
+        const uint64_t seq = req->source_sequence;
+        completions.completeSuccess(req, {});
+        EXPECT_EQ(future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+        (void)future.get();
+        return seq;
+    };
+
+    // Keep one active source in-flight to verify active sources are never evicted.
+    auto active_req    = makeRequest("active-camera", 1);
+    auto active_future = active_req->promise.get_future();
+    completions.registerRequest(active_req);
+
+    EXPECT_EQ(complete_one("src-a", 2), 0U);
+    EXPECT_EQ(complete_one("src-b", 3), 0U);
+    EXPECT_EQ(complete_one("src-c", 4), 0U);
+    EXPECT_EQ(complete_one("src-d", 5), 0U);
+
+    // 1 active source + at most 2 idle sources ("src-c", "src-d").
+    EXPECT_EQ(completions.trackedSourceCount(), 3U);
+
+    // Recent idle source retains its sequence continuity.
+    EXPECT_EQ(complete_one("src-d", 6), 1U);
+    // Evicted source starts cleanly at 0 when reused.
+    EXPECT_EQ(complete_one("src-a", 7), 0U);
+    EXPECT_EQ(completions.trackedSourceCount(), 3U);
+
+    completions.completeSuccess(active_req, {});
+    ASSERT_EQ(active_future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    EXPECT_EQ(active_future.get().source_sequence, 0U);
+    // Now all sources are idle, so total tracked sources is capped at max_idle_sources (2).
+    EXPECT_EQ(completions.trackedSourceCount(), 2U);
 }
 
 } // namespace

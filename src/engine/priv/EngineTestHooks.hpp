@@ -1,12 +1,9 @@
 #pragma once
 
 #include <inferrt/engine/Export.h>
-#include <inferrt/engine/EngineConfig.hpp>
-#include <inferrt/engine/Pipeline.hpp>
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 
 namespace irt::engine::priv {
 
@@ -20,7 +17,7 @@ enum class StartFaultPoint : uint8_t
     PrepareWorker,
     PostprocessWorker,
     GpuDispatcher,
-    CompletionPoller,
+    CompletionWorkers,
     Scheduler,
 };
 
@@ -37,9 +34,6 @@ struct EngineTestOptions
 
 INFERRT_ENGINE_API EngineTestOptions GetEngineTestOptions() noexcept;
 INFERRT_ENGINE_API void SetEngineTestOptions(EngineTestOptions options) noexcept;
-
-/** Builds the config-derived legacy plan for focused pipeline contract tests. */
-INFERRT_ENGINE_API std::shared_ptr<const PipelinePlan> CreateLegacyPipelineForTest(const EngineConfig &config);
 
 /** Restores the previous process-local test options when leaving a test scope. */
 class EngineTestOptionsGuard final

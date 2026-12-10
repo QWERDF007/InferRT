@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -64,6 +65,7 @@ struct ExecutionCapabilities
     bool supports_dynamic_batch{false};   ///< 是否支持动态 batch 维度。
     bool supports_feature_outputs{false}; ///< 是否支持导出中间特征张量。
     int  fixed_batch_size{0};             ///< 固定 batch 大小；动态 batch 或未指定时为 ``0``。
+    std::optional<size_t> session_device_memory_bytes{}; ///< 每个独立会话的设备工作区上界；空表示未知。
 };
 
 class ITensorRuntimeSession;

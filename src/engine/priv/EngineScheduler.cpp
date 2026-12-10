@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
+#include <string_view>
+#include <tuple>
 #include <inferrt/core/Exception.hpp>
 
 namespace irt::engine::priv {
@@ -31,7 +34,25 @@ EngineScheduler::~EngineScheduler() noexcept
 EngineScheduler::SubmittedRequest EngineScheduler::submit(const cv::Mat &image, TensorInputMap inputs,
                                                            RequestOptions options)
 {
-    if (image.empty())
+    cv::Mat shallow(image);
+    return submitInternal(std::move(shallow), false, std::move(inputs), std::move(options));
+}
+
+EngineScheduler::SubmittedRequest EngineScheduler::submit(cv::Mat &&image, TensorInputMap inputs,
+                                                           RequestOptions options)
+{
+    return submitInternal(std::move(image), true, std::move(inputs), std::move(options));
+}
+
+EngineScheduler::SubmittedRequest EngineScheduler::submit(ExternalInputs inputs, RequestOptions options)
+{
+    return submitInternal({}, false, {}, std::move(options), std::move(inputs));
+}
+
+EngineScheduler::SubmittedRequest EngineScheduler::submitInternal(cv::Mat &&image, const bool allow_steal,
+                                                                   TensorInputMap inputs, RequestOptions options, ExternalInputs external)
+{
+    if (image.empty() && external.empty())
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Input image is empty");
     }
@@ -40,10 +61,12 @@ EngineScheduler::SubmittedRequest EngineScheduler::submit(const cv::Mat &image, 
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Request deadline must not be negative");
     }
 
+    const auto submitted = std::chrono::steady_clock::now();
     auto request                   = std::make_shared<Request>();
-    request->image                 = image.clone();
+    request->external_inputs       = std::move(external);
     request->extra_inputs          = std::move(inputs);
-    request->submitted             = std::chrono::steady_clock::now();
+    request->typed_inputs          = std::move(options.typed_inputs);
+    request->submitted             = submitted;
     request->priority              = options.priority;
     request->source_id             = options.source_id.empty() ? "default" : std::move(options.source_id);
     request->preserve_source_order = options.preserve_source_order;
@@ -58,72 +81,79 @@ EngineScheduler::SubmittedRequest EngineScheduler::submit(const cv::Mat &image, 
     auto future = request->promise.get_future();
 
     RequestPtr dropped;
-    bool       drop_newest = false;
+    std::unique_lock lock(mutex_);
+    const auto running = [&] { return !stop_requested_ && state_reader_() == EngineState::Running; };
+    const auto full = [&] { return requests_.size() + reservations_ >= config_.queue_capacity; };
+    if (config_.queue_policy == QueuePolicy::Block || config_.queue_policy == QueuePolicy::DropOldest)
     {
-        std::unique_lock lock(mutex_);
-        if (state_reader_() != EngineState::Running)
-        {
-            throw irt::Exception(irt::Status::INVALID_OPERATION, "Inference engine is not accepting requests");
-        }
+        space_condition_.wait(lock, [&] {
+            return !running() || (config_.queue_policy == QueuePolicy::DropOldest
+                                     ? reservations_ < config_.queue_capacity : !full());
+        });
+    }
+    if (!running())
+    {
+        throw irt::Exception(irt::Status::INVALID_OPERATION, "Inference engine is not accepting requests");
+    }
+    if (full() && config_.queue_policy == QueuePolicy::Reject)
+    {
+        metrics_.recordRequestRejected();
+        throw irt::Exception(irt::Status::NOT_READY, "Inference request queue is full");
+    }
+    if (full() && config_.queue_policy == QueuePolicy::DropNewest)
+    {
         request->id = next_request_id_++;
-
-        while (requests_.size() >= config_.queue_capacity)
-        {
-            switch (config_.queue_policy)
-            {
-            case QueuePolicy::Reject:
-                metrics_.recordRequestRejected();
-                throw irt::Exception(irt::Status::NOT_READY, "Inference request queue is full");
-            case QueuePolicy::Block:
-                space_condition_.wait(lock, [this]
-                                       {
-                                           return requests_.size() < config_.queue_capacity
-                                               || state_reader_() != EngineState::Running;
-                                       });
-                if (state_reader_() != EngineState::Running)
-                {
-                    throw irt::Exception(irt::Status::INVALID_OPERATION,
-                                         "Inference engine is not accepting requests");
-                }
-                break;
-            case QueuePolicy::DropOldest:
-                dropped = std::move(requests_.front());
-                requests_.pop_front();
-                break;
-            case QueuePolicy::DropNewest:
-                drop_newest = true;
-                break;
-            }
-            if (dropped || drop_newest)
-            {
-                break;
-            }
-        }
-
-        if (!drop_newest)
-        {
-            completions_.registerRequest(request);
-            requests_.push_back(request);
-            metrics_.recordRequestAccepted(requests_.size());
-        }
-    }
-
-    if (dropped)
-    {
-        completions_.completeFailure(dropped, droppedError(), FailureKind::Dropped);
-    }
-    if (drop_newest)
-    {
-        // The request was rejected before admission, so it must not wait for
-        // an earlier admitted request in the same source to complete.
         request->preserve_source_order = false;
         completions_.registerRequest(request);
         completions_.completeFailure(request, droppedError(), FailureKind::Dropped);
+        return {request->id, std::move(future)};
     }
-    else
+
+    const bool transfer = allow_steal && image.u && CV_XADD(&image.u->refcount, 0) == 1 && !image.isSubmatrix();
+    if (!transfer && request->external_inputs.empty())
     {
-        request_condition_.notify_one();
+        ++reservations_;
+        lock.unlock();
+        try
+        {
+            request->image = image.clone();
+        }
+        catch (...)
+        {
+            lock.lock();
+            --reservations_;
+            space_condition_.notify_all();
+            throw;
+        }
+        lock.lock();
+        --reservations_;
+        space_condition_.notify_all();
+        if (!running())
+        {
+            throw irt::Exception(irt::Status::INVALID_OPERATION, "Inference engine is not accepting requests");
+        }
     }
+    request->id = next_request_id_++;
+    requests_.push_back(request);
+    try
+    {
+        completions_.registerRequest(request);
+    }
+    catch (...)
+    {
+        requests_.pop_back();
+        throw;
+    }
+    if (transfer) request->image = std::move(image);
+    if (requests_.size() > config_.queue_capacity)
+    {
+        dropped = std::move(requests_.front());
+        requests_.pop_front();
+    }
+    metrics_.recordRequestAccepted(requests_.size());
+    lock.unlock();
+    request_condition_.notify_one();
+    if (dropped) completions_.completeFailure(dropped, droppedError(), FailureKind::Dropped);
     return {request->id, std::move(future)};
 }
 
@@ -133,6 +163,7 @@ bool EngineScheduler::cancel(const uint64_t request_id)
     {
         return false;
     }
+    std::lock_guard lock(mutex_);
     request_condition_.notify_one();
     return true;
 }
@@ -166,6 +197,7 @@ void EngineScheduler::stop() noexcept
 
 void EngineScheduler::notifyStateChanged() noexcept
 {
+    std::lock_guard lock(mutex_);
     request_condition_.notify_all();
     space_condition_.notify_all();
     batch_space_condition_.notify_all();
@@ -173,6 +205,7 @@ void EngineScheduler::notifyStateChanged() noexcept
 
 void EngineScheduler::notifyBatchFinished() noexcept
 {
+    std::lock_guard lock(mutex_);
     batch_space_condition_.notify_one();
 }
 
@@ -214,42 +247,45 @@ void EngineScheduler::pruneQueuedRequestsLocked(std::vector<std::pair<RequestPtr
     }
 }
 
-RequestPtr EngineScheduler::chooseSeedLocked() const
+EngineScheduler::BatchGroupSelection EngineScheduler::selectBatchGroupLocked(
+    const size_t target, const bool draining, const std::chrono::steady_clock::time_point now) const
 {
-    RequestPtr selected;
+    struct GroupStats
+    {
+        RequestPtr                            seed;
+        size_t                                count{0};
+        std::chrono::steady_clock::time_point deadline{std::chrono::steady_clock::time_point::max()};
+    };
+
+    std::map<std::pair<int, std::string_view>, GroupStats> groups;
     for (const auto &request : requests_)
     {
-        if (!selected || request->priority > selected->priority
-            || (request->priority == selected->priority && request->submitted < selected->submitted))
-        {
-            selected = request;
-        }
+        const auto request_deadline = std::min(request->submitted + config_.max_wait, request->deadline);
+        auto &group = groups[{request->priority, request->compatibility_key}];
+        ++group.count;
+        if (!group.seed || request->submitted < group.seed->submitted) group.seed = request;
+        group.deadline = std::min(group.deadline, request_deadline);
     }
-    return selected;
-}
 
-size_t EngineScheduler::compatibleCountLocked(const Request &seed) const
-{
-    return static_cast<size_t>(std::count_if(requests_.begin(), requests_.end(),
-                                             [&seed](const RequestPtr &request)
-                                             {
-                                                 return request->priority == seed.priority
-                                                     && request->compatibility_key == seed.compatibility_key;
-                                             }));
-}
-
-std::chrono::steady_clock::time_point EngineScheduler::batchDeadlineLocked(const Request &seed) const
-{
-    auto deadline = seed.submitted + config_.max_wait;
-    for (const auto &request : requests_)
+    BatchGroupSelection selection;
+    for (const auto &[key, group] : groups)
     {
-        if (request->priority == seed.priority && request->compatibility_key == seed.compatibility_key)
+        selection.earliest_deadline = std::min(selection.earliest_deadline, group.deadline);
+        const bool group_ready      = draining || group.count >= target || now >= group.deadline;
+        if (!group_ready)
         {
-            deadline = std::min(deadline, request->submitted + config_.max_wait);
-            deadline = std::min(deadline, request->deadline);
+            continue;
+        }
+        if (!selection.ready || group.seed->priority > selection.seed->priority
+            || (group.seed->priority == selection.seed->priority
+                && std::tie(group.seed->submitted, group.seed->id) < std::tie(selection.seed->submitted, selection.seed->id)))
+        {
+            selection.ready            = true;
+            selection.seed             = group.seed;
+            selection.compatible_count = group.count;
         }
     }
-    return deadline;
+    return selection;
 }
 
 size_t EngineScheduler::preferredBatchSize(const size_t compatible_count) const
@@ -365,35 +401,35 @@ void EngineScheduler::run()
                                             });
                     continue;
                 }
-                if (metrics_.snapshot().inflight_batches >= max_inflight_batches_)
+                if (metrics_.inflightBatches() >= max_inflight_batches_)
                 {
                     batch_space_condition_.wait(lock, [this]
                                                 {
                                                     return state_reader_() == EngineState::Failed
-                                                        || metrics_.snapshot().inflight_batches < max_inflight_batches_;
+                                                        || metrics_.inflightBatches() < max_inflight_batches_;
                                                 });
                     continue;
                 }
 
-                const auto   seed             = chooseSeedLocked();
-                const auto   compatible_count = compatibleCountLocked(*seed);
-                const size_t target           = config_.preferred_batch_sizes.empty()
-                                                   ? static_cast<size_t>(config_.max_batch_size)
-                                                   : static_cast<size_t>(*std::max_element(
-                                                         config_.preferred_batch_sizes.begin(),
-                                                         config_.preferred_batch_sizes.end()));
-                const auto deadline = batchDeadlineLocked(*seed);
-                const bool draining = state == EngineState::Draining || stop_requested_;
-                if (!draining && compatible_count < target && std::chrono::steady_clock::now() < deadline)
+                const size_t target = config_.preferred_batch_sizes.empty()
+                                        ? static_cast<size_t>(config_.max_batch_size)
+                                        : static_cast<size_t>(*std::max_element(
+                                              config_.preferred_batch_sizes.begin(),
+                                              config_.preferred_batch_sizes.end()));
+                const bool draining  = state == EngineState::Draining || stop_requested_;
+                const auto now       = std::chrono::steady_clock::now();
+                const auto selection = selectBatchGroupLocked(target, draining, now);
+                if (!selection.ready)
                 {
-                    request_condition_.wait_until(lock, deadline);
+                    request_condition_.wait_until(lock, selection.earliest_deadline);
                     continue;
                 }
 
-                const size_t count = draining ? std::min(compatible_count, static_cast<size_t>(config_.max_batch_size))
-                                              : preferredBatchSize(compatible_count);
+                const size_t count = draining
+                                       ? std::min(selection.compatible_count, static_cast<size_t>(config_.max_batch_size))
+                                       : preferredBatchSize(selection.compatible_count);
                 batch = std::make_shared<BatchState>();
-                batch->requests  = takeCompatibleBatchLocked(*seed, count);
+                batch->requests  = takeCompatibleBatchLocked(*selection.seed, count);
                 batch->scheduled = std::chrono::steady_clock::now();
                 if (!metrics_.tryStartBatch(max_inflight_batches_))
                 {

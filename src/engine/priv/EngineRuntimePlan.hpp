@@ -18,7 +18,7 @@ namespace irt::engine::priv {
 using EngineRuntimePlanFactory = std::shared_ptr<irt::IExecutionPlan> (*)(const EngineConfig &, int,
                                                                             const PipelinePlan *);
 
-/** Create the production TensorRT runtime-plan adapter, or the test override. */
+/** Create the production model runtime-plan adapter, or the test override. */
 INFERRT_ENGINE_API std::shared_ptr<irt::IExecutionPlan> CreateEngineRuntimePlan(const EngineConfig &config,
                                                                                  int device_id,
                                                                                  const PipelinePlan *pipeline);

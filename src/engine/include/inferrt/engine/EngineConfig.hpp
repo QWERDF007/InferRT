@@ -2,6 +2,7 @@
 
 #include <inferrt/core/PreprocessSpec.hpp>
 #include <inferrt/engine/Export.h>
+#include <inferrt/model/ModelRuntime.hpp>
 
 #include <array>
 #include <chrono>
@@ -36,13 +37,14 @@ enum class StaticBatchPolicy
 /**
  * @brief Engine 的启动配置。
  *
- * 配置保持为单个具体对象：首版只支持一个图像输入、float32 NCHW TensorRT engine。
- * 这使数据流水线的内存大小、批处理范围和执行槽数量都能在启动前确定。
+ * 模型输入绑定由 PipelinePlan 定义；执行槽数量、缓冲区和工作区预算在启动时确定。
  */
 struct INFERRT_ENGINE_API EngineConfig
 {
     std::string              model_name;
     std::filesystem::path    engine_file;
+    /** @brief 模型运行目标（后端与设备）；未显式设置时默认 TensorRT GPU 0。 */
+    irt::model::ModelRuntime runtime{};
     int                      device_id{0};
     /** 为空时仅使用 device_id；非空时 execution_slots 在这些 device 上轮转分配。 */
     std::vector<int>         device_ids;
@@ -92,6 +94,11 @@ struct INFERRT_ENGINE_API EngineConfig
 
     /** @brief 校验字段之间的约束，不访问 CUDA 或模型文件。 */
     void validate() const;
+    /**
+     * @brief 校验字段之间的约束，不访问 CUDA 或模型文件。
+     * @param require_engine_file 为 ``true`` 时要求 ``engine_file`` 非空；注入外部 ``IExecutionPlan`` 时可传 ``false``。
+     */
+    void validate(bool require_engine_file) const;
 };
 
 } // namespace irt::engine

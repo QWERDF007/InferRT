@@ -12,7 +12,9 @@ TEST(EngineMetricsFaultTest, CountsEachBatchOnceAndAggregatesLatency)
 {
     irt::engine::priv::EngineMetricsFault metrics(2);
     ASSERT_TRUE(metrics.tryStartBatch(1));
+    EXPECT_EQ(metrics.inflightBatches(), 1U);
     EXPECT_FALSE(metrics.tryStartBatch(1));
+    EXPECT_EQ(metrics.inflightBatches(), 1U);
 
     auto request = std::make_shared<irt::engine::priv::Request>();
     const auto now = std::chrono::steady_clock::now();
@@ -31,6 +33,14 @@ TEST(EngineMetricsFaultTest, CountsEachBatchOnceAndAggregatesLatency)
     EXPECT_TRUE(metrics.finishBatch(batch));
     EXPECT_FALSE(metrics.finishBatch(batch));
     EXPECT_EQ(metrics.snapshot().completed_batches, 1U);
+    EXPECT_EQ(metrics.snapshot().inflight_batches, 0U);
+    EXPECT_EQ(metrics.inflightBatches(), 0U);
+
+    ASSERT_TRUE(metrics.tryStartBatch(2));
+    ASSERT_TRUE(metrics.tryStartBatch(2));
+    EXPECT_EQ(metrics.inflightBatches(), 2U);
+    metrics.clearInflightBatches();
+    EXPECT_EQ(metrics.inflightBatches(), 0U);
     EXPECT_EQ(metrics.snapshot().inflight_batches, 0U);
 }
 

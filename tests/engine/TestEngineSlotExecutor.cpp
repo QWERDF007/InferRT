@@ -51,13 +51,13 @@ TEST(EngineSlotExecutorTest, OwnsSlotsAndStopsDispatcherAndPollerIdempotently)
         [] {}, [](const irt::engine::priv::BatchPtr &) {});
 
     executor.startDispatcher();
-    executor.startCompletionPoller();
+    executor.startCompletionWorkers();
     const auto started = executor.snapshot();
     EXPECT_EQ(started.slot_count, 1U);
     EXPECT_EQ(started.idle_slot_count, 1U);
     EXPECT_EQ(started.active_slot_count, 0U);
     EXPECT_TRUE(started.dispatcher_joinable);
-    EXPECT_TRUE(started.completion_poller_joinable);
+    EXPECT_TRUE(started.completion_workers);
 
     std::thread first_stop([&executor] { executor.stop(); });
     std::thread second_stop([&executor] { executor.stop(); });
@@ -69,7 +69,7 @@ TEST(EngineSlotExecutorTest, OwnsSlotsAndStopsDispatcherAndPollerIdempotently)
     EXPECT_EQ(stopped.idle_slot_count, 1U);
     EXPECT_EQ(stopped.active_slot_count, 0U);
     EXPECT_FALSE(stopped.dispatcher_joinable);
-    EXPECT_FALSE(stopped.completion_poller_joinable);
+    EXPECT_FALSE(stopped.completion_workers);
 }
 
 } // namespace

@@ -24,6 +24,7 @@ public:
     ModelRuntime::Backend backend() const noexcept override;
 
     void load(const std::string &engine_file, const IModelConfig &config, const std::string &model_name) override;
+    irt::ExecutionCapabilities capabilities() const override;
     void save(const std::string &engine_file) const override;
     std::vector<std::string> ioTensorNames(irt::TensorIOMode mode) const override;
     irt::MemoryKind ioMemoryKind(irt::TensorIOMode mode) const noexcept override;
@@ -56,6 +57,7 @@ private:
     TRTParams params_;
     std::unique_ptr<nvinfer1::IHostMemory> build_timings_;
     int       device_id_{0};
+    bool      direct_workspace_ready_{false};
 };
 
 } // namespace irt::model::priv

@@ -12,6 +12,7 @@
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/engine/InferenceEngine.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -43,8 +44,8 @@ const char *startFaultPointName(const priv::StartFaultPoint point) noexcept
         return "postprocess worker";
     case priv::StartFaultPoint::GpuDispatcher:
         return "GPU dispatcher";
-    case priv::StartFaultPoint::CompletionPoller:
-        return "completion poller";
+    case priv::StartFaultPoint::CompletionWorkers:
+        return "completion worker";
     case priv::StartFaultPoint::Scheduler:
         return "scheduler";
     case priv::StartFaultPoint::None:
@@ -88,13 +89,48 @@ public:
         }
     }
 
+    Impl(EngineConfig config, std::shared_ptr<const PipelinePlan> pipeline,
+         std::shared_ptr<irt::IExecutionPlan> execution_plan)
+        : Impl(std::move(config), std::move(pipeline))
+    {
+        if (!execution_plan)
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "InferenceEngine requires a non-null IExecutionPlan");
+        }
+        injected_single_plan_ = std::move(execution_plan);
+    }
+
+    Impl(EngineConfig config, std::shared_ptr<const PipelinePlan> pipeline,
+         std::unordered_map<int, std::shared_ptr<irt::IExecutionPlan>> execution_plans)
+        : Impl(std::move(config), std::move(pipeline))
+    {
+        if (execution_plans.empty())
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "InferenceEngine requires a non-empty map of IExecutionPlan");
+        }
+        for (const auto &[device_id, plan] : execution_plans)
+        {
+            if (device_id < 0 || !plan)
+            {
+                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                     "Injected execution plans must use non-negative device ids and non-null plans");
+            }
+        }
+        injected_plans_ = std::move(execution_plans);
+    }
+
     ~Impl()
     {
         shutdown();
     }
 
     void             start();
+    SubmittedRequest submit(ExternalInputs inputs, RequestOptions options);
+    EngineScheduler &runningScheduler(std::optional<int> *single_device = nullptr) const;
     SubmittedRequest submit(const cv::Mat &image, TensorInputMap inputs, RequestOptions options);
+    SubmittedRequest submit(cv::Mat &&image, TensorInputMap inputs, RequestOptions options);
     InferenceResult  infer(const cv::Mat &image, std::chrono::milliseconds timeout);
     bool             cancel(uint64_t request_id);
     void             shutdown();
@@ -123,7 +159,9 @@ private:
 
     EngineConfig                                                        config_;
     std::shared_ptr<const PipelinePlan>                                 pipeline_;
-    EngineMetricsFault                                                   metrics_fault_;
+    std::shared_ptr<irt::IExecutionPlan>                                injected_single_plan_;
+    std::unordered_map<int, std::shared_ptr<irt::IExecutionPlan>>       injected_plans_;
+    EngineMetricsFault                                                  metrics_fault_;
     CompletionOrder                                                       completion_order_;
     std::unordered_map<int, std::shared_ptr<irt::IExecutionPlan>> runtime_plans_;
     int                                                                 fixed_batch_size_{0};
@@ -222,22 +260,72 @@ void InferenceEngine::Impl::start()
 
     try
     {
-        config_.validate();
+        const bool has_injected = (injected_single_plan_ != nullptr) || !injected_plans_.empty();
+        config_.validate(!has_injected);
 
-        std::vector<int> device_ids = config_.device_ids;
-        if (device_ids.empty())
+        std::vector<int> device_ids;
+        if (injected_single_plan_)
         {
-            device_ids.push_back(config_.device_id);
-        }
-
-        for (const int device_id : device_ids)
-        {
-            if (!resources.runtime_plans.contains(device_id))
+            if (config_.device_ids.size() > 1)
             {
-                maybeInjectStartResourceFault(test_options_, priv::StartFaultPoint::RuntimePlan,
-                                               resources.runtime_plans.size());
-                resources.runtime_plans.emplace(
-                    device_id, priv::CreateEngineRuntimePlan(config_, device_id, pipeline_.get()));
+                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                     "Multiple device_ids require per-device execution plans map");
+            }
+            const int target_id = !config_.device_ids.empty()
+                                    ? config_.device_ids.front()
+                                    : (config_.runtime.isCpu() ? 0 : config_.device_id);
+            device_ids.push_back(target_id);
+            maybeInjectStartResourceFault(test_options_, priv::StartFaultPoint::RuntimePlan, 0);
+            resources.runtime_plans.emplace(target_id, injected_single_plan_);
+        }
+        else if (!injected_plans_.empty())
+        {
+            if (config_.device_ids.empty())
+            {
+                device_ids.reserve(injected_plans_.size());
+                for (const auto &[device_id, _] : injected_plans_)
+                {
+                    device_ids.push_back(device_id);
+                }
+                std::sort(device_ids.begin(), device_ids.end());
+            }
+            else
+            {
+                device_ids = config_.device_ids;
+            }
+            for (const int device_id : device_ids)
+            {
+                const auto found = injected_plans_.find(device_id);
+                if (found == injected_plans_.end())
+                {
+                    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                         "Injected execution plans missing configured device_id: %d", device_id);
+                }
+                if (!resources.runtime_plans.contains(device_id))
+                {
+                    maybeInjectStartResourceFault(test_options_, priv::StartFaultPoint::RuntimePlan,
+                                                  resources.runtime_plans.size());
+                    resources.runtime_plans.emplace(device_id, found->second);
+                }
+            }
+        }
+        else
+        {
+            device_ids = config_.device_ids;
+            if (device_ids.empty())
+            {
+                device_ids.push_back(config_.runtime.isCpu() ? 0 : config_.device_id);
+            }
+
+            for (const int device_id : device_ids)
+            {
+                if (!resources.runtime_plans.contains(device_id))
+                {
+                    maybeInjectStartResourceFault(test_options_, priv::StartFaultPoint::RuntimePlan,
+                                                  resources.runtime_plans.size());
+                    resources.runtime_plans.emplace(
+                        device_id, priv::CreateEngineRuntimePlan(config_, device_id, pipeline_.get()));
+                }
             }
         }
         if (test_options_.start_fault_stage == 1)
@@ -252,16 +340,33 @@ void InferenceEngine::Impl::start()
             if (resources.runtime_plans.at(device_id)->capabilities().fixed_batch_size != resources.fixed_batch_size)
             {
                 throw irt::Exception(irt::Status::ERROR_INTERNAL,
-                                     "TensorRT runtime plans disagree on fixed batch size");
+                                     "Execution runtime plans disagree on fixed batch size");
             }
         }
         if (resources.fixed_batch_size > 0 && config_.max_batch_size > resources.fixed_batch_size)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Configured max batch %d exceeds fixed TensorRT batch %d", config_.max_batch_size,
+                                 "Configured max batch %d exceeds fixed runtime batch %d", config_.max_batch_size,
                                  resources.fixed_batch_size);
         }
 
+        std::unordered_map<int, size_t> activation_by_device;
+        for (size_t i = 0; i < config_.execution_slots; ++i)
+        {
+            const int id = device_ids[i % device_ids.size()];
+            const auto &plan = resources.runtime_plans.at(id);
+            const auto bytes = plan->capabilities().session_device_memory_bytes;
+            if (!bytes && config_.device_memory_limit_bytes != 0)
+            {
+                const auto inputs = plan->inputs();
+                if (!inputs.empty() && inputs.front().desc.memory_kind == MemoryKind::DEVICE)
+                    throw irt::Exception(irt::Status::INVALID_OPERATION, "Device memory budget requires a session workspace estimate on device %d", id);
+            }
+            auto &reserved = activation_by_device[id];
+            reserved = irt::checkedSizeAdd(reserved, bytes.value_or(0), "Session activation memory");
+            if (config_.device_memory_limit_bytes && reserved > config_.device_memory_limit_bytes)
+                throw irt::Exception(irt::Status::ERROR_OUT_OF_MEMORY, "Session workspaces require %zu bytes on device %d (budget %zu)", reserved, id, config_.device_memory_limit_bytes);
+        }
         resources.slots.reserve(config_.execution_slots);
         for (size_t index = 0; index < config_.execution_slots; ++index)
         {
@@ -269,9 +374,18 @@ void InferenceEngine::Impl::start()
             auto      slot      = std::make_unique<Slot>(device_id);
             slot->runtime_plan  = resources.runtime_plans.at(device_id);
             priv::initializeEngineSlot(*slot, config_, pipeline_, resources.fixed_batch_size,
-                                       resources.device_arena_bytes, resources.device_arena_bytes_by_device);
+                                       resources.device_arena_bytes, resources.device_arena_bytes_by_device, activation_by_device.at(device_id));
             maybeInjectStartResourceFault(test_options_, priv::StartFaultPoint::Slot, index);
             resources.slots.push_back(std::move(slot));
+        }
+        const auto domain = resources.slots.front()->execution_domain;
+        for (const auto &slot : resources.slots)
+        {
+            if (slot->execution_domain != domain)
+            {
+                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                     "Execution slots cannot mix Host and Device execution plans");
+            }
         }
         if (test_options_.start_fault_stage == 2)
         {
@@ -279,7 +393,13 @@ void InferenceEngine::Impl::start()
         }
 
         maybeInjectStartResourceFault(test_options_, priv::StartFaultPoint::TicketPool, 0);
-        resources.ticket_pool = std::make_unique<TicketPool>(config_, pipeline_, resources.slots.front()->output_capacity_bytes);
+        const bool use_pinned_memory    = (domain == ExecutionDomain::Device);
+        const int  input_batch_capacity = (domain == ExecutionDomain::Host)
+                                            ? resources.slots.front()->capacity_batch
+                                            : config_.max_batch_size;
+        resources.ticket_pool = std::make_unique<TicketPool>(
+            config_, pipeline_, resources.slots.front()->output_host_capacity_bytes, use_pinned_memory,
+            input_batch_capacity);
         resources.pinned_memory_capacity_bytes = resources.ticket_pool->capacityBytes();
         resources.max_inflight_batches
             = config_.execution_slots + config_.cpu_preprocess_workers + config_.cpu_postprocess_workers;
@@ -339,11 +459,11 @@ void InferenceEngine::Impl::start()
             throw irt::Exception(irt::Status::ERROR_INTERNAL, "Injected start failure at step 6 (gpu dispatcher)");
         }
 
-        maybeInjectStartResourceFault(test_options_, priv::StartFaultPoint::CompletionPoller, 0);
-        resources.slot_executor->startCompletionPoller();
+        maybeInjectStartResourceFault(test_options_, priv::StartFaultPoint::CompletionWorkers, 0);
+        resources.slot_executor->startCompletionWorkers();
         if (test_options_.start_fault_stage == 7)
         {
-            throw irt::Exception(irt::Status::ERROR_INTERNAL, "Injected start failure at step 7 (completion poller)");
+            throw irt::Exception(irt::Status::ERROR_INTERNAL, "Injected start failure at step 7 (completion worker)");
         }
 
         maybeInjectStartResourceFault(test_options_, priv::StartFaultPoint::Scheduler, 0);
@@ -380,20 +500,55 @@ void InferenceEngine::Impl::start()
     }
 }
 
+EngineScheduler &InferenceEngine::Impl::runningScheduler(std::optional<int> *single_device) const
+{
+    std::lock_guard lifecycle_lock(shutdown_mutex_);
+    std::lock_guard state_lock(mutex_);
+    if (state_ != EngineState::Running || !scheduler_)
+        throw irt::Exception(irt::Status::INVALID_OPERATION, "Inference engine is not accepting requests");
+    if (single_device && runtime_plans_.size() == 1) *single_device = runtime_plans_.begin()->first;
+    return *scheduler_;  // Scheduler stays owned by Impl after shutdown.
+}
+
+InferenceEngine::Impl::SubmittedRequest InferenceEngine::Impl::submit(ExternalInputs inputs, RequestOptions options)
+{
+    std::optional<int> single_device;
+    auto &scheduler = runningScheduler(&single_device);
+    if (inputs.empty() || inputs.size() != pipeline_->modelInputs().size())
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Supply every bound model input");
+    for (const auto &binding : pipeline_->modelInputs())
+    {
+        const auto it = inputs.find(binding.tensor_name);
+        if (it == inputs.end())
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Missing external input: %s", binding.tensor_name.c_str());
+        const auto &input = it->second;
+        const auto &view = input.view;
+        const auto &expected = pipeline_->tensors().at(binding.tensor_name);
+        const bool device = view.desc.memory_kind == MemoryKind::DEVICE;
+        if (!input.owner || !view.data || expected.memory_kind != MemoryKind::DEVICE ||
+            (!device && view.desc.memory_kind != MemoryKind::PINNED_HOST) || (device && single_device != input.device_id) ||
+            view.desc.data_type != expected.data_type || view.desc.shape != expected.shape ||
+            view.desc.layout != expected.layout || view.capacity_batch != 1 ||
+            view.bytes_per_request != expected.byteSize() || view.capacity_bytes < view.bytes_per_request)
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Invalid external input: %s", binding.tensor_name.c_str());
+    }
+    if (!pipeline_->acceptsPreparedInputs())
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Postprocessing depends on a preprocessing tensor");
+    auto submitted = scheduler.submit(std::move(inputs), std::move(options));
+    return {submitted.id, std::move(submitted.future)};
+}
+
 InferenceEngine::Impl::SubmittedRequest InferenceEngine::Impl::submit(const cv::Mat &image, TensorInputMap inputs,
                                                                       RequestOptions options)
 {
-    EngineScheduler *scheduler = nullptr;
-    {
-        std::lock_guard lifecycle_lock(shutdown_mutex_);
-        std::lock_guard state_lock(mutex_);
-        if (state_ != EngineState::Running || !scheduler_)
-        {
-            throw irt::Exception(irt::Status::INVALID_OPERATION, "Inference engine is not accepting requests");
-        }
-        scheduler = scheduler_.get();
-    }
-    auto submitted = scheduler->submit(image, std::move(inputs), std::move(options));
+    auto submitted = runningScheduler().submit(image, std::move(inputs), std::move(options));
+    return {submitted.id, std::move(submitted.future)};
+}
+
+InferenceEngine::Impl::SubmittedRequest InferenceEngine::Impl::submit(cv::Mat &&image, TensorInputMap inputs,
+                                                                      RequestOptions options)
+{
+    auto submitted = runningScheduler().submit(std::move(image), std::move(inputs), std::move(options));
     return {submitted.id, std::move(submitted.future)};
 }
 
@@ -558,12 +713,14 @@ EngineMetricsSnapshot InferenceEngine::Impl::metrics() const
 
     const size_t thread_count = stage_snapshot.prepare_worker_count + stage_snapshot.postprocess_worker_count
         + (slot_snapshot.dispatcher_joinable ? size_t{1} : size_t{0})
-        + (slot_snapshot.completion_poller_joinable ? size_t{1} : size_t{0})
+        + slot_snapshot.completion_workers
+        + slot_snapshot.host_worker_count
         + (scheduler_snapshot.joinable ? size_t{1} : size_t{0});
     const size_t joinable_thread_count = stage_snapshot.joinable_prepare_workers
         + stage_snapshot.joinable_postprocess_workers
         + (slot_snapshot.dispatcher_joinable ? size_t{1} : size_t{0})
-        + (slot_snapshot.completion_poller_joinable ? size_t{1} : size_t{0})
+        + slot_snapshot.completion_workers
+        + slot_snapshot.joinable_host_workers
         + (scheduler_snapshot.joinable ? size_t{1} : size_t{0});
 
     auto snapshot = metrics_fault_.snapshot();
@@ -607,6 +764,31 @@ const EngineConfig &InferenceEngine::Impl::config() const noexcept
     return config_;
 }
 
+std::optional<irt::TensorView> InferenceResult::findTensorView(const std::string &name) const
+{
+    if (const auto typed_it = tensors.find(name); typed_it != tensors.end())
+    {
+        return typed_it->second.asBufferView(name);
+    }
+    if (const auto float_it = outputs.find(name); float_it != outputs.end())
+    {
+        const auto  &vec   = float_it->second;
+        const size_t bytes = vec.size() * sizeof(float);
+        auto desc = irt::TensorDesc{irt::TensorDataType::F32, irt::TensorLayout::Opaque, irt::MemoryKind::HOST,
+                                    vec.empty() ? irt::Shape{} : irt::Shape{static_cast<int64_t>(vec.size())}};
+        if (const auto found = float_descriptors.find(name); found != float_descriptors.end() && found->second.byteSize() == bytes)
+            desc = found->second;
+        return irt::TensorView{
+            vec.empty() ? nullptr : const_cast<float *>(vec.data()),
+            std::move(desc),
+            bytes,
+            vec.empty() ? 0 : 1,
+            bytes,
+            name};
+    }
+    return std::nullopt;
+}
+
 RequestHandle::RequestHandle(const uint64_t request_id, std::future<InferenceResult> future)
     : request_id_(request_id)
     , future_(std::move(future))
@@ -633,6 +815,18 @@ InferenceEngine::InferenceEngine(EngineConfig config, std::shared_ptr<const Pipe
 {
 }
 
+InferenceEngine::InferenceEngine(EngineConfig config, std::shared_ptr<const PipelinePlan> pipeline,
+                                 std::shared_ptr<irt::IExecutionPlan> execution_plan)
+    : impl_(std::make_unique<Impl>(std::move(config), std::move(pipeline), std::move(execution_plan)))
+{
+}
+
+InferenceEngine::InferenceEngine(EngineConfig config, std::shared_ptr<const PipelinePlan> pipeline,
+                                 std::unordered_map<int, std::shared_ptr<irt::IExecutionPlan>> execution_plans)
+    : impl_(std::make_unique<Impl>(std::move(config), std::move(pipeline), std::move(execution_plans)))
+{
+}
+
 InferenceEngine::~InferenceEngine() = default;
 
 std::unique_ptr<InferenceEngine> InferenceEngine::create(EngineConfig                        config,
@@ -641,9 +835,29 @@ std::unique_ptr<InferenceEngine> InferenceEngine::create(EngineConfig           
     return std::make_unique<InferenceEngine>(std::move(config), std::move(pipeline));
 }
 
+std::unique_ptr<InferenceEngine> InferenceEngine::create(EngineConfig                         config,
+                                                         std::shared_ptr<const PipelinePlan>  pipeline,
+                                                         std::shared_ptr<irt::IExecutionPlan> execution_plan)
+{
+    return std::make_unique<InferenceEngine>(std::move(config), std::move(pipeline), std::move(execution_plan));
+}
+
+std::unique_ptr<InferenceEngine> InferenceEngine::create(
+    EngineConfig config, std::shared_ptr<const PipelinePlan> pipeline,
+    std::unordered_map<int, std::shared_ptr<irt::IExecutionPlan>> execution_plans)
+{
+    return std::make_unique<InferenceEngine>(std::move(config), std::move(pipeline), std::move(execution_plans));
+}
+
 void InferenceEngine::start()
 {
     impl_->start();
+}
+
+RequestHandle InferenceEngine::submit(ExternalInputs inputs, RequestOptions options)
+{
+    auto submitted = impl_->submit(std::move(inputs), std::move(options));
+    return RequestHandle(submitted.id, std::move(submitted.future));
 }
 
 std::future<InferenceResult> InferenceEngine::submit(const cv::Mat &image)
@@ -656,6 +870,16 @@ std::future<InferenceResult> InferenceEngine::submit(const cv::Mat &image, Tenso
     return std::move(impl_->submit(image, std::move(inputs), {}).future);
 }
 
+std::future<InferenceResult> InferenceEngine::submit(cv::Mat &&image)
+{
+    return std::move(impl_->submit(std::move(image), {}, {}).future);
+}
+
+std::future<InferenceResult> InferenceEngine::submit(cv::Mat &&image, TensorInputMap inputs)
+{
+    return std::move(impl_->submit(std::move(image), std::move(inputs), {}).future);
+}
+
 RequestHandle InferenceEngine::submit(const cv::Mat &image, RequestOptions options)
 {
     auto submitted = impl_->submit(image, {}, std::move(options));
@@ -665,6 +889,46 @@ RequestHandle InferenceEngine::submit(const cv::Mat &image, RequestOptions optio
 RequestHandle InferenceEngine::submit(const cv::Mat &image, TensorInputMap inputs, RequestOptions options)
 {
     auto submitted = impl_->submit(image, std::move(inputs), std::move(options));
+    return {submitted.id, std::move(submitted.future)};
+}
+
+RequestHandle InferenceEngine::submit(cv::Mat &&image, RequestOptions options)
+{
+    auto submitted = impl_->submit(std::move(image), {}, std::move(options));
+    return {submitted.id, std::move(submitted.future)};
+}
+
+RequestHandle InferenceEngine::submit(cv::Mat &&image, TensorInputMap inputs, RequestOptions options)
+{
+    auto submitted = impl_->submit(std::move(image), std::move(inputs), std::move(options));
+    return {submitted.id, std::move(submitted.future)};
+}
+
+RequestHandle InferenceEngine::submitTyped(const cv::Mat &image, TypedTensorInputMap inputs, RequestOptions options)
+{
+    for (auto &[name, tensor] : inputs)
+    {
+        if (!options.typed_inputs.emplace(name, std::move(tensor)).second)
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "Duplicate typed input tensor name: %s", name.c_str());
+        }
+    }
+    auto submitted = impl_->submit(image, {}, std::move(options));
+    return {submitted.id, std::move(submitted.future)};
+}
+
+RequestHandle InferenceEngine::submitTyped(cv::Mat &&image, TypedTensorInputMap inputs, RequestOptions options)
+{
+    for (auto &[name, tensor] : inputs)
+    {
+        if (!options.typed_inputs.emplace(name, std::move(tensor)).second)
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "Duplicate typed input tensor name: %s", name.c_str());
+        }
+    }
+    auto submitted = impl_->submit(std::move(image), {}, std::move(options));
     return {submitted.id, std::move(submitted.future)};
 }
 

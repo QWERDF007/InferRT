@@ -48,7 +48,7 @@ deserializeCudaEngine(const void *data, size_t byte_count, nvinfer1::ILogger &lo
  * @throws irt::Exception engine 为空或 context 创建失败时抛出。
  */
 std::unique_ptr<nvinfer1::IExecutionContext>
-createTensorRTExecutionContext(const std::shared_ptr<nvinfer1::ICudaEngine> &engine);
+createTensorRTExecutionContext(const std::shared_ptr<nvinfer1::ICudaEngine> &engine, bool allocate_workspace = true);
 
 } // namespace priv
 

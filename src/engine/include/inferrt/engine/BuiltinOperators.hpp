@@ -21,9 +21,16 @@ struct INFERRT_ENGINE_API CpuCopyTensorOptions
     std::string input_name;
 };
 
+/** 将 submitTyped()/RequestOptions::typed_inputs 提供的强类型命名输入复制到任意 dtype/Shape 的 host tensor。 */
+struct INFERRT_ENGINE_API CpuCopyTypedTensorOptions
+{
+    std::string input_name;
+};
+
 struct INFERRT_ENGINE_API ResizeOptions
 {
     irt::PreprocessSpec preprocess{};
+    bool crop_to_input{false};
 };
 
 struct INFERRT_ENGINE_API CvtColorOptions
@@ -45,6 +52,10 @@ struct INFERRT_ENGINE_API CenterCropOptions
 {
     irt::PreprocessSpec preprocess{};
 };
+
+/** Built-in image preprocessing pipeline for a model input in host or device memory. */
+INFERRT_ENGINE_API std::shared_ptr<const PipelinePlan> makeImagePipeline(const irt::PreprocessSpec &preprocess,
+                                                                         MemoryKind model_memory = MemoryKind::DEVICE);
 
 /** @brief 显式注册全部内置 CPU/CUDA 图像算子。 */
 INFERRT_ENGINE_API void registerBuiltinOperators(OperatorRegistry &registry);

@@ -1,7 +1,5 @@
 #include "EngineTestHooks.hpp"
 
-#include "EngineLegacyPipeline.hpp"
-
 #include <mutex>
 
 namespace irt::engine::priv {
@@ -22,11 +20,6 @@ void SetEngineTestOptions(const EngineTestOptions options) noexcept
 {
     std::lock_guard lock(g_options_mutex);
     g_options = options;
-}
-
-std::shared_ptr<const PipelinePlan> CreateLegacyPipelineForTest(const EngineConfig &config)
-{
-    return makeLegacyPipeline(config);
 }
 
 EngineTestOptionsGuard::EngineTestOptionsGuard(const EngineTestOptions options) noexcept

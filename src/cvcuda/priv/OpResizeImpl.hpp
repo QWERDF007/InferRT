@@ -6,9 +6,12 @@
 
 namespace irt::cvcuda::priv {
 
-template<typename T, typename CT>
-void resize_bilinear(const T *d_src, T *d_dst, const int2 ssize, const int sstride, const int2 dsize, const int dstride,
-                     const int CH, cudaStream_t stream);
+struct ResizeWindow
+{
+    int width, height; // Stored output extent
+    int left, top;     // Origin in the full resized image
+    int full_width, full_height;
+};
 
 template<typename T>
 class ResizeImpl final : public IOperatorImpl
@@ -20,8 +23,7 @@ public:
     void operator()(const T *d_src, T *d_dst, const int2 ssize, const int sstride, const int2 dsize, const int dstride,
                     const int CH, const int interpolation, cudaStream_t stream);
 
-private:
-    void RunResize(const T *d_src, T *d_dst, const int2 ssize, const int sstride, const int2 dsize, const int dstride,
+    static void RunResize(const T *d_src, T *d_dst, const int2 ssize, const int sstride, ResizeWindow dsize, const int dstride,
                    const int CH, const int interpolation, cudaStream_t stream);
 };
 

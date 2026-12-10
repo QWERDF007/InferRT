@@ -15,31 +15,140 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
                           const std::shared_ptr<const PipelinePlan> &pipeline,
                           const int fixed_batch_size,
                           size_t &device_arena_bytes,
-                          std::unordered_map<int, size_t> &device_arena_bytes_by_device)
+                          std::unordered_map<int, size_t> &device_arena_bytes_by_device, size_t reserved_activation_bytes)
 {
     const auto &preprocess = config.preprocessSpec();
-    irt::model::setCudaDevice(slot.device_id);
-    irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.h2d_stream, cudaStreamNonBlocking), "cudaStreamCreate(h2d)");
-    irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.compute_stream, cudaStreamNonBlocking),
-                          "cudaStreamCreate(compute)");
-    irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.d2h_stream, cudaStreamNonBlocking), "cudaStreamCreate(d2h)");
-    irt::model::checkCuda(cudaEventCreateWithFlags(&slot.h2d_done, cudaEventDisableTiming), "cudaEventCreate(h2d)");
-    irt::model::checkCuda(cudaEventCreateWithFlags(&slot.compute_done, cudaEventDisableTiming),
-                          "cudaEventCreate(compute)");
-    irt::model::checkCuda(cudaEventCreateWithFlags(&slot.d2h_done, cudaEventDisableTiming), "cudaEventCreate(d2h)");
-
     if (!slot.runtime_plan)
     {
-        throw irt::Exception(irt::Status::ERROR_INTERNAL, "ExecutionSlot has no TensorRT runtime plan");
+        throw irt::Exception(irt::Status::ERROR_INTERNAL, "ExecutionSlot has no runtime plan");
     }
+
+    const auto runtime_inputs = slot.runtime_plan->inputs();
+    slot.output_infos         = slot.runtime_plan->outputs();
+    if (runtime_inputs.empty() || slot.output_infos.empty())
+    {
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                             "Execution plan must expose at least one input and one output");
+    }
+
+    const auto is_host_memory = [](const MemoryKind kind) noexcept
+    {
+        return kind == MemoryKind::HOST;
+    };
+    const bool host_domain = is_host_memory(runtime_inputs.front().desc.memory_kind);
+    const auto validate_plan_io = [&](const std::vector<irt::TensorInfo> &infos, const char *kind)
+    {
+        for (const auto &info : infos)
+        {
+            if (irt::dataTypeSize(info.desc.data_type) == 0)
+            {
+                throw irt::Exception(irt::Status::ERROR_NOT_IMPLEMENTED,
+                                     "Engine %s tensor %s has unsupported data type", kind, info.name.c_str());
+            }
+            const bool info_is_host = is_host_memory(info.desc.memory_kind);
+            if (info_is_host != host_domain || (!host_domain && info.desc.memory_kind != MemoryKind::DEVICE))
+            {
+                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                     "Execution plan mixes incompatible memory kinds across I/O tensors: %s",
+                                     info.name.c_str());
+            }
+        }
+    };
+    validate_plan_io(runtime_inputs, "input");
+    validate_plan_io(slot.output_infos, "output");
+
+    slot.execution_domain = host_domain ? ExecutionDomain::Host : ExecutionDomain::Device;
+    if (host_domain)
+    {
+        for (const auto &node : pipeline->nodes())
+        {
+            if (node.contract.stage == PipelineStage::H2D || node.contract.stage == PipelineStage::CUDA_PREPROCESS
+                || node.contract.stage == PipelineStage::CUDA_POSTPROCESS)
+            {
+                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                     "Host execution plan cannot be paired with CUDA pipeline stage node: %s",
+                                     node.type.c_str());
+            }
+        }
+        if (!pipeline->results().empty())
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "Host execution plan does not support CUDA device result bindings");
+        }
+    }
+    else
+    {
+        irt::model::setCudaDevice(slot.device_id);
+        irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.h2d_stream, cudaStreamNonBlocking),
+                              "cudaStreamCreate(h2d)");
+        irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.compute_stream, cudaStreamNonBlocking),
+                              "cudaStreamCreate(compute)");
+        irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.d2h_stream, cudaStreamNonBlocking),
+                              "cudaStreamCreate(d2h)");
+        irt::model::checkCuda(cudaEventCreateWithFlags(&slot.h2d_done, cudaEventDisableTiming | cudaEventBlockingSync),
+                              "cudaEventCreate(h2d)");
+        irt::model::checkCuda(cudaEventCreateWithFlags(&slot.compute_done, cudaEventDisableTiming),
+                              "cudaEventCreate(compute)");
+        irt::model::checkCuda(cudaEventCreateWithFlags(&slot.d2h_done, cudaEventDisableTiming | cudaEventBlockingSync),
+                              "cudaEventCreate(d2h)");
+    }
+
     slot.context        = slot.runtime_plan->createSession();
-    slot.output_infos   = slot.runtime_plan->outputs();
     slot.capacity_batch = fixed_batch_size > 0 ? fixed_batch_size : config.max_batch_size;
+
+    const auto has_model_output = [&](const std::string &engine_name)
+    {
+        return std::any_of(slot.output_infos.begin(), slot.output_infos.end(),
+                           [&engine_name](const irt::TensorInfo &info) { return info.name == engine_name; });
+    };
+    std::unordered_map<std::string, std::string> explicit_model_outputs;
+    explicit_model_outputs.reserve(pipeline->modelOutputs().size());
+    for (const auto &binding : pipeline->modelOutputs())
+    {
+        if (!has_model_output(binding.engine_tensor_name))
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "Pipeline model output tensor does not exist in runtime plan: %s",
+                                 binding.engine_tensor_name.c_str());
+        }
+        explicit_model_outputs.emplace(binding.engine_tensor_name, binding.result_name);
+    }
+    for (const auto &consumed : pipeline->cpuConsumedModelOutputs())
+    {
+        if (!has_model_output(consumed))
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "CPU postprocess consumes unknown model output tensor: %s", consumed.c_str());
+        }
+    }
+
+    auto output_plans = std::make_shared<std::vector<ModelOutputPlan>>();
+    output_plans->reserve(slot.output_infos.size());
+    for (const auto &info : slot.output_infos)
+    {
+        if (pipeline->modelOutputMode() == ModelOutputMode::All)
+        {
+            output_plans->push_back({info.name, info.name, true, true, true});
+            continue;
+        }
+        const auto explicit_it  = explicit_model_outputs.find(info.name);
+        const bool in_explicit  = explicit_it != explicit_model_outputs.end();
+        const bool in_cpu       = pipeline->cpuConsumedModelOutputs().contains(info.name);
+        const bool transfer_d2h = in_explicit || in_cpu;
+        output_plans->push_back({info.name, in_explicit ? explicit_it->second : std::string{}, transfer_d2h, in_cpu,
+                                 in_explicit});
+    }
+    slot.output_plans = std::move(output_plans);
 
     for (const auto &binding : pipeline->results())
     {
-        if (std::any_of(slot.output_infos.begin(), slot.output_infos.end(), [&binding](const irt::TensorInfo &info)
-                        { return info.name == binding.result_name; }))
+        if (binding.delivery != ResultDelivery::OutputAndPostprocess)
+        {
+            continue;
+        }
+        if (std::any_of(slot.output_plans->begin(), slot.output_plans->end(),
+                        [&binding](const ModelOutputPlan &plan)
+                        { return plan.materialize && plan.result_name == binding.result_name; }))
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                                  "Pipeline result name '%s' conflicts with TensorRT output tensor name",
@@ -47,14 +156,14 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
         }
     }
 
-    const auto  runtime_inputs  = slot.runtime_plan->inputs();
     const auto &pipeline_inputs = pipeline->modelInputs();
     if (pipeline_inputs.size() != runtime_inputs.size())
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "Pipeline binds %zu model inputs but TensorRT engine has %zu", pipeline_inputs.size(),
+                             "Pipeline binds %zu model inputs but runtime plan has %zu", pipeline_inputs.size(),
                              runtime_inputs.size());
     }
+    const MemoryKind expected_input_memory = host_domain ? MemoryKind::HOST : MemoryKind::DEVICE;
     std::unordered_map<std::string, bool> bound_runtime_inputs;
     for (const auto &binding : pipeline_inputs)
     {
@@ -65,11 +174,10 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
                                  binding.tensor_name.c_str());
         }
         const auto &input_desc = pipeline_input->second;
-        if (input_desc.data_type != TensorDataType::F32 || input_desc.layout != TensorLayout::NCHW
-            || input_desc.memory_kind != MemoryKind::DEVICE)
+        if (irt::dataTypeSize(input_desc.data_type) == 0 || input_desc.memory_kind != expected_input_memory)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Pipeline model input must be a device float32 NCHW tensor: %s",
+                                 "Pipeline model input does not match runtime plan memory/type contract: %s",
                                  binding.tensor_name.c_str());
         }
         std::string engine_name = binding.engine_tensor_name;
@@ -78,7 +186,7 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
             if (runtime_inputs.size() != 1)
             {
                 throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                     "Multi-input TensorRT engines require explicit PipelineBuilder::bindModelInput()");
+                                     "Multi-input runtime plans require explicit PipelineBuilder::bindModelInput()");
             }
             engine_name = runtime_inputs.front().name;
         }
@@ -87,17 +195,18 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
             { return info.name == engine_name; });
         if (runtime_input == runtime_inputs.end() || !bound_runtime_inputs.emplace(engine_name, true).second)
         {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Invalid or duplicate TensorRT input binding: %s",
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Invalid or duplicate runtime input binding: %s",
                                  engine_name.c_str());
         }
-        if (runtime_input->desc.data_type != input_desc.data_type
-            || runtime_input->desc.memory_kind != input_desc.memory_kind)
+        const bool runtime_memory_matches = host_domain ? is_host_memory(runtime_input->desc.memory_kind)
+                                                        : runtime_input->desc.memory_kind == MemoryKind::DEVICE;
+        if (runtime_input->desc.data_type != input_desc.data_type || !runtime_memory_matches)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Pipeline model input descriptor does not match TensorRT input: %s",
+                                 "Pipeline model input descriptor does not match runtime input: %s",
                                  binding.tensor_name.c_str());
         }
-        if (binding.tensor_name == pipeline->modelInput()
+        if (binding.tensor_name == pipeline->modelInput() && input_desc.hasGeometry()
             && (input_desc.width() != preprocess.input_width || input_desc.height() != preprocess.input_height
                 || input_desc.channels() != preprocess.input_channels))
         {
@@ -106,8 +215,31 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
         }
         slot.context->setTensorShape(
             engine_name,
-            irt::Shape{slot.capacity_batch, input_desc.channels(), input_desc.height(), input_desc.width()});
-        slot.model_inputs.emplace_back(binding.tensor_name, std::move(engine_name));
+            resolveBatchedInputShape(input_desc, runtime_input->desc.shape, slot.capacity_batch, engine_name));
+        slot.model_inputs.push_back({binding.tensor_name, std::move(engine_name), runtime_input->desc.shape});
+    }
+
+    if (host_domain)
+    {
+        slot.output_capacity_bytes.reserve(slot.output_infos.size());
+        slot.output_host_capacity_bytes.reserve(slot.output_infos.size());
+        for (const auto &output_info : slot.output_infos)
+        {
+            const auto  &name      = output_info.name;
+            const auto   dtype     = output_info.desc.data_type;
+            const size_t elem_size = irt::dataTypeSize(dtype);
+            const auto   shape     = slot.context->tensorShape(name);
+            const auto   per_shape = resolvePerRequestOutputShape(shape, slot.capacity_batch, name);
+            const size_t per_bytes = irt::checkedSizeMul(per_shape.elementCount(), elem_size,
+                                                         "Host model output bytes per request");
+            const size_t bytes     = irt::checkedSizeMul(per_bytes, static_cast<size_t>(slot.capacity_batch),
+                                                         "Host model output bytes");
+            slot.output_capacity_bytes.push_back(bytes);
+            slot.output_host_capacity_bytes.push_back(bytes);
+        }
+        slot.device_arena_bytes = 0;
+        slot.operators          = pipeline->createOperators();
+        return;
     }
 
     struct ArenaEntry
@@ -127,43 +259,73 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
         size_t last_use{0};
     };
 
-    const size_t                                               terminal_use = pipeline->nodes().size() + 2;
+    const size_t node_count = pipeline->nodes().size();
+    size_t       model_step = node_count;
+    for (size_t node_index = 0; node_index < node_count; ++node_index)
+    {
+        if (pipeline->nodes()[node_index].contract.stage >= PipelineStage::CUDA_POSTPROCESS)
+        {
+            model_step = node_index;
+            break;
+        }
+    }
+    const size_t d2h_step   = node_count + 2;
+    const size_t unset_step = d2h_step + 1;
+
     std::unordered_map<std::string, std::pair<size_t, size_t>> lifetimes;
     for (const auto &[name, desc] : pipeline->tensors())
     {
         if (desc.memory_kind == MemoryKind::DEVICE)
         {
-            lifetimes.emplace(name, std::make_pair(terminal_use, 0U));
+            lifetimes.emplace(name, std::make_pair(unset_step, size_t{0}));
         }
     }
-    for (size_t node_index = 0; node_index < pipeline->nodes().size(); ++node_index)
+
+    std::unordered_map<std::string, size_t> cuda_post_model_output_last_use;
+    for (size_t node_index = 0; node_index < node_count; ++node_index)
     {
-        const auto note_use = [&](const std::string &name)
+        const auto &node  = pipeline->nodes()[node_index];
+        const auto  stage = node.contract.stage;
+        if (stage == PipelineStage::CPU_PREPROCESS || stage == PipelineStage::CPU_POSTPROCESS)
+        {
+            continue;
+        }
+        const size_t step = stage == PipelineStage::CUDA_POSTPROCESS ? node_index + 1 : node_index;
+        const auto   note_use = [&](const std::string &name)
         {
             const auto found = lifetimes.find(name);
             if (found == lifetimes.end())
             {
                 return;
             }
-            found->second.first  = std::min(found->second.first, node_index);
-            found->second.second = std::max(found->second.second, node_index);
+            found->second.first  = std::min(found->second.first, step);
+            found->second.second = std::max(found->second.second, step);
         };
-        for (const auto &name : pipeline->nodes()[node_index].config.inputs)
+        for (const auto &name : node.config.inputs)
         {
             note_use(name);
+            if (stage == PipelineStage::CUDA_POSTPROCESS && name.starts_with("model."))
+            {
+                const std::string engine_name = name.substr(std::string("model.").size());
+                auto             &last        = cuda_post_model_output_last_use[engine_name];
+                last                          = std::max(last, step);
+            }
         }
-        for (const auto &name : pipeline->nodes()[node_index].config.outputs)
+        for (const auto &name : node.config.outputs)
         {
             note_use(name);
         }
     }
-    for (const auto &[tensor_name, _] : slot.model_inputs)
+    for (const auto &binding : slot.model_inputs)
     {
-        lifetimes.at(tensor_name).second = terminal_use - 1;
+        const auto &tensor_name = binding.tensor_name;
+        auto &lifetime  = lifetimes.at(tensor_name);
+        lifetime.first  = std::min(lifetime.first, model_step);
+        lifetime.second = std::max(lifetime.second, model_step);
     }
     for (const auto &binding : pipeline->results())
     {
-        lifetimes.at(binding.tensor_name).second = terminal_use;
+        lifetimes.at(binding.tensor_name).second = d2h_step;
     }
 
     std::vector<ArenaEntry> entries;
@@ -173,13 +335,59 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
         {
             continue;
         }
-        const auto lifetime = lifetimes.at(name);
+        const auto   lifetime  = lifetimes.at(name);
+        const size_t first_use = lifetime.first == unset_step ? size_t{0} : lifetime.first;
+        const size_t last_use  = std::max(first_use, lifetime.second);
         entries.push_back({name, desc,
                            irt::checkedSizeMul(static_cast<size_t>(slot.capacity_batch), desc.bytesPerRequest(),
                                                "Device tensor arena entry"),
-                           lifetime.first == terminal_use ? 0U : lifetime.first,
-                           std::max(lifetime.first == terminal_use ? 0U : lifetime.first, lifetime.second), 0});
+                           first_use, last_use, 0});
     }
+
+    slot.output_capacity_bytes.reserve(slot.output_infos.size());
+    slot.output_host_capacity_bytes.reserve(slot.output_infos.size());
+    for (size_t output_index = 0; output_index < slot.output_infos.size(); ++output_index)
+    {
+        const auto  &output_info = slot.output_infos[output_index];
+        const auto  &name        = output_info.name;
+        const auto   dtype       = output_info.desc.data_type;
+        const size_t elem_size   = irt::dataTypeSize(dtype);
+        const auto   shape       = slot.context->tensorShape(name);
+        const auto   per_shape   = resolvePerRequestOutputShape(shape, slot.capacity_batch, name);
+        const size_t per_request = irt::checkedSizeMul(per_shape.elementCount(), elem_size,
+                                                       "Device model output bytes per request");
+        const size_t bytes       = irt::checkedSizeMul(per_request, static_cast<size_t>(slot.capacity_batch),
+                                                       "Device model output bytes");
+        const bool   needs_d2h   = (*slot.output_plans)[output_index].transfer_d2h;
+        size_t       last_use    = model_step;
+        if (const auto consumed_it = cuda_post_model_output_last_use.find(name);
+            consumed_it != cuda_post_model_output_last_use.end())
+        {
+            last_use = std::max(last_use, consumed_it->second);
+        }
+        if (needs_d2h)
+        {
+            last_use = d2h_step;
+        }
+        slot.output_capacity_bytes.push_back(bytes);
+        slot.output_host_capacity_bytes.push_back(needs_d2h ? bytes : size_t{0});
+        slot.device_outputs.push_back(
+            irt::BufferView{nullptr,
+                            {dtype, TensorLayout::Opaque, MemoryKind::DEVICE, per_shape},
+                            per_request,
+                            slot.capacity_batch,
+                            bytes,
+                            name});
+        entries.push_back({
+            "model." + name,
+            {dtype, TensorLayout::Opaque, MemoryKind::DEVICE, per_shape},
+            bytes,
+            model_step,
+            last_use,
+            0
+        });
+    }
+
     std::sort(entries.begin(), entries.end(),
               [](const ArenaEntry &lhs, const ArenaEntry &rhs)
               { return lhs.first_use == rhs.first_use ? lhs.name < rhs.name : lhs.first_use < rhs.first_use; });
@@ -210,40 +418,6 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
             selected->last_use = entry.last_use;
         }
     }
-
-    slot.output_capacity_bytes.reserve(slot.output_infos.size());
-    for (const auto &output_info : slot.output_infos)
-    {
-        const auto &name  = output_info.name;
-        const auto   shape = slot.context->tensorShape(name);
-        const size_t bytes = irt::checkedSizeMul(shape.elementCount(), sizeof(float), "TensorRT output bytes");
-        if (bytes == 0 || bytes % static_cast<size_t>(slot.capacity_batch) != 0)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "TensorRT output shape is incompatible with execution batch: %s", name.c_str());
-        }
-        const size_t per_request = bytes / static_cast<size_t>(slot.capacity_batch);
-        arena_bytes        = alignDeviceOffset(arena_bytes);
-        slot.output_capacity_bytes.push_back(bytes);
-        slot.device_outputs.push_back(
-            irt::BufferView{nullptr,
-                            {TensorDataType::F32, TensorLayout::Opaque, MemoryKind::DEVICE,
-                             Shape{static_cast<int64_t>(per_request / sizeof(float))}},
-                            per_request,
-                            slot.capacity_batch,
-                            bytes,
-                            name});
-        entries.push_back({
-            "model." + name,
-            {TensorDataType::F32, TensorLayout::Opaque, MemoryKind::DEVICE,
-             Shape{static_cast<int64_t>(per_request / sizeof(float))}},
-            bytes,
-            terminal_use - 1,
-            terminal_use,
-            arena_bytes
-        });
-        arena_bytes = irt::checkedSizeAdd(arena_bytes, bytes, "Device tensor arena size");
-    }
     if (arena_bytes == 0)
     {
         throw irt::Exception(irt::Status::ERROR_INTERNAL, "ExecutionSlot has no device buffers");
@@ -252,10 +426,10 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
     const size_t existing_device_bytes = device_arena_bytes_by_device[slot.device_id];
     const auto total_device_bytes = irt::checkedSizeAdd(existing_device_bytes, arena_bytes,
                                                         "Device memory pool capacity");
-    if (config.device_memory_limit_bytes != 0 && total_device_bytes > config.device_memory_limit_bytes)
+    if (config.device_memory_limit_bytes != 0 && total_device_bytes > config.device_memory_limit_bytes - reserved_activation_bytes)
     {
         throw irt::Exception(irt::Status::ERROR_OUT_OF_MEMORY,
-                             "Configured device memory pool limit (%zu bytes) is insufficient for execution arenas",
+                             "Configured device memory pool limit (%zu bytes) is insufficient for session workspaces and execution arenas",
                              config.device_memory_limit_bytes);
     }
     slot.device_arena.allocate(arena_bytes, slot.device_id, slot.compute_stream);

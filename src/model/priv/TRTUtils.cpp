@@ -69,14 +69,21 @@ std::shared_ptr<nvinfer1::ICudaEngine> deserializeCudaEngine(const void *data, c
 }
 
 std::unique_ptr<nvinfer1::IExecutionContext>
-createTensorRTExecutionContext(const std::shared_ptr<nvinfer1::ICudaEngine> &engine)
+createTensorRTExecutionContext(const std::shared_ptr<nvinfer1::ICudaEngine> &engine, bool allocate_workspace)
 {
     if (!engine)
     {
         throw irt::Exception(Status::INVALID_OPERATION, "TensorRT engine is not initialized");
     }
 
-    auto context = std::unique_ptr<nvinfer1::IExecutionContext>(engine->createExecutionContext());
+#if NV_TENSORRT_MAJOR >= 10
+    auto context = std::unique_ptr<nvinfer1::IExecutionContext>(engine->createExecutionContext(
+        allocate_workspace ? nvinfer1::ExecutionContextAllocationStrategy::kSTATIC
+                           : nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED));
+#else
+    auto context = std::unique_ptr<nvinfer1::IExecutionContext>(allocate_workspace ? engine->createExecutionContext()
+                                                            : engine->createExecutionContextWithoutDeviceMemory());
+#endif
     if (!context)
     {
         throw irt::Exception(Status::ERROR_INTERNAL, "Failed to create execution context");

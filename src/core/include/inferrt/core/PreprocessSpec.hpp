@@ -116,6 +116,8 @@ struct PreprocessSpec
     PreprocessBackend backend{PreprocessBackend::CPU};        ///< 预处理执行后端（CPU 或 CUDA）。
     int               source_width{0};                        ///< 预期源图宽度；为 ``0`` 表示不固定源图尺寸（需与 ``source_height`` 同时省略或同时为正）。
     int               source_height{0};                       ///< 预期源图高度；为 ``0`` 表示不固定源图尺寸（需与 ``source_width`` 同时省略或同时为正）。
+    int               max_source_width{0};                    ///< 动态源图最大宽度上界；为 ``0`` 表示不限制（需与 ``max_source_height`` 同时省略或同时为正）。
+    int               max_source_height{0};                   ///< 动态源图最大高度上界；为 ``0`` 表示不限制（需与 ``max_source_width`` 同时省略或同时为正）。
     float             pad_value{114.0f};                      ///< Letterbox 像素空间填充值（``pad_after_normalize == false`` 时生效）。
     bool              pad_after_normalize{false};             ///< 为 ``true`` 时先归一化再在张量空间对 Letterbox 填充区补 ``0.0f``（仅允许配合 ``PaddingMode::Letterbox``）。
     std::vector<float> mean{0.485f, 0.456f, 0.406f};          ///< 各通道归一化均值，长度须等于 ``input_channels``。
@@ -146,6 +148,18 @@ struct PreprocessSpec
         {
             throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
                                  "PreprocessSpec source width and height must both be positive or omitted");
+        }
+        if ((max_source_width == 0) != (max_source_height == 0) || max_source_width < 0 || max_source_height < 0)
+        {
+            throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
+                                 "PreprocessSpec max_source width and height must both be positive or omitted");
+        }
+        if (source_width != 0 && max_source_width != 0
+            && (source_width > max_source_width || source_height > max_source_height))
+        {
+            throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
+                                 "PreprocessSpec source dimensions %dx%d exceed max_source %dx%d", source_width,
+                                 source_height, max_source_width, max_source_height);
         }
         if (mean.size() != std::size_t(input_channels) || stddev.size() != std::size_t(input_channels))
         {
@@ -252,13 +266,13 @@ namespace detail {
 /**
  * @brief 根据预处理规范与单张源图尺寸，解析具体的缩放、填充与裁剪几何参数。
  * @param spec 预处理规范（函数内部会先调用 ``spec.validate()`` 校验）。
- * @param source_width 源图像实际宽度（须为正；若 ``spec.source_width != 0`` 则须精确相等）。
- * @param source_height 源图像实际高度（须为正；若 ``spec.source_height != 0`` 则须精确相等）。
+ * @param source_width 源图像实际宽度（须为正；若 ``spec.source_width != 0`` 则须精确相等；若 ``spec.max_source_width != 0`` 则不得超过该上界）。
+ * @param source_height 源图像实际高度（须为正；若 ``spec.source_height != 0`` 则须精确相等；若 ``spec.max_source_height != 0`` 则不得超过该上界）。
  * @return 已解析的 ``PreprocessGeometry``，按 ``spec.padding_mode`` 分别计算：
  *   - ``DirectResize``：直接拉伸至目标宽高，``pad``/``crop`` 均为 ``0``；
  *   - ``Letterbox``：按 ``min(dst_w / src_w, dst_h / src_h)`` 等比缩放，按 ``padding_alignment`` 计算补边偏移；
  *   - ``CenterCrop``：按 ``max(dst_w / src_w, dst_h / src_h)`` 短边对齐缩放，并计算居中裁剪偏移。
- * @throws irt::Exception 当规范非法、源图尺寸非正、与 ``spec`` 预期源尺寸不一致或填充模式不受支持时抛出
+ * @throws irt::Exception 当规范非法、源图尺寸非正、与 ``spec`` 预期源尺寸不一致、超出 ``max_source`` 上界或填充模式不受支持时抛出
  *                        ``Status::ERROR_INVALID_ARGUMENT``。
  */
 [[nodiscard]] inline PreprocessGeometry resolvePreprocessGeometry(const PreprocessSpec &spec, const int source_width,
@@ -277,6 +291,13 @@ namespace detail {
         throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
                              "Preprocess source dimensions do not match spec: expected %dx%d, got %dx%d",
                              spec.source_width, spec.source_height, source_width, source_height);
+    }
+    if (spec.max_source_width != 0
+        && (source_width > spec.max_source_width || source_height > spec.max_source_height))
+    {
+        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
+                             "Preprocess source dimensions %dx%d exceed max_source %dx%d", source_width, source_height,
+                             spec.max_source_width, spec.max_source_height);
     }
 
     PreprocessGeometry geometry;

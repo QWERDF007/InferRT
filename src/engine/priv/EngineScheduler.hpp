@@ -46,7 +46,9 @@ public:
     EngineScheduler &operator=(const EngineScheduler &) = delete;
 
     [[nodiscard]] SubmittedRequest submit(const cv::Mat &image, TensorInputMap inputs, RequestOptions options);
-    [[nodiscard]] bool              cancel(uint64_t request_id);
+    [[nodiscard]] SubmittedRequest submit(cv::Mat &&image, TensorInputMap inputs, RequestOptions options);
+    [[nodiscard]] SubmittedRequest submit(ExternalInputs inputs, RequestOptions options);
+    [[nodiscard]] bool             cancel(uint64_t request_id);
 
     void start();
     void stop() noexcept;
@@ -57,11 +59,20 @@ public:
     [[nodiscard]] Snapshot snapshot() const;
 
 private:
-    void run();
+    struct BatchGroupSelection
+    {
+        RequestPtr                            seed;
+        size_t                                compatible_count{0};
+        bool                                  ready{false};
+        std::chrono::steady_clock::time_point earliest_deadline{std::chrono::steady_clock::time_point::max()};
+    };
+
+    SubmittedRequest submitInternal(cv::Mat &&image, bool allow_steal, TensorInputMap inputs, RequestOptions options,
+                                    ExternalInputs external = {});
+    void             run();
     void pruneQueuedRequestsLocked(std::vector<std::pair<RequestPtr, FailureKind>> &finished);
-    [[nodiscard]] RequestPtr chooseSeedLocked() const;
-    [[nodiscard]] size_t     compatibleCountLocked(const Request &seed) const;
-    [[nodiscard]] std::chrono::steady_clock::time_point batchDeadlineLocked(const Request &seed) const;
+    [[nodiscard]] BatchGroupSelection selectBatchGroupLocked(size_t target, bool draining,
+                                                             std::chrono::steady_clock::time_point now) const;
     [[nodiscard]] size_t preferredBatchSize(size_t compatible_count) const;
     [[nodiscard]] std::vector<RequestPtr> takeCompatibleBatchLocked(const Request &seed, size_t count);
     void failQueuedRequests(const std::vector<std::pair<RequestPtr, FailureKind>> &requests);
@@ -78,6 +89,7 @@ private:
     std::condition_variable         space_condition_;
     std::condition_variable batch_space_condition_;
     std::deque<RequestPtr>  requests_;
+    size_t                  reservations_{0};
     uint64_t                next_request_id_{1};
     bool                    stop_requested_{false};
     bool                    started_{false};

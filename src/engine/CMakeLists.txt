@@ -2,7 +2,6 @@ add_plugin_library(engine
     PRIVATE_LIBS
         inferrt_cvcuda
         $<BUILD_INTERFACE:inferrt_json_internal>
-        TensorRT::TensorRT
     PUBLIC_LIBS
         CUDA::cudart
         opencv_core

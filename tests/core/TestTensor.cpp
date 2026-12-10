@@ -2,7 +2,7 @@
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/ExecutionContract.hpp>
 #include <inferrt/core/PreprocessSpec.hpp>
-#include <inferrt/core/Tensor.hpp>
+#include <inferrt/core/HostTensor.hpp>
 
 #include <vector>
 #include <span>
@@ -256,6 +256,46 @@ TEST(PreprocessGeometryTest, RejectsDeclaredSourceSizeMismatch)
     EXPECT_THROW((void)irt::resolvePreprocessGeometry(spec, 640, 0), irt::Exception);
 }
 
+TEST(PreprocessGeometryTest, ValidatesMaxSourceBoundsForDynamicResolutions)
+{
+    irt::PreprocessSpec spec;
+    spec.input_width       = 10;
+    spec.input_height      = 10;
+    spec.input_channels    = 3;
+    spec.source_channels   = 3;
+    spec.mean              = {0.0F, 0.0F, 0.0F};
+    spec.stddev            = {1.0F, 1.0F, 1.0F};
+    spec.padding_mode      = irt::PaddingMode::Letterbox;
+    spec.max_source_width  = 640;
+    spec.max_source_height = 0;
+
+    // Must specify both or neither max_source dimensions.
+    EXPECT_THROW(spec.validate(), irt::Exception);
+
+    spec.max_source_height = 480;
+    EXPECT_NO_THROW(spec.validate());
+
+    // Any source <= max_source resolves cleanly.
+    const auto g_small = irt::resolvePreprocessGeometry(spec, 320, 240);
+    EXPECT_EQ(g_small.original_width, 320);
+    EXPECT_EQ(g_small.original_height, 240);
+    const auto g_max = irt::resolvePreprocessGeometry(spec, 640, 480);
+    EXPECT_EQ(g_max.original_width, 640);
+    EXPECT_EQ(g_max.original_height, 480);
+
+    // Exceeding either max_source bound throws.
+    EXPECT_THROW((void)irt::resolvePreprocessGeometry(spec, 641, 480), irt::Exception);
+    EXPECT_THROW((void)irt::resolvePreprocessGeometry(spec, 640, 481), irt::Exception);
+
+    // Fixed source exceeding max_source is rejected at validate().
+    spec.source_width  = 800;
+    spec.source_height = 480;
+    EXPECT_THROW(spec.validate(), irt::Exception);
+
+    spec.source_width = 640;
+    EXPECT_NO_THROW(spec.validate());
+}
+
 TEST(ExecutionContractTest, CoreExecutionContractUsesOpaqueStreamAndBuffers)
 {
     class StubModel final : public IExecutableModel
@@ -367,6 +407,82 @@ TEST(ExecutionContractTest, AcceptsConcreteBuffersForDeclaredDynamicDimensions)
     ASSERT_EQ(normalized.size(), 2U);
     EXPECT_EQ(normalized[0].tensor_name, "input");
     EXPECT_EQ(normalized[1].tensor_name, "output");
+}
+
+TEST(HostTensorTest, SupportsAllSevenDataTypesAndZeroCopyBufferView)
+{
+    const auto u8 = irt::HostTensor::fromVector<uint8_t>(irt::Shape{3}, {1U, 2U, 255U});
+    EXPECT_EQ(u8.dataType(), irt::TensorDataType::U8);
+    EXPECT_EQ(u8.shape(), (irt::Shape{3}));
+    EXPECT_EQ(u8.byteSize(), 3U);
+    EXPECT_EQ(u8.asSpan<uint8_t>()[2], 255U);
+
+    const auto i8 = irt::HostTensor::fromVector<int8_t>(irt::Shape{2}, {-12, 34});
+    EXPECT_EQ(i8.dataType(), irt::TensorDataType::I8);
+    EXPECT_EQ(i8.asSpan<int8_t>()[0], -12);
+
+    const auto f16 = irt::HostTensor::fromVector<uint16_t>(irt::Shape{2, 2}, {0x3C00U, 0x4000U, 0x4200U, 0x4400U});
+    EXPECT_EQ(f16.dataType(), irt::TensorDataType::F16);
+    EXPECT_EQ(f16.byteSize(), 8U);
+    EXPECT_EQ(f16.asSpan<uint16_t>()[1], 0x4000U);
+
+    auto f32 = irt::HostTensor::fromVector<float>(irt::Shape{1, 2}, {1.5F, -2.5F});
+    EXPECT_EQ(f32.dataType(), irt::TensorDataType::F32);
+    f32.asMutableSpan<float>()[1] = 3.25F;
+    EXPECT_FLOAT_EQ(f32.asSpan<float>()[1], 3.25F);
+
+    const auto i32 = irt::HostTensor::fromVector<int32_t>(irt::Shape{2, 1}, {100, -200});
+    EXPECT_EQ(i32.dataType(), irt::TensorDataType::I32);
+    EXPECT_EQ(i32.asSpan<int32_t>()[1], -200);
+
+    const auto i64 = irt::HostTensor::fromVector<int64_t>(irt::Shape{2}, {10000000000LL, -42LL});
+    EXPECT_EQ(i64.dataType(), irt::TensorDataType::I64);
+    EXPECT_EQ(i64.asSpan<int64_t>()[0], 10000000000LL);
+
+    const std::vector<bool> bool_values{true, false, true};
+    const auto              b = irt::HostTensor::fromVector<bool>(irt::Shape{3}, bool_values);
+    EXPECT_EQ(b.dataType(), irt::TensorDataType::Bool);
+    EXPECT_EQ(b.byteSize(), 3U);
+    const auto b_span = b.asSpan<bool>();
+    ASSERT_EQ(b_span.size(), 3U);
+    EXPECT_TRUE(b_span[0]);
+    EXPECT_FALSE(b_span[1]);
+    EXPECT_TRUE(b_span[2]);
+
+    const auto view = i64.asBufferView("indices");
+    EXPECT_EQ(view.data, i64.data());
+    EXPECT_EQ(view.tensor_name, "indices");
+    EXPECT_EQ(view.desc.data_type, irt::TensorDataType::I64);
+    EXPECT_EQ(view.desc.memory_kind, irt::MemoryKind::HOST);
+    EXPECT_EQ(view.capacity_batch, 1);
+    EXPECT_EQ(view.bytes_per_request, 16U);
+    EXPECT_EQ(view.byteSize(), 16U);
+
+    // Default-constructed HostTensor is empty.
+    const irt::HostTensor empty_tensor;
+    EXPECT_TRUE(empty_tensor.empty());
+    EXPECT_EQ(empty_tensor.data(), nullptr);
+    EXPECT_EQ(empty_tensor.asBufferView().capacity_batch, 0);
+}
+
+TEST(HostTensorTest, RejectsTypeMismatchElementMismatchAndInvalidBytes)
+{
+    const auto i32 = irt::HostTensor::fromVector<int32_t>(irt::Shape{2}, {7, 8});
+    EXPECT_THROW((void)i32.asSpan<float>(), irt::Exception);
+    EXPECT_THROW((void)i32.asSpan<int64_t>(), irt::Exception);
+
+    EXPECT_THROW((void)irt::HostTensor::fromVector<int32_t>(irt::Shape{3}, {1, 2}), irt::Exception);
+    EXPECT_THROW((void)irt::HostTensor::fromVector<bool>(irt::Shape{2}, {true}), irt::Exception);
+
+    const irt::TensorDesc desc{irt::TensorDataType::I32, irt::TensorLayout::Opaque, irt::MemoryKind::HOST,
+                               irt::Shape{2}};
+    const int32_t         raw[2]{1, 2};
+    EXPECT_THROW((void)irt::HostTensor::fromBytes(desc, raw, 4U), irt::Exception);
+    EXPECT_THROW((void)irt::HostTensor::fromBytes(desc, nullptr, 8U), irt::Exception);
+
+    const irt::TensorDesc empty_desc{irt::TensorDataType::F32, irt::TensorLayout::Opaque, irt::MemoryKind::HOST,
+                                     irt::Shape{}};
+    EXPECT_THROW((void)irt::HostTensor(empty_desc), irt::Exception);
 }
 
 } // namespace

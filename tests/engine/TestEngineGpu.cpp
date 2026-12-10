@@ -4,6 +4,8 @@
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/engine/BuiltinOperators.hpp>
 #include <inferrt/engine/InferenceEngine.hpp>
+#include <inferrt/model/Utils.hpp>
+#include <inferrt/model/Buffers.hpp>
 
 #include <chrono>
 #include <filesystem>
@@ -34,6 +36,68 @@ public:
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
         }
     }
+};
+
+class CopyFirstFloatCudaPostOperator final : public irt::engine::IOperator
+{
+public:
+    explicit CopyFirstFloatCudaPostOperator(std::string input_name, std::string output_name)
+        : input_(std::move(input_name))
+        , output_(std::move(output_name))
+    {
+    }
+
+    irt::engine::OperatorContract contract() const override
+    {
+        return {irt::engine::ExecutionKind::CUDA, irt::engine::PipelineStage::CUDA_POSTPROCESS, 1, 1, false, false, 0};
+    }
+
+    void execute(irt::engine::OperatorContext &context) override
+    {
+        const auto &src = context.tensors.at(input_);
+        auto       &dst = context.tensors.at(output_);
+        const auto  err = cudaMemcpyAsync(dst.dataForRequest(context.request_index),
+                                          src.dataForRequest(context.request_index), sizeof(float),
+                                          cudaMemcpyDeviceToDevice, context.stream);
+        if (err != cudaSuccess)
+        {
+            throw irt::Exception(irt::Status::ERROR_DEVICE, "CopyFirstFloatCudaPostOperator memcpy failed");
+        }
+    }
+
+private:
+    std::string input_;
+    std::string output_;
+};
+
+class SummarizeTensorCpuPostOperator final : public irt::engine::IOperator
+{
+public:
+    explicit SummarizeTensorCpuPostOperator(std::string input_name, std::string result_key)
+        : input_(std::move(input_name))
+        , result_key_(std::move(result_key))
+    {
+    }
+
+    irt::engine::OperatorContract contract() const override
+    {
+        return {irt::engine::ExecutionKind::CPU, irt::engine::PipelineStage::CPU_POSTPROCESS, 1, 0, false, true, 0};
+    }
+
+    void execute(irt::engine::OperatorContext &context) override
+    {
+        const auto &src  = context.tensors.at(input_);
+        const auto *data = static_cast<const float *>(src.dataForRequest(context.request_index));
+        if (data == nullptr)
+        {
+            throw irt::Exception(irt::Status::ERROR_INTERNAL, "SummarizeTensorCpuPostOperator received null buffer");
+        }
+        context.results[result_key_] = {data[0]};
+    }
+
+private:
+    std::string input_;
+    std::string result_key_;
 };
 
 using irt::engine::test::buildIdentityEngine;
@@ -146,6 +210,51 @@ TEST(InferenceEngineGpuTest, DynamicBatchMapsEveryResultToItsSourceSequence)
     }
     EXPECT_TRUE(engine->faults().empty());
     engine->shutdown();
+}
+
+TEST(InferenceEngineGpuTest, SubmitsOwnedPreparedDeviceAndPinnedTensors)
+{
+    using namespace irt::engine;
+    if (!hasCudaGpu()) GTEST_SKIP() << "CUDA GPU is unavailable";
+    auto config = makeGpuConfig(buildIdentityEngine(false));
+    auto plan = makePipeline(false);
+    auto engine = InferenceEngine::create(config, plan);
+    engine->start();
+    auto device = std::make_shared<irt::model::DeviceBuffer>(12);
+    auto pinned = std::make_shared<irt::model::PinnedHostBuffer>(12);
+    auto *values = static_cast<float *>(pinned->data());
+    for (int i = 0; i < 12; ++i) values[i] = static_cast<float>(i + 5);
+    cudaEvent_t ready{};
+    ASSERT_EQ(cudaEventCreateWithFlags(&ready, cudaEventDisableTiming), cudaSuccess);
+    std::shared_ptr<void> event_owner(ready, [](void *event) { cudaEventDestroy(static_cast<cudaEvent_t>(event)); });
+    ASSERT_EQ(cudaMemcpyAsync(device->data(), values, 12 * sizeof(float), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaEventRecord(ready), cudaSuccess);
+    auto desc = plan->tensors().at("image_device");
+    auto storage = std::make_shared<std::pair<decltype(device), decltype(event_owner)>>(device, event_owner);
+    ExternalTensorInput input{{device->data(), desc, 48, 1, 48}, storage, ready, 0};
+    storage.reset();
+    event_owner.reset();
+    input.device_id = 1;
+    EXPECT_THROW(engine->submit(ExternalInputs{{"image_device", input}}), irt::Exception);
+    input.device_id = 0;
+    auto first = engine->submit(ExternalInputs{{"image_device", input}}).takeFuture();
+    input.ready = nullptr;
+    input.view.desc.memory_kind = MemoryKind::PINNED_HOST;
+    input.view.data = pinned->data();
+    input.owner.reset();
+    EXPECT_THROW(engine->submit(ExternalInputs{{"image_device", input}}), irt::Exception);
+    input.owner = pinned;
+    auto second = engine->submit(ExternalInputs{{"image_device", input}}).takeFuture();
+    device.reset(); pinned.reset(); input.owner.reset();
+    for (auto *future : {&first, &second})
+    {
+        const auto result = future->get();
+        auto view = result.findTensorView("output");
+        ASSERT_TRUE(view);
+        EXPECT_EQ(view->desc.shape, (irt::Shape{3, 2, 2}));
+        ASSERT_EQ(result.outputs.at("output").size(), 12u);
+        for (int i = 0; i < 12; ++i) EXPECT_FLOAT_EQ(result.outputs.at("output")[i], static_cast<float>(i + 5));
+    }
 }
 
 TEST(InferenceEngineGpuTest, BindsNamedAuxiliaryTensorInput)
@@ -329,7 +438,7 @@ TEST(InferenceEngineGpuTest, FatalCompletionAndConcurrentShutdownConvergeExactly
             return fault.stage == irt::engine::FaultStage::CompletionPoll && fault.fatal;
         });
     ASSERT_NE(completion_fault, faults.end());
-    EXPECT_NE(completion_fault->message.find("Injected completion poller failure"), std::string::npos);
+    EXPECT_NE(completion_fault->message.find("Injected completion worker failure"), std::string::npos);
     const auto metrics = engine->metrics();
     EXPECT_EQ(metrics.inflight_batches, 0U);
     EXPECT_EQ(metrics.queued_requests, 0U);
@@ -426,6 +535,580 @@ TEST(InferenceEngineGpuTest, UsesMultipleDevicesWhenAvailable)
         EXPECT_TRUE(future.get().outputs.contains("output"));
     }
     EXPECT_TRUE(engine->faults().empty());
+    engine->shutdown();
+}
+
+TEST(InferenceEngineGpuTest, CudaResultBindingSkipsRawModelD2HAndMaterialization)
+{
+    if (!hasCudaGpu())
+    {
+        GTEST_SKIP() << "CUDA GPU is unavailable";
+    }
+    using namespace irt::engine;
+
+    const auto engine_file = buildIdentityEngine(false);
+    auto       config      = makeGpuConfig(engine_file);
+    config.execution_slots         = 1;
+    config.cpu_preprocess_workers  = 1;
+    config.cpu_postprocess_workers = 1;
+    config.pinned_input_tickets    = 1;
+    config.pinned_output_tickets   = 1;
+    config.max_batch_size          = 1;
+    config.opt_batch_size          = 1;
+
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+    ASSERT_TRUE(registry->registerCreator(
+        "test.cuda_copy_first",
+        OperatorContract{ExecutionKind::CUDA, PipelineStage::CUDA_POSTPROCESS, 1, 1, false, false, 0},
+        [](const NodeConfig &cfg)
+        { return std::make_unique<CopyFirstFloatCudaPostOperator>(cfg.inputs.front(), cfg.outputs.front()); }));
+
+    const TensorDesc host{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 3};
+    const TensorDesc device{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 2, 2, 3};
+    const TensorDesc compact{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 1, 1, 1};
+    irt::PreprocessSpec spec;
+    spec.input_width    = 2;
+    spec.input_height   = 2;
+    spec.input_channels = 3;
+    spec.mean           = {0.0F, 0.0F, 0.0F};
+    spec.stddev         = {1.0F, 1.0F, 1.0F};
+
+    PipelineBuilder builder;
+    builder.addTensor("image_host", host)
+        .addTensor("image_device", device)
+        .addTensor("compact", compact)
+        .addNode("cpu.image_to_tensor", {{}, {"image_host"}, CpuImageToTensorOptions{spec}})
+        .addNode("cuda.upload", {{"image_host"}, {"image_device"}, {}})
+        .addNode("test.cuda_copy_first", {{"model.output"}, {"compact"}, {}})
+        .addResult("compact", "compact_out")
+        .bindModelInput("image_device", "image");
+
+    auto engine = InferenceEngine::create(std::move(config), builder.build(std::move(registry)));
+    engine->start();
+
+    // Input ticket (12 floats = 48 B) + result ticket (1 float = 4 B); raw model output (48 B) is skipped.
+    EXPECT_EQ(engine->metrics().pinned_memory_capacity_bytes, 48U + 4U);
+
+    const auto result = engine->submit(cv::Mat(2, 2, CV_8UC3, cv::Scalar(0, 0, 128))).get();
+    EXPECT_FALSE(result.outputs.contains("output"));
+    ASSERT_TRUE(result.outputs.contains("compact_out"));
+    ASSERT_EQ(result.outputs.at("compact_out").size(), 1U);
+    EXPECT_NEAR(result.outputs.at("compact_out").front(), 128.0F / 255.0F, 1e-5F);
+    engine->shutdown();
+    EXPECT_EQ(engine->metrics().d2h_bytes, sizeof(float));
+    EXPECT_EQ(engine->metrics().materialized_bytes, sizeof(float));
+}
+
+TEST(InferenceEngineGpuTest, ExplicitOnlyCpuPostprocessReadsModelOutputWithoutMaterializingRawTensor)
+{
+    if (!hasCudaGpu())
+    {
+        GTEST_SKIP() << "CUDA GPU is unavailable";
+    }
+    using namespace irt::engine;
+
+    const auto engine_file = buildIdentityEngine(false);
+    auto       config      = makeGpuConfig(engine_file);
+    config.execution_slots = 1;
+    config.max_batch_size  = 1;
+    config.opt_batch_size  = 1;
+
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+    ASSERT_TRUE(registry->registerCreator(
+        "test.cpu_summarize",
+        OperatorContract{ExecutionKind::CPU, PipelineStage::CPU_POSTPROCESS, 1, 0, false, true, 0},
+        [](const NodeConfig &cfg)
+        { return std::make_unique<SummarizeTensorCpuPostOperator>(cfg.inputs.front(), "summary"); }));
+
+    const TensorDesc    host{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 3};
+    const TensorDesc    device{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 2, 2, 3};
+    irt::PreprocessSpec spec;
+    spec.input_width    = 2;
+    spec.input_height   = 2;
+    spec.input_channels = 3;
+    spec.mean           = {0.0F, 0.0F, 0.0F};
+    spec.stddev         = {1.0F, 1.0F, 1.0F};
+
+    PipelineBuilder builder;
+    builder.addTensor("image_host", host)
+        .addTensor("image_device", device)
+        .addNode("cpu.image_to_tensor", {{}, {"image_host"}, CpuImageToTensorOptions{spec}})
+        .addNode("cuda.upload", {{"image_host"}, {"image_device"}, {}})
+        .addNode("test.cpu_summarize", {{"model.output"}, {}, {}})
+        .setModelOutputMode(ModelOutputMode::ExplicitOnly)
+        .bindModelInput("image_device", "image");
+
+    auto engine = InferenceEngine::create(std::move(config), builder.build(std::move(registry)));
+    engine->start();
+
+    const auto result = engine->submit(cv::Mat(2, 2, CV_8UC3, cv::Scalar(0, 0, 64))).get();
+    EXPECT_FALSE(result.outputs.contains("output"));
+    ASSERT_TRUE(result.outputs.contains("summary"));
+    ASSERT_EQ(result.outputs.at("summary").size(), 1U);
+    EXPECT_NEAR(result.outputs.at("summary").front(), 64.0F / 255.0F, 1e-5F);
+    engine->shutdown();
+}
+
+TEST(InferenceEngineGpuTest, PostprocessOnlyResultFeedsCpuPostprocessWithoutMaterialization)
+{
+    if (!hasCudaGpu())
+    {
+        GTEST_SKIP() << "CUDA GPU is unavailable";
+    }
+    using namespace irt::engine;
+
+    const auto engine_file = buildIdentityEngine(false);
+    auto       config      = makeGpuConfig(engine_file);
+    config.execution_slots = 1;
+    config.max_batch_size  = 1;
+    config.opt_batch_size  = 1;
+
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+    ASSERT_TRUE(registry->registerCreator(
+        "test.cuda_copy_first",
+        OperatorContract{ExecutionKind::CUDA, PipelineStage::CUDA_POSTPROCESS, 1, 1, false, false, 0},
+        [](const NodeConfig &cfg)
+        { return std::make_unique<CopyFirstFloatCudaPostOperator>(cfg.inputs.front(), cfg.outputs.front()); }));
+    ASSERT_TRUE(registry->registerCreator(
+        "test.cpu_summarize",
+        OperatorContract{ExecutionKind::CPU, PipelineStage::CPU_POSTPROCESS, 1, 0, false, true, 0},
+        [](const NodeConfig &cfg)
+        { return std::make_unique<SummarizeTensorCpuPostOperator>(cfg.inputs.front(), "final_score"); }));
+
+    const TensorDesc    host{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 3};
+    const TensorDesc    device{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 2, 2, 3};
+    const TensorDesc    compact{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 1, 1, 1};
+    irt::PreprocessSpec spec;
+    spec.input_width    = 2;
+    spec.input_height   = 2;
+    spec.input_channels = 3;
+    spec.mean           = {0.0F, 0.0F, 0.0F};
+    spec.stddev         = {1.0F, 1.0F, 1.0F};
+
+    PipelineBuilder builder;
+    builder.addTensor("image_host", host)
+        .addTensor("image_device", device)
+        .addTensor("compact", compact)
+        .addNode("cpu.image_to_tensor", {{}, {"image_host"}, CpuImageToTensorOptions{spec}})
+        .addNode("cuda.upload", {{"image_host"}, {"image_device"}, {}})
+        .addNode("test.cuda_copy_first", {{"model.output"}, {"compact"}, {}})
+        .addNode("test.cpu_summarize", {{"result.compact_tmp"}, {}, {}})
+        .addResult("compact", "compact_tmp", ResultDelivery::PostprocessOnly)
+        .setModelOutputMode(ModelOutputMode::ExplicitOnly)
+        .bindModelInput("image_device", "image");
+
+    auto engine = InferenceEngine::create(std::move(config), builder.build(std::move(registry)));
+    engine->start();
+
+    const auto result = engine->submit(cv::Mat(2, 2, CV_8UC3, cv::Scalar(0, 0, 192))).get();
+    EXPECT_FALSE(result.outputs.contains("output"));
+    EXPECT_FALSE(result.outputs.contains("compact_tmp"));
+    ASSERT_TRUE(result.outputs.contains("final_score"));
+    ASSERT_EQ(result.outputs.at("final_score").size(), 1U);
+    EXPECT_NEAR(result.outputs.at("final_score").front(), 192.0F / 255.0F, 1e-5F);
+    engine->shutdown();
+}
+
+TEST(InferenceEngineGpuTest, UnknownExplicitModelOutputFailsStartCleanly)
+{
+    if (!hasCudaGpu())
+    {
+        GTEST_SKIP() << "CUDA GPU is unavailable";
+    }
+    using namespace irt::engine;
+
+    const auto engine_file = buildIdentityEngine(false);
+    auto       config      = makeGpuConfig(engine_file);
+    auto       registry    = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+
+    const TensorDesc    host{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 3};
+    const TensorDesc    device{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 2, 2, 3};
+    irt::PreprocessSpec spec;
+    spec.input_width    = 2;
+    spec.input_height   = 2;
+    spec.input_channels = 3;
+    spec.mean           = {0.0F, 0.0F, 0.0F};
+    spec.stddev         = {1.0F, 1.0F, 1.0F};
+
+    PipelineBuilder builder;
+    builder.addTensor("image_host", host)
+        .addTensor("image_device", device)
+        .addNode("cpu.image_to_tensor", {{}, {"image_host"}, CpuImageToTensorOptions{spec}})
+        .addNode("cuda.upload", {{"image_host"}, {"image_device"}, {}})
+        .addModelOutput("nonexistent_output")
+        .bindModelInput("image_device", "image");
+
+    auto engine = InferenceEngine::create(std::move(config), builder.build(std::move(registry)));
+    EXPECT_THROW(engine->start(), irt::Exception);
+    EXPECT_EQ(engine->state(), EngineState::Failed);
+    const auto metrics = engine->metrics();
+    EXPECT_EQ(metrics.slot_count, 0U);
+    EXPECT_EQ(metrics.thread_count, 0U);
+    EXPECT_EQ(metrics.joinable_thread_count, 0U);
+}
+
+TEST(InferenceEngineGpuTest, DeviceArenaReusesPreModelAndNoD2HModelOutputBlocks)
+{
+    if (!hasCudaGpu())
+    {
+        GTEST_SKIP() << "CUDA GPU is unavailable";
+    }
+    using namespace irt::engine;
+
+    const auto engine_file = buildIdentityEngine(false);
+    auto       make_cfg    = [&]()
+    {
+        auto config                    = makeGpuConfig(engine_file);
+        config.execution_slots         = 1;
+        config.cpu_preprocess_workers  = 1;
+        config.cpu_postprocess_workers = 1;
+        config.max_batch_size          = 1;
+        config.opt_batch_size          = 1;
+        return config;
+    };
+
+    auto build_plan = [](const ModelOutputMode mode)
+    {
+        auto registry = std::make_shared<OperatorRegistry>();
+        registerBuiltinOperators(*registry);
+        registry->registerCreator(
+            "test.cuda_copy_first",
+            OperatorContract{ExecutionKind::CUDA, PipelineStage::CUDA_POSTPROCESS, 1, 1, false, false, 0},
+            [](const NodeConfig &cfg)
+            { return std::make_unique<CopyFirstFloatCudaPostOperator>(cfg.inputs.front(), cfg.outputs.front()); });
+
+        const TensorDesc    host{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 3};
+        const TensorDesc    device{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 2, 2, 3};
+        const TensorDesc    compact{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 1, 1, 1};
+        irt::PreprocessSpec spec;
+        spec.input_width    = 2;
+        spec.input_height   = 2;
+        spec.input_channels = 3;
+        spec.mean           = {0.0F, 0.0F, 0.0F};
+        spec.stddev         = {1.0F, 1.0F, 1.0F};
+
+        PipelineBuilder builder;
+        builder.addTensor("image_host", host)
+            .addTensor("image_device", device)
+            .addTensor("stage1_out", compact)
+            .addTensor("stage2_out", compact)
+            .addNode("cpu.image_to_tensor", {{}, {"image_host"}, CpuImageToTensorOptions{spec}})
+            .addNode("cuda.upload", {{"image_host"}, {"image_device"}, {}})
+            .addNode("test.cuda_copy_first", {{"model.output"}, {"stage1_out"}, {}})
+            .addNode("test.cuda_copy_first", {{"stage1_out"}, {"stage2_out"}, {}})
+            .addResult("stage2_out", "final_out")
+            .setModelOutputMode(mode)
+            .bindModelInput("image_device", "image");
+        return builder.build(std::move(registry));
+    };
+
+    auto engine_all      = InferenceEngine::create(make_cfg(), build_plan(ModelOutputMode::All));
+    auto engine_explicit = InferenceEngine::create(make_cfg(), build_plan(ModelOutputMode::ExplicitOnly));
+    engine_all->start();
+    engine_explicit->start();
+
+    // In ExplicitOnly, model.output's last_use ends at stage1_out (no D2H), allowing stage2_out to reuse
+    // model.output's freed block, so total DeviceArena is strictly smaller than in All mode.
+    const size_t arena_all      = engine_all->metrics().device_arena_bytes;
+    const size_t arena_explicit = engine_explicit->metrics().device_arena_bytes;
+    EXPECT_LT(arena_explicit, arena_all);
+
+    cv::Mat    img(2, 2, CV_8UC3, cv::Scalar(0, 0, 200));
+    const auto res = engine_explicit->submit(std::move(img)).get();
+    EXPECT_TRUE(img.empty());
+    ASSERT_TRUE(res.outputs.contains("final_out"));
+    EXPECT_NEAR(res.outputs.at("final_out").front(), 200.0F / 255.0F, 1e-5F);
+
+    engine_all->shutdown();
+    engine_explicit->shutdown();
+}
+
+TEST(InferenceEngineGpuTest, DynamicCudaLetterboxProcessesMixedResolutionsInSameBatch)
+{
+    if (!hasCudaGpu())
+    {
+        GTEST_SKIP() << "CUDA GPU is unavailable";
+    }
+    using namespace irt::engine;
+
+    const auto engine_file             = buildIdentityEngine(false);
+    auto       config                  = makeGpuConfig(engine_file);
+    config.execution_slots             = 1;
+    config.max_batch_size              = 4;
+    config.opt_batch_size              = 4;
+    config.max_wait                    = std::chrono::milliseconds(50);
+    config.preprocess.backend          = irt::PreprocessBackend::CUDA;
+    config.preprocess.padding_mode     = irt::PaddingMode::Letterbox;
+    config.preprocess.max_source_width = 8;
+    config.preprocess.max_source_height = 8;
+    config.preprocess.input_width      = 2;
+    config.preprocess.input_height     = 2;
+    config.preprocess.input_channels   = 3;
+    config.preprocess.mean             = {0.0F, 0.0F, 0.0F};
+    config.preprocess.stddev           = {1.0F, 1.0F, 1.0F};
+    config.preprocess.pad_value        = 114.0F;
+
+    auto plan   = irt::engine::makeImagePipeline(config.preprocessSpec());
+    auto engine = InferenceEngine::create(config, std::move(plan));
+    engine->start();
+
+    const std::vector<cv::Mat> images = {
+        cv::Mat(2, 4, CV_8UC3, cv::Scalar(10, 60, 200)),
+        cv::Mat(4, 6, CV_8UC3, cv::Scalar(30, 120, 180)),
+        cv::Mat(5, 3, CV_8UC3, cv::Scalar(90, 40, 240)),
+    };
+
+    std::vector<std::future<InferenceResult>> futures;
+    futures.reserve(images.size());
+    for (const auto &img : images)
+    {
+        futures.push_back(engine->submit(img));
+    }
+
+    for (size_t i = 0; i < images.size(); ++i)
+    {
+        const auto res = futures[i].get();
+        ASSERT_TRUE(res.outputs.contains("output"));
+        const auto ref = irt::model::ImageNetUtil::imageToTensorCHW(
+            irt::model::ImageNetUtil::preprocessWithGeometry(images[i], config.preprocessSpec()).image);
+        const auto &actual = res.outputs.at("output");
+        ASSERT_EQ(actual.size(), ref.size());
+        for (size_t k = 0; k < ref.size(); ++k)
+        {
+            EXPECT_NEAR(actual[k], ref[k], 1e-2F) << "image " << i << " element " << k;
+        }
+    }
+
+    // Oversized image beyond max_source_width (8) must fail cleanly without corrupting the engine.
+    cv::Mat oversized(4, 9, CV_8UC3, cv::Scalar(1, 2, 3));
+    EXPECT_THROW((void)engine->submit(oversized).get(), irt::Exception);
+
+    // Subsequent valid request still succeeds cleanly.
+    const auto after = engine->submit(images.front()).get();
+    EXPECT_TRUE(after.outputs.contains("output"));
+    engine->shutdown();
+}
+
+TEST(InferenceEngineGpuTest, DynamicCudaDirectResizeCenterCropAndBgraLetterbox)
+{
+    if (!hasCudaGpu())
+    {
+        GTEST_SKIP() << "CUDA GPU is unavailable";
+    }
+    using namespace irt::engine;
+
+    const auto engine_file = buildIdentityEngine(false);
+
+    // 1. Dynamic CUDA DirectResize with mixed sizes.
+    {
+        auto config                         = makeGpuConfig(engine_file);
+        config.execution_slots              = 1;
+        config.max_batch_size               = 2;
+        config.opt_batch_size               = 2;
+        config.preprocess.backend           = irt::PreprocessBackend::CUDA;
+        config.preprocess.padding_mode      = irt::PaddingMode::DirectResize;
+        config.preprocess.max_source_width  = 8;
+        config.preprocess.max_source_height = 8;
+        config.preprocess.input_width       = 2;
+        config.preprocess.input_height      = 2;
+        config.preprocess.mean              = {0.0F, 0.0F, 0.0F};
+        config.preprocess.stddev            = {1.0F, 1.0F, 1.0F};
+
+        auto engine = InferenceEngine::create(config, irt::engine::makeImagePipeline(config.preprocessSpec()));
+        engine->start();
+        const cv::Mat img(3, 5, CV_8UC3, cv::Scalar(20, 80, 160));
+        const auto    res = engine->submit(img).get();
+        const auto    ref = irt::model::ImageNetUtil::imageToTensorCHW(
+            irt::model::ImageNetUtil::preprocessWithGeometry(img, config.preprocessSpec()).image);
+        ASSERT_EQ(res.outputs.at("output").size(), ref.size());
+        for (size_t k = 0; k < ref.size(); ++k)
+        {
+            EXPECT_NEAR(res.outputs.at("output")[k], ref[k], 1e-2F);
+        }
+        engine->shutdown();
+    }
+
+    // 2. Dynamic CUDA CenterCrop (non-1:1 resize 6x4 -> 3x2 -> 2x2) + extreme aspect ratio rejection.
+    {
+        auto config                         = makeGpuConfig(engine_file);
+        config.execution_slots              = 1;
+        config.max_batch_size               = 1;
+        config.opt_batch_size               = 1;
+        config.preprocess.backend           = irt::PreprocessBackend::CUDA;
+        config.preprocess.padding_mode      = irt::PaddingMode::CenterCrop;
+        config.preprocess.max_source_width  = 8;
+        config.preprocess.max_source_height = 4;
+        config.preprocess.input_width       = 2;
+        config.preprocess.input_height      = 2;
+        config.preprocess.mean              = {0.0F, 0.0F, 0.0F};
+        config.preprocess.stddev            = {1.0F, 1.0F, 1.0F};
+
+        auto engine = InferenceEngine::create(config, irt::engine::makeImagePipeline(config.preprocessSpec()));
+        engine->start();
+
+        // 6x4 scales to 3x2 (<= 8x4 capacity), then crops to 2x2.
+        const cv::Mat img(4, 6, CV_8UC3, cv::Scalar(15, 75, 225));
+        const auto    res = engine->submit(img).get();
+        const auto    ref = irt::model::ImageNetUtil::imageToTensorCHW(
+            irt::model::ImageNetUtil::preprocessWithGeometry(img, config.preprocessSpec()).image);
+        ASSERT_EQ(res.outputs.at("output").size(), ref.size());
+        for (size_t k = 0; k < ref.size(); ++k)
+        {
+            EXPECT_NEAR(res.outputs.at("output")[k], ref[k], 1e-2F);
+        }
+
+        // Extreme strip 10x1 exceeds max_source_width (8) and fails cleanly at cpu.copy_image.
+        const cv::Mat strip_bad(1, 10, CV_8UC3, cv::Scalar(50, 100, 150));
+        EXPECT_THROW((void)engine->submit(strip_bad).get(), irt::Exception);
+        engine->shutdown();
+    }
+
+    // 2b. Extreme aspect ratio within max_source bounds: only the requested crop is written.
+    {
+        auto config                         = makeGpuConfig(engine_file);
+        config.execution_slots              = 1;
+        config.max_batch_size               = 1;
+        config.opt_batch_size               = 1;
+        config.preprocess.backend           = irt::PreprocessBackend::CUDA;
+        config.preprocess.padding_mode      = irt::PaddingMode::CenterCrop;
+        config.preprocess.max_source_width  = 6;
+        config.preprocess.max_source_height = 2;
+        config.preprocess.input_width       = 2;
+        config.preprocess.input_height      = 2;
+        config.preprocess.mean              = {0.0F, 0.0F, 0.0F};
+        config.preprocess.stddev            = {1.0F, 1.0F, 1.0F};
+
+        auto engine = InferenceEngine::create(config, irt::engine::makeImagePipeline(config.preprocessSpec()));
+        engine->start();
+
+        cv::Mat extreme_strip(1, 6, CV_8UC3);
+        for (int x = 0; x < 6; ++x) extreme_strip.at<cv::Vec3b>(0, x) = cv::Vec3b(15*x, 30*x, 45*x);
+        const auto actual = engine->submit(extreme_strip).get().outputs.at("output");
+        const auto expected = irt::model::ImageNetUtil::imageToTensorCHW(
+            irt::model::ImageNetUtil::preprocessWithGeometry(extreme_strip, config.preprocessSpec()).image);
+        ASSERT_EQ(actual.size(), expected.size());
+        for (size_t i = 0; i < actual.size(); ++i) EXPECT_NEAR(actual[i], expected[i], 1.0F/255.0F);
+        engine->shutdown();
+    }
+
+    // 3. Dynamic CUDA BGRA -> RGB channel conversion followed by Letterbox.
+    {
+        auto config                         = makeGpuConfig(engine_file);
+        config.execution_slots              = 1;
+        config.max_batch_size               = 1;
+        config.opt_batch_size               = 1;
+        config.preprocess.backend           = irt::PreprocessBackend::CUDA;
+        config.preprocess.padding_mode      = irt::PaddingMode::Letterbox;
+        config.preprocess.src_color         = irt::ColorFormat::BGRA;
+        config.preprocess.dst_color         = irt::ColorFormat::RGB;
+        config.preprocess.source_channels   = 4;
+        config.preprocess.input_channels    = 3;
+        config.preprocess.max_source_width  = 8;
+        config.preprocess.max_source_height = 8;
+        config.preprocess.input_width       = 2;
+        config.preprocess.input_height      = 2;
+        config.preprocess.mean              = {0.0F, 0.0F, 0.0F};
+        config.preprocess.stddev            = {1.0F, 1.0F, 1.0F};
+
+        auto engine = InferenceEngine::create(config, irt::engine::makeImagePipeline(config.preprocessSpec()));
+        engine->start();
+
+        const cv::Mat bgra(2, 4, CV_8UC4, cv::Scalar(10, 80, 210, 255));
+        const auto    res = engine->submit(bgra).get();
+        const auto    ref = irt::model::ImageNetUtil::imageToTensorCHW(
+            irt::model::ImageNetUtil::preprocessWithGeometry(bgra, config.preprocessSpec()).image);
+        ASSERT_EQ(res.outputs.at("output").size(), ref.size());
+        for (size_t k = 0; k < ref.size(); ++k)
+        {
+            EXPECT_NEAR(res.outputs.at("output")[k], ref[k], 1e-2F);
+        }
+        engine->shutdown();
+    }
+}
+
+TEST(InferenceEngineGpuTest, MaterializesNonFloat32CudaResultIntoTypedTensors)
+{
+    if (!hasCudaGpu())
+    {
+        GTEST_SKIP() << "CUDA GPU is unavailable";
+    }
+    using namespace irt::engine;
+
+    class WriteInt32CudaPostOperator final : public IOperator
+    {
+    public:
+        OperatorContract contract() const override
+        {
+            return {ExecutionKind::CUDA, PipelineStage::CUDA_POSTPROCESS, 1, 1, false, false, 0};
+        }
+
+        void execute(OperatorContext &context) override
+        {
+            auto         &dst = context.tensors.at("top_ids");
+            const int32_t values[2]{42 + context.request_index, 99 + context.request_index};
+            const auto    err = cudaMemcpyAsync(dst.dataForRequest(context.request_index), values, sizeof(values),
+                                             cudaMemcpyHostToDevice, context.stream);
+            if (err != cudaSuccess)
+            {
+                throw irt::Exception(irt::Status::ERROR_DEVICE, "WriteInt32CudaPostOperator memcpy failed");
+            }
+            // Wait on stream before stack buffer 'values' goes out of scope.
+            if (cudaStreamSynchronize(context.stream) != cudaSuccess)
+            {
+                throw irt::Exception(irt::Status::ERROR_DEVICE, "WriteInt32CudaPostOperator sync failed");
+            }
+        }
+    };
+
+    const auto engine_file = buildIdentityEngine(false);
+    auto       config      = makeGpuConfig(engine_file);
+    config.execution_slots = 1;
+    config.max_batch_size  = 1;
+    config.opt_batch_size  = 1;
+
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+    ASSERT_TRUE(registry->registerCreator(
+        "test.cuda_write_i32",
+        OperatorContract{ExecutionKind::CUDA, PipelineStage::CUDA_POSTPROCESS, 1, 1, false, false, 0},
+        [](const NodeConfig &) { return std::make_unique<WriteInt32CudaPostOperator>(); }));
+
+    const TensorDesc    host{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 3};
+    const TensorDesc    device{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 2, 2, 3};
+    const TensorDesc    ids_desc{TensorDataType::I32, TensorLayout::Opaque, MemoryKind::DEVICE, irt::Shape{2}};
+    irt::PreprocessSpec spec;
+    spec.input_width    = 2;
+    spec.input_height   = 2;
+    spec.input_channels = 3;
+    spec.mean           = {0.0F, 0.0F, 0.0F};
+    spec.stddev         = {1.0F, 1.0F, 1.0F};
+
+    PipelineBuilder builder;
+    builder.addTensor("image_host", host)
+        .addTensor("image_device", device)
+        .addTensor("top_ids", ids_desc)
+        .addNode("cpu.image_to_tensor", {{}, {"image_host"}, CpuImageToTensorOptions{spec}})
+        .addNode("cuda.upload", {{"image_host"}, {"image_device"}, {}})
+        .addNode("test.cuda_write_i32", {{"model.output"}, {"top_ids"}, {}})
+        .addResult("top_ids", "top_ids", ResultDelivery::OutputAndPostprocess)
+        .setModelOutputMode(ModelOutputMode::ExplicitOnly)
+        .bindModelInput("image_device", "image");
+
+    auto engine = InferenceEngine::create(std::move(config), builder.build(std::move(registry)));
+    engine->start();
+
+    const auto res = engine->submit(cv::Mat(2, 2, CV_8UC3, cv::Scalar(0, 0, 128))).get();
+    EXPECT_FALSE(res.outputs.contains("output"));
+    EXPECT_FALSE(res.outputs.contains("top_ids"));
+    ASSERT_TRUE(res.tensors.contains("top_ids"));
+    EXPECT_EQ(res.tensors.at("top_ids").dataType(), TensorDataType::I32);
+    EXPECT_EQ(res.tensors.at("top_ids").shape(), (irt::Shape{2}));
+    EXPECT_EQ(res.tensors.at("top_ids").asSpan<int32_t>()[0], 42);
+    EXPECT_EQ(res.tensors.at("top_ids").asSpan<int32_t>()[1], 99);
     engine->shutdown();
 }
 

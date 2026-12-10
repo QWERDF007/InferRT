@@ -315,6 +315,12 @@ bool MatchesRuntimeShape(const irt::Shape &buffer_shape, const irt::Shape &runti
         return true;
     }
 
+    // 1D batched tensors ([B]) represented per-request as {1} match any positive batch.
+    if (runtime_shape.rank() == 1 && buffer_shape.rank() == 1 && runtime_shape[0] > 0 && buffer_shape[0] == 1)
+    {
+        return true;
+    }
+
     // EngineSlot keeps opaque model outputs flattened per request.  Preserve
     // that representation while still checking the runtime element count.
     if (runtime_shape.rank() > 1 && buffer_shape.rank() == 1 && runtime_shape[0] > 0)
@@ -551,14 +557,26 @@ void TensorRTBackend::load(const std::string &engine_file, const IModelConfig &c
 
     const auto engine_data = readBinaryFile(engine_file);
     auto       new_engine  = deserializeCudaEngine(engine_data.data(), engine_data.size(), *new_logger);
-    auto       new_context = createTensorRTExecutionContext(new_engine);
+    auto       new_context = createTensorRTExecutionContext(new_engine, false);
 
     SetConfiguredInputShapes(*new_engine, *new_context, config);
 
+    direct_workspace_ready_ = false;
     params_.context = std::move(new_context);
     params_.engine  = std::move(new_engine);
     params_.logger  = std::move(new_logger);
     device_id_      = requested_device_id;
+}
+
+irt::ExecutionCapabilities TensorRTBackend::capabilities() const
+{
+    auto result = IBackendRuntime::capabilities();
+#if NV_TENSORRT_MAJOR > 10 || (NV_TENSORRT_MAJOR == 10 && NV_TENSORRT_MINOR >= 1)
+    result.session_device_memory_bytes = params_.engine->getDeviceMemorySizeV2();
+#else
+    result.session_device_memory_bytes = params_.engine->getDeviceMemorySize();
+#endif
+    return result;
 }
 
 void TensorRTBackend::save(const std::string &engine_file) const
@@ -677,6 +695,18 @@ void TensorRTBackend::executeNormalized(std::span<const irt::BufferView> buffers
     }
 
     const auto stream = resolveExecutionStream(options.stream);
+    if (!direct_workspace_ready_)
+    {
+        auto context = createTensorRTExecutionContext(params_.engine);
+        for (const auto &name : ioTensorNames(irt::TensorIOMode::Input))
+        {
+            if (HasDynamicDimension(params_.engine->getTensorShape(name.c_str())) &&
+                !context->setInputShape(name.c_str(), params_.context->getTensorShape(name.c_str())))
+                throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to restore input shape: %s", name.c_str());
+        }
+        params_.context = std::move(context);
+        direct_workspace_ready_ = true;
+    }
     executeTensorRT(*params_.context, *params_.engine, buffers, stream, options.non_blocking, params_.feature_only,
                     device_id_);
 }
@@ -828,13 +858,14 @@ void TensorRTBackend::buildFromNetwork(const std::string &source_file, const std
     }
 
     auto new_engine  = deserializeCudaEngine(buffer->data(), buffer->size(), *new_logger);
-    auto new_context = createTensorRTExecutionContext(new_engine);
+    auto new_context = createTensorRTExecutionContext(new_engine, false);
 
     SetConfiguredInputShapes(*new_engine, *new_context, model_config);
 
     build_timings_.reset(timings->serialize());
     if (!build_timings_)
         throw irt::Exception(Status::ERROR_INTERNAL, "Cannot retain TensorRT build timings");
+    direct_workspace_ready_ = false;
     params_.context = std::move(new_context);
     params_.engine  = std::move(new_engine);
     params_.logger  = std::move(new_logger);

@@ -5,6 +5,7 @@
 #include <cuda_runtime_api.h>
 #include <inferrt/core/Exception.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <utility>
 
@@ -32,11 +33,18 @@ SlotExecutor::SlotExecutor(const PipelinePlan &pipeline, StageQueue &gpu_queue, 
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "SlotExecutor requires slots and all lifecycle callbacks");
     }
+    if (!slots_.front()) throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Empty execution slot");
+    execution_domain_ = slots_.front()->execution_domain;
     for (const auto &slot : slots_)
     {
         if (!slot)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "SlotExecutor cannot own an empty slot");
+        }
+        if (slot->execution_domain != execution_domain_)
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "SlotExecutor cannot mix Host and Device execution slots");
         }
         idle_slots_.push_back(slot.get());
     }
@@ -61,35 +69,45 @@ void SlotExecutor::startDispatcher()
     dispatcher_started_ = true;
     try
     {
-        dispatcher_ = std::thread([this] { dispatcherLoop(); });
+        if (execution_domain_ == ExecutionDomain::Host)
+        {
+            host_workers_.reserve(slots_.size());
+            for (const auto &slot : slots_)
+            {
+                host_workers_.emplace_back([this, slot_ptr = slot.get()] { hostWorkerLoop(*slot_ptr); });
+            }
+        }
+        else
+        {
+            dispatcher_ = std::thread([this] { dispatcherLoop(); });
+        }
     }
     catch (...)
     {
+        stop_requested_.store(true);
+        gpu_queue_.close();
+        for (auto &worker : host_workers_)
+        {
+            if (worker.joinable() && worker.get_id() != std::this_thread::get_id())
+            {
+                worker.join();
+            }
+        }
+        host_workers_.clear();
         dispatcher_started_ = false;
         throw;
     }
 }
 
-void SlotExecutor::startCompletionPoller()
+void SlotExecutor::startCompletionWorkers()
 {
     std::lock_guard lock(lifecycle_mutex_);
-    if (completion_poller_started_)
+    if (stop_requested_.load()) throw irt::Exception(irt::Status::INVALID_OPERATION, "SlotExecutor has stopped");
+    if (execution_domain_ == ExecutionDomain::Host || !completion_workers_.empty()) return;
+    completion_workers_.reserve(slots_.size());
+    for (const auto &slot : slots_)
     {
-        return;
-    }
-    if (stop_requested_.load())
-    {
-        throw irt::Exception(irt::Status::INVALID_OPERATION, "SlotExecutor has already stopped");
-    }
-    completion_poller_started_ = true;
-    try
-    {
-        completion_poller_ = std::thread([this] { completionPollerLoop(); });
-    }
-    catch (...)
-    {
-        completion_poller_started_ = false;
-        throw;
+        completion_workers_.emplace_back([this, ptr = slot.get()] { completeSlot(*ptr); });
     }
 }
 
@@ -99,23 +117,28 @@ void SlotExecutor::stop() noexcept
     stop_requested_.store(true);
     gpu_queue_.close();
     slot_condition_.notify_all();
-    completion_condition_.notify_all();
 
     if (dispatcher_.joinable() && dispatcher_.get_id() != std::this_thread::get_id())
     {
         dispatcher_.join();
     }
-
+    for (auto &worker : host_workers_)
     {
-        std::lock_guard lock(completion_mutex_);
-        dispatcher_closed_ = true;
+        if (worker.joinable() && worker.get_id() != std::this_thread::get_id())
+        {
+            worker.join();
+        }
     }
-    completion_condition_.notify_all();
+    host_workers_.clear();
 
-    if (completion_poller_.joinable() && completion_poller_.get_id() != std::this_thread::get_id())
+    for (auto &slot : slots_)
     {
-        completion_poller_.join();
+        std::lock_guard lock(slot->mutex);
+        slot->dispatch_closed = true;
+        slot->dispatched.notify_one();
     }
+    for (auto &worker : completion_workers_) worker.join();
+    completion_workers_.clear();
 
     for (auto &slot : slots_)
     {
@@ -129,6 +152,7 @@ void SlotExecutor::stop() noexcept
 
 void SlotExecutor::notifyFailure() noexcept
 {
+    std::lock_guard lock(slot_mutex_);
     failure_requested_.store(true);
     slot_condition_.notify_all();
 }
@@ -146,8 +170,10 @@ SlotExecutor::Snapshot SlotExecutor::snapshot() const
             ++active_slot_count;
         }
     }
+    const size_t joinable_host_workers = static_cast<size_t>(std::count_if(
+        host_workers_.begin(), host_workers_.end(), [](const std::thread &worker) { return worker.joinable(); }));
     return {slots_.size(), idle_slots_.size(), active_slot_count, dispatcher_.joinable(),
-            completion_poller_.joinable()};
+            completion_workers_.size(), host_workers_.size(), joinable_host_workers};
 }
 
 Slot *SlotExecutor::acquireIdleSlot()
@@ -175,6 +201,10 @@ void SlotExecutor::returnSlot(Slot &slot)
 
 void SlotExecutor::synchronizeSlot(Slot &slot) const noexcept
 {
+    if (slot.execution_domain == ExecutionDomain::Host)
+    {
+        return;
+    }
     cudaSetDevice(slot.device_id);
     if (slot.h2d_stream != nullptr)
     {
@@ -238,7 +268,9 @@ void SlotExecutor::dispatcherLoop()
         {
             irt::model::setCudaDevice(slot->device_id);
             dispatchGpuBatch(*slot, batch, pipeline_);
-            completion_condition_.notify_one();
+            std::lock_guard lock(slot->mutex);
+            slot->active_batch = batch;
+            slot->dispatched.notify_one();
         }
         catch (...)
         {
@@ -256,160 +288,142 @@ void SlotExecutor::dispatcherLoop()
         }
     }
 
-    {
-        std::lock_guard lock(completion_mutex_);
-        dispatcher_closed_ = true;
-    }
-    completion_condition_.notify_all();
 }
 
-void SlotExecutor::completionPollerLoop()
+void SlotExecutor::hostWorkerLoop(Slot &slot)
 {
     for (;;)
     {
-        bool active = false;
-        for (const auto &slot_owner : slots_)
+        auto batch = gpu_queue_.waitPop();
+        if (!batch)
         {
-            auto    &slot = *slot_owner;
-            BatchPtr batch;
-            bool     input_released = false;
+            break;
+        }
+        if (state_reader_())
+        {
+            ticket_pool_.releaseInput(batch->input_ticket);
+            batch->input_ticket = nullptr;
+            fail_batch_(batch, std::make_exception_ptr(
+                                  irt::Exception(irt::Status::INVALID_OPERATION, "Inference engine failed")));
+            finish_batch_(batch);
+            continue;
+        }
+
+        auto *output_ticket = ticket_pool_.acquireOutput();
+        if (output_ticket == nullptr)
+        {
+            ticket_pool_.releaseInput(batch->input_ticket);
+            batch->input_ticket = nullptr;
+            fail_batch_(batch, std::make_exception_ptr(
+                                  irt::Exception(irt::Status::INVALID_OPERATION, "Output ticket pool is stopping")));
+            finish_batch_(batch);
+            continue;
+        }
+        batch->output_ticket = output_ticket;
+
+        {
+            std::lock_guard slot_lock(slot_mutex_);
+            const auto      it = std::find(idle_slots_.begin(), idle_slots_.end(), &slot);
+            if (it != idle_slots_.end())
+            {
+                idle_slots_.erase(it);
+            }
+        }
+        {
+            std::lock_guard lock(slot.mutex);
+            slot.active_batch = batch;
+        }
+
+        try
+        {
+            executeHostBatch(slot, batch, pipeline_);
+            ticket_pool_.releaseInput(batch->input_ticket);
+            batch->input_ticket = nullptr;
             {
                 std::lock_guard lock(slot.mutex);
-                batch          = slot.active_batch;
-                input_released = slot.input_released;
+                slot.active_batch.reset();
             }
-            if (!batch)
+            returnSlot(slot);
+            if (!postprocess_queue_.push(batch))
             {
-                continue;
-            }
-            irt::model::setCudaDevice(slot.device_id);
-            active = true;
-
-            if (!input_released)
-            {
-                const auto status = cudaEventQuery(slot.h2d_done);
-                if (status == cudaSuccess)
-                {
-                    ticket_pool_.releaseInput(batch->input_ticket);
-                    batch->input_ticket = nullptr;
-                    std::lock_guard lock(slot.mutex);
-                    slot.input_released = true;
-                }
-                else if (status != cudaErrorNotReady)
-                {
-                    if (isFatalCudaError(status))
-                    {
-                        transition_failed_();
-                    }
-                    synchronizeSlot(slot);
-                    const auto error = std::make_exception_ptr(
-                        irt::Exception(irt::Status::ERROR_INTERNAL, "H2D completion query failed"));
-                    ticket_pool_.releaseInput(batch->input_ticket);
-                    ticket_pool_.releaseOutput(batch->output_ticket);
-                    batch->input_ticket  = nullptr;
-                    batch->output_ticket = nullptr;
-                    fail_batch_(batch, error);
-                    record_fault_(FaultStage::CompletionPoll, slot.device_id,
-                                  batch->requests.empty() ? nullptr : batch->requests.front(), error,
-                                  isFatalCudaError(status));
-                    {
-                        std::lock_guard lock(slot.mutex);
-                        slot.active_batch.reset();
-                    }
-                    finish_batch_(batch);
-                    returnSlot(slot);
-                    continue;
-                }
-            }
-
-            const auto status = cudaEventQuery(slot.d2h_done);
-            if (status == cudaSuccess)
-            {
-                if (test_options_.completion_fatal
-                    && !completion_fault_injected_.exchange(true, std::memory_order_acq_rel))
-                {
-                    if (test_options_.completion_fatal_delay_ms > 0)
-                    {
-                        std::this_thread::sleep_for(
-                            std::chrono::milliseconds(test_options_.completion_fatal_delay_ms));
-                    }
-                    const auto error = std::make_exception_ptr(
-                        irt::Exception(irt::Status::ERROR_INTERNAL, "Injected completion poller failure"));
-                    transition_failed_();
-                    synchronizeSlot(slot);
-                    ticket_pool_.releaseInput(batch->input_ticket);
-                    ticket_pool_.releaseOutput(batch->output_ticket);
-                    batch->input_ticket  = nullptr;
-                    batch->output_ticket = nullptr;
-                    fail_batch_(batch, error);
-                    record_fault_(FaultStage::CompletionPoll, slot.device_id,
-                                  batch->requests.empty() ? nullptr : batch->requests.front(), error, true);
-                    {
-                        std::lock_guard lock(slot.mutex);
-                        slot.active_batch.reset();
-                    }
-                    finish_batch_(batch);
-                    returnSlot(slot);
-                    continue;
-                }
-                batch->gpu_finished = std::chrono::steady_clock::now();
-                if (batch->input_ticket != nullptr)
-                {
-                    ticket_pool_.releaseInput(batch->input_ticket);
-                    batch->input_ticket = nullptr;
-                }
-                {
-                    std::lock_guard lock(slot.mutex);
-                    slot.active_batch.reset();
-                }
-                returnSlot(slot);
-                if (!postprocess_queue_.push(batch))
-                {
-                    ticket_pool_.releaseOutput(batch->output_ticket);
-                    batch->output_ticket = nullptr;
-                    fail_batch_(batch, std::make_exception_ptr(
-                                          irt::Exception(irt::Status::INVALID_OPERATION,
-                                                         "Postprocess queue is closed")));
-                    finish_batch_(batch);
-                }
-            }
-            else if (status != cudaErrorNotReady)
-            {
-                if (isFatalCudaError(status))
-                {
-                    transition_failed_();
-                }
-                synchronizeSlot(slot);
-                const auto error = std::make_exception_ptr(
-                    irt::Exception(irt::Status::ERROR_INTERNAL, "D2H completion query failed"));
-                ticket_pool_.releaseInput(batch->input_ticket);
                 ticket_pool_.releaseOutput(batch->output_ticket);
-                batch->input_ticket  = nullptr;
                 batch->output_ticket = nullptr;
-                fail_batch_(batch, error);
-                record_fault_(FaultStage::CompletionPoll, slot.device_id,
-                              batch->requests.empty() ? nullptr : batch->requests.front(), error,
-                              isFatalCudaError(status));
-                {
-                    std::lock_guard lock(slot.mutex);
-                    slot.active_batch.reset();
-                }
+                fail_batch_(batch, std::make_exception_ptr(
+                                      irt::Exception(irt::Status::INVALID_OPERATION, "Postprocess queue is closed")));
                 finish_batch_(batch);
-                returnSlot(slot);
             }
         }
+        catch (...)
+        {
+            const auto error = std::current_exception();
+            record_fault_(FaultStage::GpuDispatch, slot.device_id,
+                          batch->requests.empty() ? nullptr : batch->requests.front(), error, state_reader_());
+            {
+                std::lock_guard lock(slot.mutex);
+                slot.active_batch.reset();
+            }
+            ticket_pool_.releaseInput(batch->input_ticket);
+            ticket_pool_.releaseOutput(batch->output_ticket);
+            batch->input_ticket  = nullptr;
+            batch->output_ticket = nullptr;
+            fail_batch_(batch, error);
+            finish_batch_(batch);
+            returnSlot(slot);
+        }
+    }
+}
 
-        bool dispatcher_closed = false;
+void SlotExecutor::completeSlot(Slot &slot)
+{
+    for (;;)
+    {
+        BatchPtr batch;
         {
-            std::lock_guard lock(completion_mutex_);
-            dispatcher_closed = dispatcher_closed_;
+            std::unique_lock lock(slot.mutex);
+            slot.dispatched.wait(lock, [&] { return slot.dispatch_closed || slot.active_batch; });
+            if (!slot.active_batch) return;
+            batch = slot.active_batch;
         }
-        if (dispatcher_closed && !active)
+        auto status = cudaSetDevice(slot.device_id);
+        if (status == cudaSuccess) status = cudaEventSynchronize(slot.h2d_done);
+        if (status == cudaSuccess)
         {
-            return;
+            ticket_pool_.releaseInput(batch->input_ticket);
+            batch->input_ticket = nullptr;
+            status = cudaEventSynchronize(slot.d2h_done);
         }
-        std::unique_lock lock(completion_mutex_);
-        completion_condition_.wait_for(lock, std::chrono::milliseconds(1));
+        bool injected = status == cudaSuccess && test_options_.completion_fatal && !completion_fault_injected_.exchange(true);
+        if (injected && test_options_.completion_fatal_delay_ms > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(test_options_.completion_fatal_delay_ms));
+        const bool failed = injected || status != cudaSuccess;
+        if (failed)
+        {
+            const bool fatal = injected || isFatalCudaError(status);
+            if (fatal) transition_failed_();
+            synchronizeSlot(slot);
+            const auto error = std::make_exception_ptr(irt::Exception(irt::Status::ERROR_INTERNAL, "%s",
+                injected ? "Injected completion worker failure" : cudaGetErrorString(status)));
+            ticket_pool_.releaseInput(batch->input_ticket);
+            ticket_pool_.releaseOutput(batch->output_ticket);
+            batch->input_ticket = nullptr;
+            batch->output_ticket = nullptr;
+            record_fault_(FaultStage::CompletionPoll, slot.device_id, batch->requests.front(), error, fatal);
+            fail_batch_(batch, error);
+            finish_batch_(batch);
+        }
+        else batch->gpu_finished = std::chrono::steady_clock::now();
+        {
+            std::lock_guard lock(slot.mutex);
+            slot.active_batch.reset();
+        }
+        returnSlot(slot);
+        if (!failed && !postprocess_queue_.push(batch))
+        {
+            ticket_pool_.releaseOutput(batch->output_ticket);
+            batch->output_ticket = nullptr;
+            fail_batch_(batch, std::make_exception_ptr(irt::Exception(irt::Status::INVALID_OPERATION, "Postprocess queue is closed")));
+            finish_batch_(batch);
+        }
     }
 }
 

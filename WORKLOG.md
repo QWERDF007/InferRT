@@ -54,6 +54,13 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-10 — Engine 调度、输出传输与运行时资源
+
+1. **目标**：消除完成轮询、无效传输及跨兼容组阻塞，支持有界来源状态、变分辨率和按设备预算的多后端推理。
+2. **当前状态**：已实现事件回收、准入后复制或移交图像、按需输出、CPU 批内并行、动态 CUDA 裁剪、带所有权的 DEVICE/PINNED_HOST 张量提交及执行计划注入。TensorRT 激活池按槽计入设备预算；独立会话不共享可写工作区。外部 DEVICE 输入限单设备；不含数据依赖的变长批输出和跨模型图执行器。
+3. **验证证据**：Release 构建启用 TensorRT、ONNX Runtime 和 OpenVINO。运行 `inferrt_test_engine`：151 通过、1 项双 GPU 跳过，含外部缓冲、动态源裁剪、启动回滚及 ResNet50 双 CPU 后端逐值对照；`inferrt_test_core` 64 通过，`inferrt_test_cvcuda --gtest_filter=*Resize*` 20 通过。Windows 验证目录需部署 SDK 的 onnxruntime.dll，防止加载 System32 的旧版。RF-DETR Nano 384² 实测参数与分位数见 [comparison.md](samples/engine/comparison.md)。
+4. **下一步**：在双卡机复跑跳过项，并用相同 1024² 模型、图像和动态 profile 做前后对照；目前没有该口径的加速比或长周期耐久数据。
+
 ### 2026-12-08 — 跨仓库统一离线文档视觉风格、1K/2K 全宽贴边三栏布局与 Teal 主题
 
 1. **目标**：按 `DeepLearningTool` 的 `#009688`（暗色 `#26A69A`）Teal 风格与默认系统字体栈统一 `InferRT`、`DeepLearningTool`、`VisionRT` 与 `VisionTools` 离线手册视觉体验；解决 1K/2K 宽屏两侧大片空白与已访问链接变紫问题，同步将 10 张 SVG 重着色为 Teal 并重新部署至 `F:\tmp\InferRT\doc`。

@@ -31,7 +31,8 @@ public:
     };
 
     TicketPool(const EngineConfig &config, const std::shared_ptr<const PipelinePlan> &pipeline,
-               const std::vector<size_t> &output_capacity_bytes);
+               const std::vector<size_t> &output_capacity_bytes, bool use_pinned_memory = true,
+               int input_batch_capacity = 0);
     ~TicketPool() noexcept;
 
     TicketPool(const TicketPool &)            = delete;
@@ -48,7 +49,8 @@ public:
 
 private:
     void initialize(const EngineConfig &config, const std::shared_ptr<const PipelinePlan> &pipeline,
-                    const std::vector<size_t> &output_capacity_bytes);
+                    const std::vector<size_t> &output_capacity_bytes, bool use_pinned_memory,
+                    int input_batch_capacity);
 
     std::vector<std::unique_ptr<InputTicket>>  input_tickets_;
     std::deque<InputTicket *>                  free_input_tickets_;

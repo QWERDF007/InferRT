@@ -7,13 +7,14 @@
 namespace irt::engine::priv {
 
 TicketPool::TicketPool(const EngineConfig &config, const std::shared_ptr<const PipelinePlan> &pipeline,
-                       const std::vector<size_t> &output_capacity_bytes)
+                       const std::vector<size_t> &output_capacity_bytes, const bool use_pinned_memory,
+                       const int input_batch_capacity)
 {
     if (!pipeline)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "TicketPool requires a PipelinePlan");
     }
-    initialize(config, pipeline, output_capacity_bytes);
+    initialize(config, pipeline, output_capacity_bytes, use_pinned_memory, input_batch_capacity);
 }
 
 TicketPool::~TicketPool() noexcept
@@ -22,8 +23,11 @@ TicketPool::~TicketPool() noexcept
 }
 
 void TicketPool::initialize(const EngineConfig &config, const std::shared_ptr<const PipelinePlan> &pipeline,
-                            const std::vector<size_t> &output_capacity_bytes)
+                            const std::vector<size_t> &output_capacity_bytes, const bool use_pinned_memory,
+                            const int input_batch_capacity)
 {
+    const int effective_input_batch
+        = input_batch_capacity > 0 ? std::max(input_batch_capacity, config.max_batch_size) : config.max_batch_size;
     const size_t input_count = config.pinned_input_tickets == 0
                                  ? config.execution_slots + config.cpu_preprocess_workers
                                  : config.pinned_input_tickets;
@@ -44,7 +48,7 @@ void TicketPool::initialize(const EngineConfig &config, const std::shared_ptr<co
         }
         input_ticket_bytes = irt::checkedSizeAdd(
             input_ticket_bytes,
-            irt::checkedSizeMul(static_cast<size_t>(config.max_batch_size), desc.bytesPerRequest(),
+            irt::checkedSizeMul(static_cast<size_t>(effective_input_batch), desc.bytesPerRequest(),
                                 "Pinned input ticket bytes"),
             "Pinned input ticket bytes");
     }
@@ -86,12 +90,12 @@ void TicketPool::initialize(const EngineConfig &config, const std::shared_ptr<co
             {
                 continue;
             }
-            auto [buffer, _] = ticket->buffers.try_emplace(name, irt::TensorDataType::U8);
-            const size_t bytes = irt::checkedSizeMul(static_cast<size_t>(config.max_batch_size),
+            auto [buffer, _] = ticket->buffers.try_emplace(name, use_pinned_memory, irt::TensorDataType::U8);
+            const size_t bytes = irt::checkedSizeMul(static_cast<size_t>(effective_input_batch),
                                                       desc.bytesPerRequest(), "Pinned input ticket bytes");
             buffer->second.resize(bytes, irt::TensorDataType::U8);
             ticket->tensors.emplace(name, TensorView{buffer->second.data(), desc, desc.bytesPerRequest(),
-                                                     config.max_batch_size, buffer->second.capacity()});
+                                                     effective_input_batch, buffer->second.capacity()});
         }
         free_input_tickets_.push_back(ticket.get());
         input_tickets_.push_back(std::move(ticket));
@@ -101,15 +105,21 @@ void TicketPool::initialize(const EngineConfig &config, const std::shared_ptr<co
     for (size_t index = 0; index < output_count; ++index)
     {
         auto ticket = std::make_unique<OutputTicket>();
-        ticket->model_outputs.resize(output_capacity_bytes.size());
+        ticket->model_outputs.reserve(output_capacity_bytes.size());
         for (size_t output_index = 0; output_index < output_capacity_bytes.size(); ++output_index)
         {
-            ticket->model_outputs[output_index].resize(output_capacity_bytes[output_index], irt::TensorDataType::U8);
+            ticket->model_outputs.emplace_back(use_pinned_memory, irt::TensorDataType::U8);
+            if (output_capacity_bytes[output_index] > 0)
+            {
+                ticket->model_outputs[output_index].resize(output_capacity_bytes[output_index],
+                                                           irt::TensorDataType::U8);
+            }
         }
         for (const auto &binding : pipeline->results())
         {
             const auto &desc = pipeline->tensors().at(binding.tensor_name);
-            auto [buffer, _] = ticket->result_outputs.try_emplace(binding.result_name, irt::TensorDataType::U8);
+            auto [buffer, _] = ticket->result_outputs.try_emplace(binding.result_name, use_pinned_memory,
+                                                                  irt::TensorDataType::U8);
             buffer->second.resize(irt::checkedSizeMul(static_cast<size_t>(config.max_batch_size),
                                                       desc.bytesPerRequest(), "Pinned result ticket bytes"),
                                   irt::TensorDataType::U8);

@@ -93,3 +93,14 @@ yolov8n 的 CNN 激活池小一个量级，可多 slot/更大 batch。
 - yolov8n：2 个目标，class 1，conf 0.397 / 0.302，框大致覆盖图像中部与右侧区域（阈值 0.25）。
 - rfdetr：2 个目标，class 1，conf 0.79 / 0.61（fp32），框与 yolov8n 第一个目标区域一致。
 - 两模型类别体系不同（yolov8n 2 类 vs rfdetr 4 类映射），检测数量与置信度不可直接比较，仅作功能验证。
+
+## RF-DETR Nano 384²：Windows 同步延迟（2026-12-10）
+
+RTX 4060，静态 batch 1，CUDA 预处理，输入为 `assets/pics/bus.jpg`。使用 `inferrt_benchmark_engine --example rfdetr_nano --engine build/direct-weights/rf-detr-nano.engine --image assets/pics/bus.jpg --input-size 384 --preprocess cuda --warmup 8 --repeat 50 --inflight 8 --max-wait-us <0 或 2000>`，预热 8 次、计时 50 次，异步在途上限 8。两组各完成 108 个请求，无失败、取消或丢弃。
+
+| 最大攒批等待（µs） | 同步均值（ms） | P50 | P95 | P99 | 异步吞吐（图/s） |
+|---:|---:|---:|---:|---:|---:|
+| 0 | 6.497 | 6.445 | 6.957 | 7.044 | 172.36 |
+| 2000 | 6.470 | 6.386 | 7.083 | 7.160 | 175.63 |
+
+此处目标批大小为 1，请求到达即可派发。该配置没有出现约 30 ms 的延迟下限；它与上面的 1024² 动态 profile 不同，不能用于推算后者的加速比或认定历史延迟的成因。

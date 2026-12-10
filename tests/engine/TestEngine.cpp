@@ -5,8 +5,10 @@
 #include <inferrt/engine/EngineConfig.hpp>
 #include <inferrt/engine/InferenceEngine.hpp>
 #include <inferrt/engine/Pipeline.hpp>
+#include <inferrt/model/Utils.hpp>
 
 #include "TestEngineHelpers.hpp"
+#include "../../src/engine/priv/EngineStageWorkers.hpp"
 #include "../../src/engine/priv/EngineTestHooks.hpp"
 
 #include <chrono>
@@ -202,7 +204,7 @@ irt::engine::EngineConfig makeConfig()
 
 std::unique_ptr<irt::engine::InferenceEngine> createTestEngine(irt::engine::EngineConfig config)
 {
-    auto pipeline = irt::engine::priv::CreateLegacyPipelineForTest(config);
+    auto pipeline = irt::engine::makeImagePipeline(config.preprocessSpec());
     return irt::engine::InferenceEngine::create(std::move(config), std::move(pipeline));
 }
 
@@ -510,7 +512,7 @@ TEST(BuiltinOperatorTest, CopiesNonContinuousImageByRows)
     EXPECT_EQ(output, expected);
 }
 
-TEST(LegacyPipelineTest, MaterializesCenterCropStage)
+TEST(ImagePipelineTest, MaterializesCenterCropStage)
 {
     irt::engine::EngineConfig config = makeConfig();
     config.preprocess.backend       = irt::PreprocessBackend::CUDA;
@@ -520,7 +522,7 @@ TEST(LegacyPipelineTest, MaterializesCenterCropStage)
     config.preprocess.input_height  = 2;
     config.preprocess.padding_mode  = irt::PaddingMode::CenterCrop;
 
-    const auto plan = irt::engine::priv::CreateLegacyPipelineForTest(config);
+    const auto plan = irt::engine::makeImagePipeline(config.preprocessSpec());
     ASSERT_NE(plan, nullptr);
 
     const auto crop_node = std::find_if(plan->nodes().begin(), plan->nodes().end(),
@@ -552,7 +554,7 @@ TEST(BuiltinOperatorTest, CenterCropCopiesCenteredPixels)
     config.preprocess.input_height   = 2;
     config.preprocess.padding_mode   = irt::PaddingMode::CenterCrop;
 
-    const auto plan = irt::engine::priv::CreateLegacyPipelineForTest(config);
+    const auto plan = irt::engine::makeImagePipeline(config.preprocessSpec());
     ASSERT_NE(plan, nullptr);
     const auto crop_node = std::find_if(plan->nodes().begin(), plan->nodes().end(),
                                         [](const irt::engine::PipelinePlan::Node &node) {
@@ -597,7 +599,7 @@ TEST(BuiltinOperatorTest, CenterCropCopiesCenteredPixels)
     cudaFree(d_output);
 }
 
-TEST(LegacyPipelineTest, ConvertsChannelsBeforeLetterbox)
+TEST(ImagePipelineTest, ConvertsChannelsBeforeLetterbox)
 {
     irt::engine::EngineConfig config = makeConfig();
     config.preprocess.backend        = irt::PreprocessBackend::CUDA;
@@ -611,7 +613,7 @@ TEST(LegacyPipelineTest, ConvertsChannelsBeforeLetterbox)
     config.preprocess.dst_color       = irt::ColorFormat::RGB;
     config.preprocess.padding_mode    = irt::PaddingMode::Letterbox;
 
-    const auto plan = irt::engine::priv::CreateLegacyPipelineForTest(config);
+    const auto plan = irt::engine::makeImagePipeline(config.preprocessSpec());
     ASSERT_NE(plan, nullptr);
 
     const auto color_node = std::find_if(plan->nodes().begin(), plan->nodes().end(),
@@ -636,6 +638,215 @@ TEST(LegacyPipelineTest, ConvertsChannelsBeforeLetterbox)
     const auto &letterbox_options = std::any_cast<const irt::engine::LetterBoxOptions &>(letterbox_node->config.parameters);
     EXPECT_EQ(letterbox_options.preprocess.src_color, irt::ColorFormat::RGB);
     EXPECT_EQ(letterbox_options.preprocess.source_channels, 3);
+}
+
+TEST(EngineConfigTest, LoadsMaxSourceBoundsFromJson)
+{
+    const auto directory   = std::filesystem::temp_directory_path() / "inferrt_engine_max_source_config_test";
+    const auto config_path = directory / "engine.json";
+    std::filesystem::create_directories(directory);
+    {
+        std::ofstream output(config_path);
+        output << R"({
+          "model": {"name":"dynamic_cuda","engine":"model.engine"},
+          "input": {"width":224,"height":224},
+          "preprocess": {"backend":"cuda","padding_mode":"letterbox","max_source_width":1920,"max_source_height":1080},
+          "batch": {"min":1,"opt":2,"max":4}
+        })";
+    }
+
+    const auto  config = irt::engine::EngineConfig::load(config_path);
+    const auto &spec   = config.preprocessSpec();
+    EXPECT_EQ(spec.source_width, 0);
+    EXPECT_EQ(spec.source_height, 0);
+    EXPECT_EQ(spec.max_source_width, 1920);
+    EXPECT_EQ(spec.max_source_height, 1080);
+
+    std::filesystem::remove(config_path);
+    std::filesystem::remove(directory);
+}
+
+TEST(EngineConfigTest, LoadsMultiBackendRuntimesFromJsonAndAllowsEmptyEngineForInjectedPlan)
+{
+    const auto directory   = std::filesystem::temp_directory_path() / "inferrt_engine_multi_backend_config_test";
+    const auto config_path = directory / "engine.json";
+    std::filesystem::create_directories(directory);
+
+    {
+        std::ofstream output(config_path);
+        output << R"({
+          "model": {"name":"ort_cpu_model","engine":"model.onnx","runtime":"onnxruntime:cpu"},
+          "input": {"width":224,"height":224},
+          "batch": {"min":1,"opt":2,"max":4}
+        })";
+    }
+    {
+        const auto config = irt::engine::EngineConfig::load(config_path);
+        EXPECT_EQ(config.runtime.backend(), irt::model::ModelRuntime::Backend::ONNXRuntime);
+        EXPECT_TRUE(config.runtime.isCpu());
+        EXPECT_EQ(config.device_id, 0);
+    }
+
+    {
+        std::ofstream output(config_path);
+        output << R"({
+          "model": {"name":"ov_cpu_model","engine":"model.xml","runtime":"openvino:cpu"},
+          "input": {"width":224,"height":224},
+          "batch": {"min":1,"opt":1,"max":2}
+        })";
+    }
+    {
+        const auto config = irt::engine::EngineConfig::load(config_path);
+        EXPECT_EQ(config.runtime.backend(), irt::model::ModelRuntime::Backend::OpenVINO);
+        EXPECT_TRUE(config.runtime.isCpu());
+        EXPECT_EQ(config.device_id, 0);
+    }
+
+    std::filesystem::remove(config_path);
+    std::filesystem::remove(directory);
+
+    auto injected_cfg = makeConfig();
+    injected_cfg.engine_file.clear();
+    EXPECT_THROW(injected_cfg.validate(), irt::Exception);
+    EXPECT_THROW(injected_cfg.validate(true), irt::Exception);
+    EXPECT_NO_THROW(injected_cfg.validate(false));
+}
+
+TEST(PipelinePlanTest, AllowsHostModelInputAndRejectsMixedMemoryModelInputs)
+{
+    using namespace irt::engine;
+
+    {
+        auto            registry = std::make_shared<OperatorRegistry>();
+        registerBuiltinOperators(*registry);
+        PipelineBuilder builder;
+        builder
+            .addTensor("host_input", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 3})
+            .addNode("cpu.image_to_tensor", {{}, {"host_input"}, CpuImageToTensorOptions{makePreprocessSpec(2, 2)}})
+            .setModelInput("host_input");
+        const auto plan = builder.build(std::move(registry));
+        ASSERT_NE(plan, nullptr);
+        EXPECT_EQ(plan->modelInput(), "host_input");
+        EXPECT_EQ(plan->tensors().at("host_input").memory_kind, MemoryKind::HOST);
+    }
+
+    {
+        auto            registry = std::make_shared<OperatorRegistry>();
+        registerBuiltinOperators(*registry);
+        PipelineBuilder builder;
+        builder
+            .addTensor("host_input", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 3})
+            .addTensor("device_input", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 2, 2, 3})
+            .addNode("cpu.image_to_tensor", {{}, {"host_input"}, CpuImageToTensorOptions{makePreprocessSpec(2, 2)}})
+            .addNode("cuda.upload", {{"host_input"}, {"device_input"}, {}})
+            .bindModelInput("host_input", "a")
+            .bindModelInput("device_input", "b");
+        EXPECT_THROW((void)builder.build(std::move(registry)), irt::Exception);
+    }
+}
+
+TEST(ImagePipelineTest, BuildsDynamicCudaPipelinesFromMaxSourceBounds)
+{
+    // 1. Dynamic CUDA Letterbox with BGRA -> RGB channel conversion.
+    {
+        irt::engine::EngineConfig config  = makeConfig();
+        config.preprocess.backend         = irt::PreprocessBackend::CUDA;
+        config.preprocess.max_source_width  = 16;
+        config.preprocess.max_source_height = 12;
+        config.preprocess.input_width     = 4;
+        config.preprocess.input_height    = 4;
+        config.preprocess.input_channels  = 3;
+        config.preprocess.source_channels = 4;
+        config.preprocess.src_color       = irt::ColorFormat::BGRA;
+        config.preprocess.dst_color       = irt::ColorFormat::RGB;
+        config.preprocess.padding_mode    = irt::PaddingMode::Letterbox;
+
+        const auto plan = irt::engine::makeImagePipeline(config.preprocessSpec());
+        ASSERT_NE(plan, nullptr);
+        const auto &tensors = plan->tensors();
+        EXPECT_EQ(tensors.at("host_image").width(), 16);
+        EXPECT_EQ(tensors.at("host_image").height(), 12);
+        EXPECT_EQ(tensors.at("device_image").width(), 16);
+        EXPECT_EQ(tensors.at("device_image").height(), 12);
+        ASSERT_TRUE(tensors.contains("converted_source"));
+        EXPECT_EQ(tensors.at("converted_source").width(), 16);
+        EXPECT_EQ(tensors.at("converted_source").height(), 12);
+        EXPECT_EQ(tensors.at("converted_source").channels(), 3);
+    }
+
+    // 2. Dynamic CUDA CenterCrop writes only the final crop window.
+    {
+        irt::engine::EngineConfig config    = makeConfig();
+        config.preprocess.backend           = irt::PreprocessBackend::CUDA;
+        config.preprocess.max_source_width  = 8;
+        config.preprocess.max_source_height = 6;
+        config.preprocess.input_width       = 4;
+        config.preprocess.input_height      = 10;
+        config.preprocess.padding_mode      = irt::PaddingMode::CenterCrop;
+
+        const auto plan = irt::engine::makeImagePipeline(config.preprocessSpec());
+        ASSERT_NE(plan, nullptr);
+        const auto &tensors = plan->tensors();
+        EXPECT_EQ(tensors.at("resized_source").width(), 4);
+        EXPECT_EQ(tensors.at("resized_source").height(), 10);
+        EXPECT_FALSE(tensors.contains("cropped_source"));
+    }
+}
+
+TEST(BuiltinOperatorTest, CopyImagePacksDynamicRoiAndRecordsRuntimeShape)
+{
+    using namespace irt::engine;
+
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+
+    PipelineBuilder builder;
+    builder.addTensor("host_image", {TensorDataType::U8, TensorLayout::HWC, MemoryKind::HOST, 4, 4, 3})
+        .addTensor("model_input", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 2, 2, 3})
+        .addNode("cpu.copy_image", {{}, {"host_image"}, {}})
+        .setModelInput("model_input");
+    const auto plan      = builder.build(std::move(registry));
+    auto       operators = plan->createOperators();
+    ASSERT_EQ(operators.size(), 1U);
+
+    cv::Mat backing(5, 5, CV_8UC3, cv::Scalar(0, 0, 0));
+    backing.at<cv::Vec3b>(1, 1) = cv::Vec3b(10, 20, 30);
+    backing.at<cv::Vec3b>(1, 2) = cv::Vec3b(40, 50, 60);
+    backing.at<cv::Vec3b>(2, 1) = cv::Vec3b(70, 80, 90);
+    backing.at<cv::Vec3b>(2, 2) = cv::Vec3b(100, 110, 120);
+    const cv::Mat roi           = backing(cv::Rect(1, 1, 2, 2));
+    ASSERT_FALSE(roi.isContinuous());
+
+    std::vector<uint8_t> output(4U * 4U * 3U, 0xFFU);
+    TensorViewMap        tensors;
+    tensors.emplace("host_image",
+                    TensorView{output.data(),
+                               TensorDesc{TensorDataType::U8, TensorLayout::HWC, MemoryKind::HOST, 4, 4, 3},
+                               output.size(), 1, output.size(), "host_image"});
+    ResultMap      results;
+    TensorInputMap inputs;
+
+    // Without runtime_shapes, smaller image must be rejected.
+    {
+        OperatorContext no_dyn_ctx{0, 1, 0, nullptr, &roi, tensors, results, &inputs, nullptr, 0, nullptr};
+        EXPECT_THROW(operators.front()->executeWithContract(no_dyn_ctx, plan->nodes().front().contract),
+                     irt::Exception);
+    }
+
+    // With runtime_shapes, smaller ROI is packed tightly and records actual shape {2, 2, 3}.
+    TensorShapeMap  runtime_shapes;
+    OperatorContext ctx{0, 1, 0, nullptr, &roi, tensors, results, &inputs, nullptr, 0, &runtime_shapes};
+    ASSERT_NO_THROW(operators.front()->executeWithContract(ctx, plan->nodes().front().contract));
+
+    const std::vector<uint8_t> expected_prefix{10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120};
+    EXPECT_EQ(std::vector<uint8_t>(output.begin(), output.begin() + 12), expected_prefix);
+    ASSERT_TRUE(runtime_shapes.contains("host_image"));
+    EXPECT_EQ(runtime_shapes.at("host_image"), (irt::Shape{2, 2, 3}));
+
+    // Oversized image exceeding preallocated 4x4 capacity must throw.
+    cv::Mat         too_large(5, 4, CV_8UC3, cv::Scalar(1, 2, 3));
+    OperatorContext large_ctx{0, 1, 0, nullptr, &too_large, tensors, results, &inputs, nullptr, 0, &runtime_shapes};
+    EXPECT_THROW(operators.front()->executeWithContract(large_ctx, plan->nodes().front().contract), irt::Exception);
 }
 
 TEST(PipelinePlanTest, BuildsImmutableCodeDefinedDag)
@@ -748,6 +959,121 @@ TEST(PipelinePlanTest, ExposesDeviceResultOnlyToCpuPostprocess)
         .setModelInput("model_input");
 
     EXPECT_NO_THROW(builder.build(registry));
+}
+
+TEST(PipelinePlanTest, TracksExplicitModelOutputsCpuConsumptionAndResultDelivery)
+{
+    using namespace irt::engine;
+
+    struct TwoInputPostOperator final : public IOperator
+    {
+        OperatorContract contract() const override
+        {
+            return {ExecutionKind::CPU, PipelineStage::CPU_POSTPROCESS, 2, 0, false, true, 0};
+        }
+
+        void execute(OperatorContext &) override {}
+    };
+
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+    ASSERT_TRUE(registry->registerCreator(
+        "test.cuda_result", TestCudaResultOperator{}.contract(),
+        [](const NodeConfig &) { return std::make_unique<TestCudaResultOperator>(); }));
+    ASSERT_TRUE(registry->registerCreator(
+        "test.post_multi", TwoInputPostOperator{}.contract(),
+        [](const NodeConfig &) { return std::make_unique<TwoInputPostOperator>(); }));
+
+    PipelineBuilder builder;
+    builder
+        .addTensor("host_input", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 3})
+        .addTensor("model_input", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 2, 2, 3})
+        .addTensor("compact", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 1, 1, 1})
+        .addNode("cpu.image_to_tensor", {{}, {"host_input"}, CpuImageToTensorOptions{makePreprocessSpec(2, 2)}})
+        .addNode("cuda.upload", {{"host_input"}, {"model_input"}, {}})
+        .addNode("test.cuda_result", {{"model.raw"}, {"compact"}, {}})
+        .addNode("test.post_multi", {{"model.aux", "result.compact_tmp"}, {}, {}})
+        .addResult("compact", "compact_tmp", ResultDelivery::PostprocessOnly)
+        .addModelOutput("logits", "cls_logits")
+        .setModelInput("model_input");
+
+    const auto plan = builder.build(registry);
+    EXPECT_EQ(plan->modelOutputMode(), ModelOutputMode::ExplicitOnly);
+    ASSERT_EQ(plan->modelOutputs().size(), 1U);
+    EXPECT_EQ(plan->modelOutputs().front().engine_tensor_name, "logits");
+    EXPECT_EQ(plan->modelOutputs().front().result_name, "cls_logits");
+    EXPECT_TRUE(plan->cpuConsumedModelOutputs().contains("aux"));
+    EXPECT_FALSE(plan->cpuConsumedModelOutputs().contains("raw"));
+    ASSERT_EQ(plan->results().size(), 1U);
+    EXPECT_EQ(plan->results().front().delivery, ResultDelivery::PostprocessOnly);
+}
+
+TEST(PipelinePlanTest, RejectsInvalidModelOutputModeAndPostprocessOnlyContracts)
+{
+    using namespace irt::engine;
+
+    auto make_base_builder = [](std::shared_ptr<OperatorRegistry> &registry)
+    {
+        registry = std::make_shared<OperatorRegistry>();
+        registerBuiltinOperators(*registry);
+        registry->registerCreator("test.cuda_result", TestCudaResultOperator{}.contract(),
+                                  [](const NodeConfig &) { return std::make_unique<TestCudaResultOperator>(); });
+        PipelineBuilder builder;
+        builder.addTensor("host_input", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 3})
+            .addTensor("model_input", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 2, 2, 3})
+            .addTensor("compact", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 1, 1, 1})
+            .addNode("cpu.image_to_tensor", {{}, {"host_input"}, CpuImageToTensorOptions{makePreprocessSpec(2, 2)}})
+            .addNode("cuda.upload", {{"host_input"}, {"model_input"}, {}})
+            .addNode("test.cuda_result", {{"model.output"}, {"compact"}, {}})
+            .setModelInput("model_input");
+        return builder;
+    };
+
+    // ExplicitOnly without any model output, materialized result, or CPU postprocess.
+    {
+        std::shared_ptr<OperatorRegistry> registry;
+        auto                              builder = make_base_builder(registry);
+        builder.setModelOutputMode(ModelOutputMode::ExplicitOnly);
+        EXPECT_THROW((void)builder.build(registry), irt::Exception);
+    }
+
+    // PostprocessOnly result not consumed by any CPU_POSTPROCESS node.
+    {
+        std::shared_ptr<OperatorRegistry> registry;
+        auto                              builder = make_base_builder(registry);
+        builder.addResult("compact", "unused_tmp", ResultDelivery::PostprocessOnly);
+        EXPECT_THROW((void)builder.build(registry), irt::Exception);
+    }
+
+    // addModelOutput conflicts with explicit ModelOutputMode::All (either order).
+    {
+        PipelineBuilder builder;
+        builder.setModelOutputMode(ModelOutputMode::All);
+        EXPECT_THROW((void)builder.addModelOutput("output"), irt::Exception);
+    }
+    {
+        PipelineBuilder builder;
+        builder.addModelOutput("output");
+        EXPECT_THROW((void)builder.setModelOutputMode(ModelOutputMode::All), irt::Exception);
+    }
+
+    // Bare tensor name and uniqueness checks on addModelOutput.
+    {
+        PipelineBuilder builder;
+        EXPECT_THROW((void)builder.addModelOutput("model.output"), irt::Exception);
+        builder.addModelOutput("logits", "score");
+        EXPECT_THROW((void)builder.addModelOutput("logits", "other"), irt::Exception);
+        EXPECT_THROW((void)builder.addModelOutput("boxes", "score"), irt::Exception);
+    }
+
+    // Materialized result name conflicts with explicit model output result name.
+    {
+        std::shared_ptr<OperatorRegistry> registry;
+        auto                              builder = make_base_builder(registry);
+        builder.addResult("compact", "shared_name", ResultDelivery::OutputAndPostprocess)
+            .addModelOutput("output", "shared_name");
+        EXPECT_THROW((void)builder.build(registry), irt::Exception);
+    }
 }
 
 TEST(PipelinePlanTest, RejectsWrongMemoryAtStageBoundary)
@@ -1836,6 +2162,581 @@ TEST(EngineLifecycleTest, RealEngineQueueDropAndCancellationPromiseFulfillment)
     EXPECT_EQ(metrics.completed_requests + metrics.failed_requests + metrics.cancelled_requests
                   + metrics.timed_out_requests + metrics.dropped_requests,
               metrics.accepted_requests);
+}
+
+TEST(BuiltinOperatorsTest, CpuImageToTensorWritesDirectlyIntoRequestSliceForRgbAndGray)
+{
+    using namespace irt::engine;
+
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+
+    // 3-channel BGR -> RGB CHW written directly at request_index = 1.
+    {
+        irt::PreprocessSpec spec;
+        spec.input_width    = 2;
+        spec.input_height   = 2;
+        spec.input_channels = 3;
+        spec.src_color      = irt::ColorFormat::BGR;
+        spec.dst_color      = irt::ColorFormat::RGB;
+        spec.mean           = {0.0F, 0.0F, 0.0F};
+        spec.stddev         = {1.0F, 1.0F, 1.0F};
+        spec.scale          = 1.0F / 255.0F;
+
+        auto op = registry->create("cpu.image_to_tensor", {{}, {"host_input"}, CpuImageToTensorOptions{spec}});
+        std::vector<float> storage(2 * 3 * 2 * 2, -1.0F);
+        TensorDesc         desc{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 3};
+        TensorViewMap      tensors;
+        tensors.emplace("host_input", TensorView{storage.data(), desc, desc.bytesPerRequest(), 2,
+                                                 storage.size() * sizeof(float)});
+        ResultMap results;
+        cv::Mat   bgr(2, 2, CV_8UC3, cv::Scalar(10, 20, 30)); // B=10, G=20, R=30
+        OperatorContext ctx{0, 2, 1, nullptr, &bgr, tensors, results, nullptr, nullptr, 0};
+        op->executeWithContract(ctx, op->contract());
+
+        // Request 0 slice remains untouched.
+        for (size_t i = 0; i < 12; ++i)
+        {
+            EXPECT_FLOAT_EQ(storage[i], -1.0F);
+        }
+        // Request 1 slice has R, G, B planes in CHW order.
+        for (size_t i = 0; i < 4; ++i)
+        {
+            EXPECT_NEAR(storage[12 + i], 30.0F / 255.0F, 1e-6F);
+            EXPECT_NEAR(storage[16 + i], 20.0F / 255.0F, 1e-6F);
+            EXPECT_NEAR(storage[20 + i], 10.0F / 255.0F, 1e-6F);
+        }
+    }
+
+    // 1-channel GRAY written directly into destination plane.
+    {
+        irt::PreprocessSpec spec;
+        spec.input_width    = 2;
+        spec.input_height   = 2;
+        spec.input_channels = 1;
+        spec.src_color      = irt::ColorFormat::GRAY;
+        spec.dst_color      = irt::ColorFormat::GRAY;
+        spec.mean           = {0.0F};
+        spec.stddev         = {1.0F};
+        spec.scale          = 1.0F / 255.0F;
+
+        auto op = registry->create("cpu.image_to_tensor", {{}, {"gray_input"}, CpuImageToTensorOptions{spec}});
+        std::vector<float> storage(4, -1.0F);
+        TensorDesc         desc{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 1};
+        TensorViewMap      tensors;
+        tensors.emplace("gray_input", TensorView{storage.data(), desc, desc.bytesPerRequest(), 1,
+                                                 storage.size() * sizeof(float)});
+        ResultMap       results;
+        cv::Mat         gray(2, 2, CV_8UC1, cv::Scalar(128));
+        OperatorContext ctx{0, 1, 0, nullptr, &gray, tensors, results, nullptr, nullptr, 0};
+        op->executeWithContract(ctx, op->contract());
+
+        for (size_t i = 0; i < 4; ++i)
+        {
+            EXPECT_NEAR(storage[i], 128.0F / 255.0F, 1e-6F);
+        }
+    }
+}
+
+TEST(BuiltinOperatorsTest, CpuImageToTensorFusedLutMatchesReferenceAcrossModesAndFormats)
+{
+    using namespace irt::engine;
+
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+
+    auto verify_parity = [&](const irt::PreprocessSpec &spec, const cv::Mat &image)
+    {
+        const auto ref_processed = irt::model::ImageNetUtil::preprocessWithGeometry(image, spec);
+        const auto ref_tensor    = irt::model::ImageNetUtil::imageToTensorCHW(ref_processed.image);
+
+        auto op = registry->create("cpu.image_to_tensor", {{}, {"out"}, CpuImageToTensorOptions{spec}});
+        std::vector<float> storage(ref_tensor.size(), -999.0F);
+        TensorDesc         desc{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST,
+                        spec.input_width, spec.input_height, spec.input_channels};
+        TensorViewMap      tensors;
+        tensors.emplace("out", TensorView{storage.data(), desc, desc.bytesPerRequest(), 1,
+                                          storage.size() * sizeof(float)});
+        ResultMap       results;
+        OperatorContext ctx{0, 1, 0, nullptr, &image, tensors, results, nullptr, nullptr, 0};
+        op->executeWithContract(ctx, op->contract());
+
+        ASSERT_EQ(storage.size(), ref_tensor.size());
+        for (size_t i = 0; i < ref_tensor.size(); ++i)
+        {
+            EXPECT_NEAR(storage[i], ref_tensor[i], 1e-5F) << "mismatch at index " << i;
+        }
+    };
+
+    // Deterministic synthetic 3-channel BGR image + non-contiguous ROI submatrix.
+    cv::Mat full_bgr(17, 23, CV_8UC3);
+    for (int y = 0; y < full_bgr.rows; ++y)
+    {
+        for (int x = 0; x < full_bgr.cols; ++x)
+        {
+            full_bgr.at<cv::Vec3b>(y, x)
+                = cv::Vec3b(static_cast<uint8_t>((x * 11 + y * 5) % 256),
+                            static_cast<uint8_t>((x * 7 + y * 13 + 31) % 256),
+                            static_cast<uint8_t>((x * 3 + y * 19 + 97) % 256));
+        }
+    }
+    const cv::Mat roi_bgr = full_bgr(cv::Rect(2, 1, 15, 11));
+    ASSERT_FALSE(roi_bgr.isContinuous());
+
+    // 1. DirectResize BGR -> RGB with ImageNet mean/stddev.
+    {
+        auto spec = makePreprocessSpec(16, 12);
+        verify_parity(spec, roi_bgr);
+    }
+    // 2. Letterbox Center with pad_after_normalize = false (pixel-space padding).
+    {
+        auto spec             = makePreprocessSpec(20, 20, {0.485F, 0.456F, 0.406F}, {0.229F, 0.224F, 0.225F}, true);
+        spec.pad_value        = 114.0F;
+        spec.pad_after_normalize = false;
+        spec.padding_alignment   = irt::PaddingAlignment::Center;
+        verify_parity(spec, roi_bgr);
+    }
+    // 3. Letterbox TopLeft with pad_after_normalize = true (SAM-style zero tensor padding).
+    {
+        auto spec                = makePreprocessSpec(20, 20, {123.675F, 116.28F, 103.53F}, {58.395F, 57.12F, 57.375F}, true);
+        spec.scale               = 1.0F;
+        spec.pad_after_normalize = true;
+        spec.padding_alignment   = irt::PaddingAlignment::TopLeft;
+        verify_parity(spec, roi_bgr);
+    }
+    // 4. CenterCrop BGR -> BGR.
+    {
+        auto spec         = makePreprocessSpec(10, 10);
+        spec.dst_color    = irt::ColorFormat::BGR;
+        spec.padding_mode = irt::PaddingMode::CenterCrop;
+        verify_parity(spec, full_bgr);
+    }
+    // 5. Color conversion path requiring cv::cvtColor (BGR -> GRAY) + Letterbox.
+    {
+        irt::PreprocessSpec spec;
+        spec.input_width    = 14;
+        spec.input_height   = 14;
+        spec.input_channels = 1;
+        spec.src_color      = irt::ColorFormat::BGR;
+        spec.dst_color      = irt::ColorFormat::GRAY;
+        spec.padding_mode   = irt::PaddingMode::Letterbox;
+        spec.mean           = {0.5F};
+        spec.stddev         = {0.25F};
+        verify_parity(spec, full_bgr);
+    }
+    // 6. 4-channel BGRA -> RGBA + Letterbox.
+    {
+        cv::Mat bgra(9, 13, CV_8UC4);
+        for (int y = 0; y < bgra.rows; ++y)
+        {
+            for (int x = 0; x < bgra.cols; ++x)
+            {
+                bgra.at<cv::Vec4b>(y, x)
+                    = cv::Vec4b(static_cast<uint8_t>(x * 17), static_cast<uint8_t>(y * 23),
+                                static_cast<uint8_t>((x + y) * 9), 200);
+            }
+        }
+        irt::PreprocessSpec spec;
+        spec.input_width    = 16;
+        spec.input_height   = 16;
+        spec.input_channels = 4;
+        spec.src_color      = irt::ColorFormat::BGRA;
+        spec.dst_color      = irt::ColorFormat::RGBA;
+        spec.padding_mode   = irt::PaddingMode::Letterbox;
+        spec.mean           = {0.1F, 0.2F, 0.3F, 0.0F};
+        spec.stddev         = {0.5F, 0.5F, 0.5F, 1.0F};
+        verify_parity(spec, bgra);
+    }
+}
+
+TEST(EngineStageWorkersTest, RunsCpuPreprocessIntraBatchConcurrentlyAndHonorsFailureBarrier)
+{
+    using namespace irt::engine;
+    using namespace irt::engine::priv;
+
+    struct BarrierProbeState
+    {
+        std::mutex              mutex;
+        std::condition_variable cv;
+        int                     active{0};
+        int                     max_active{0};
+        int                     entered{0};
+        int                     target_parallel{2};
+        bool                    fail_index_two{false};
+    };
+
+    class ParallelPreprocessProbe final : public IOperator
+    {
+    public:
+        explicit ParallelPreprocessProbe(std::shared_ptr<BarrierProbeState> state)
+            : state_(std::move(state))
+        {
+        }
+
+        OperatorContract contract() const override
+        {
+            return {ExecutionKind::CPU, PipelineStage::CPU_PREPROCESS, 0, 1, false, false, 0};
+        }
+
+        void execute(OperatorContext &context) override
+        {
+            {
+                std::unique_lock lock(state_->mutex);
+                ++state_->active;
+                ++state_->entered;
+                state_->max_active = std::max(state_->max_active, state_->active);
+                state_->cv.notify_all();
+                state_->cv.wait_for(lock, std::chrono::milliseconds(500),
+                                    [this] { return state_->max_active >= state_->target_parallel; });
+            }
+
+            if (state_->fail_index_two && context.request_index == 2)
+            {
+                {
+                    std::lock_guard lock(state_->mutex);
+                    --state_->active;
+                }
+                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Injected slice 2 failure");
+            }
+
+            auto &dst  = context.tensors.at("host_in");
+            auto *data = static_cast<float *>(dst.dataForRequest(context.request_index));
+            if (data == nullptr)
+            {
+                {
+                    std::lock_guard lock(state_->mutex);
+                    --state_->active;
+                }
+                throw irt::Exception(irt::Status::ERROR_INTERNAL, "ParallelPreprocessProbe received null buffer");
+            }
+            data[0] = static_cast<float>(context.request_index + 10);
+
+            if (state_->fail_index_two)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            }
+            {
+                std::lock_guard lock(state_->mutex);
+                --state_->active;
+            }
+        }
+
+    private:
+        std::shared_ptr<BarrierProbeState> state_;
+    };
+
+    auto run_case = [](const bool inject_failure)
+    {
+        auto state    = std::make_shared<BarrierProbeState>();
+        state->fail_index_two = inject_failure;
+        auto registry = std::make_shared<OperatorRegistry>();
+        registerBuiltinOperators(*registry);
+        ASSERT_TRUE(registry->registerCreator(
+            "test.parallel_pre",
+            OperatorContract{ExecutionKind::CPU, PipelineStage::CPU_PREPROCESS, 0, 1, false, false, 0},
+            [state](const NodeConfig &) { return std::make_unique<ParallelPreprocessProbe>(state); }));
+
+        const TensorDesc host_desc{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 1, 1, 1};
+        const TensorDesc dev_desc{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 1, 1, 1};
+        PipelineBuilder  builder;
+        builder.addTensor("host_in", host_desc)
+            .addTensor("dev_in", dev_desc)
+            .addNode("test.parallel_pre", {{}, {"host_in"}, {}})
+            .addNode("cuda.upload", {{"host_in"}, {"dev_in"}, {}})
+            .setModelInput("dev_in");
+        const auto plan = builder.build(std::move(registry));
+
+        EngineConfig config;
+        config.min_batch_size          = 1;
+        config.opt_batch_size          = 4;
+        config.max_batch_size          = 4;
+        config.execution_slots         = 1;
+        config.cpu_preprocess_workers  = 4;
+        config.cpu_postprocess_workers = 1;
+        config.pinned_input_tickets    = 1;
+        config.pinned_output_tickets   = 1;
+
+        StageQueue         prepare_queue;
+        StageQueue         gpu_queue;
+        StageQueue         postprocess_queue;
+        TicketPool         ticket_pool(config, plan, {});
+        EngineMetricsFault metrics(8);
+        CompletionOrder    completions(metrics);
+
+        EngineStageWorkers workers(
+            config, plan, prepare_queue, gpu_queue, postprocess_queue, ticket_pool, completions, metrics, 0, {},
+            [] { return false; },
+            [&metrics](const FaultStage stage, const int dev, const RequestPtr &req, std::exception_ptr err,
+                       const bool fatal) { metrics.recordFault(stage, dev, req, err, fatal); },
+            [] {});
+        workers.startPrepare(4);
+
+        auto batch = std::make_shared<BatchState>();
+        std::vector<std::future<InferenceResult>> futures;
+        for (int i = 0; i < 4; ++i)
+        {
+            auto req   = std::make_shared<Request>();
+            req->id    = static_cast<uint64_t>(i + 1);
+            req->image = cv::Mat(1, 1, CV_8UC1, cv::Scalar(i));
+            completions.registerRequest(req);
+            futures.push_back(req->promise.get_future());
+            batch->requests.push_back(req);
+        }
+        ASSERT_TRUE(metrics.tryStartBatch(4));
+        ASSERT_TRUE(prepare_queue.push(batch));
+
+        if (!inject_failure)
+        {
+            const auto out_batch = gpu_queue.waitPop();
+            ASSERT_NE(out_batch, nullptr);
+            EXPECT_GE(state->max_active, 2);
+            const auto &view = out_batch->input_ticket->tensors.at("host_in");
+            for (int i = 0; i < 4; ++i)
+            {
+                const auto *ptr = static_cast<const float *>(view.dataForRequest(i));
+                ASSERT_NE(ptr, nullptr);
+                EXPECT_FLOAT_EQ(ptr[0], static_cast<float>(i + 10));
+            }
+            ticket_pool.releaseInput(out_batch->input_ticket);
+            out_batch->input_ticket = nullptr;
+            workers.finishBatch(out_batch);
+            completions.shutdown();
+        }
+        else
+        {
+            for (auto &f : futures)
+            {
+                ASSERT_EQ(f.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+                EXPECT_THROW((void)f.get(), irt::Exception);
+            }
+            EXPECT_GE(state->max_active, 2);
+            // Ticket must only be released after all in-flight slices have exited.
+            EXPECT_EQ(state->active, 0);
+            EXPECT_EQ(ticket_pool.snapshot().input_in_use, 0U);
+            EXPECT_EQ(metrics.inflightBatches(), 0U);
+        }
+
+        workers.stopPrepare();
+        EXPECT_EQ(workers.snapshot().joinable_prepare_workers, 0U);
+    };
+
+    run_case(false);
+    run_case(true);
+}
+
+TEST(EngineStageWorkersTest, IsolatesSingleRequestCpuPostprocessFailureAndPreservesSourceOrder)
+{
+    using namespace irt::engine;
+    using namespace irt::engine::priv;
+
+    class SelectiveFailPostOperator final : public IOperator
+    {
+    public:
+        OperatorContract contract() const override
+        {
+            return {ExecutionKind::CPU, PipelineStage::CPU_POSTPROCESS, 0, 0, false, false, 0};
+        }
+
+        void execute(OperatorContext &context) override
+        {
+            if (context.request_index == 1)
+            {
+                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Slice 1 postprocess error");
+            }
+            if (context.request_index == 0)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            }
+            context.results["tag"] = {static_cast<float>(context.request_index)};
+        }
+    };
+
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+    ASSERT_TRUE(registry->registerCreator(
+        "test.selective_fail_post",
+        OperatorContract{ExecutionKind::CPU, PipelineStage::CPU_POSTPROCESS, 0, 0, false, false, 0},
+        [](const NodeConfig &) { return std::make_unique<SelectiveFailPostOperator>(); }));
+
+    const TensorDesc dev_desc{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 1, 1, 1};
+    PipelineBuilder  builder;
+    builder.addTensor("dev_in", dev_desc)
+        .addNode("test.selective_fail_post", {{}, {}, {}})
+        .setModelOutputMode(ModelOutputMode::ExplicitOnly)
+        .setModelInput("dev_in");
+    const auto plan = builder.build(std::move(registry));
+
+    EngineConfig config;
+    config.min_batch_size          = 1;
+    config.opt_batch_size          = 4;
+    config.max_batch_size          = 4;
+    config.execution_slots         = 1;
+    config.cpu_preprocess_workers  = 1;
+    config.cpu_postprocess_workers = 4;
+    config.pinned_input_tickets    = 1;
+    config.pinned_output_tickets   = 1;
+
+    StageQueue         prepare_queue;
+    StageQueue         gpu_queue;
+    StageQueue         postprocess_queue;
+    TicketPool         ticket_pool(config, plan, {});
+    EngineMetricsFault metrics(8);
+    CompletionOrder    completions(metrics);
+
+    EngineStageWorkers workers(
+        config, plan, prepare_queue, gpu_queue, postprocess_queue, ticket_pool, completions, metrics, 0, {},
+        [] { return false; },
+        [&metrics](const FaultStage stage, const int dev, const RequestPtr &req, std::exception_ptr err,
+                   const bool fatal) { metrics.recordFault(stage, dev, req, err, fatal); },
+        [] {});
+    workers.startPostprocess(4);
+
+    auto batch           = std::make_shared<BatchState>();
+    batch->actual_batch  = 4;
+    batch->device_id     = 0;
+    batch->output_ticket = ticket_pool.acquireOutput();
+    ASSERT_NE(batch->output_ticket, nullptr);
+    std::vector<std::future<InferenceResult>> futures;
+    for (int i = 0; i < 4; ++i)
+    {
+        auto req                  = std::make_shared<Request>();
+        req->id                   = static_cast<uint64_t>(i + 1);
+        req->source_id            = "cam-0";
+        req->preserve_source_order = true;
+        completions.registerRequest(req);
+        futures.push_back(req->promise.get_future());
+        batch->requests.push_back(req);
+    }
+    ASSERT_TRUE(metrics.tryStartBatch(4));
+    ASSERT_TRUE(postprocess_queue.push(batch));
+
+    for (int i = 0; i < 4; ++i)
+    {
+        ASSERT_EQ(futures[static_cast<size_t>(i)].wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        if (i == 1)
+        {
+            EXPECT_THROW((void)futures[static_cast<size_t>(i)].get(), irt::Exception);
+        }
+        else
+        {
+            const auto res = futures[static_cast<size_t>(i)].get();
+            EXPECT_EQ(res.source_sequence, static_cast<uint64_t>(i));
+            ASSERT_TRUE(res.outputs.contains("tag"));
+            EXPECT_FLOAT_EQ(res.outputs.at("tag").front(), static_cast<float>(i));
+        }
+    }
+
+    workers.stopPostprocess();
+    EXPECT_EQ(ticket_pool.snapshot().output_in_use, 0U);
+    EXPECT_EQ(metrics.inflightBatches(), 0U);
+    EXPECT_EQ(metrics.snapshot().completed_requests, 3U);
+    EXPECT_EQ(metrics.snapshot().failed_requests, 1U);
+    EXPECT_EQ(workers.snapshot().joinable_postprocess_workers, 0U);
+}
+
+TEST(PipelinePlanTest, AllowsNonFloat32AndArbitraryRankOpaqueModelInputs)
+{
+    using namespace irt::engine;
+
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+
+    PipelineBuilder builder;
+    builder
+        .addTensor("point_coords", {TensorDataType::F32, TensorLayout::Opaque, MemoryKind::HOST, irt::Shape{2, 2}})
+        .addTensor("point_labels", {TensorDataType::I32, TensorLayout::Opaque, MemoryKind::HOST, irt::Shape{2}})
+        .addTensor("valid_mask", {TensorDataType::Bool, TensorLayout::Opaque, MemoryKind::HOST, irt::Shape{1}})
+        .addNode("cpu.copy_typed_tensor", {{}, {"point_coords"}, CpuCopyTypedTensorOptions{"point_coords"}})
+        .addNode("cpu.copy_typed_tensor", {{}, {"point_labels"}, CpuCopyTypedTensorOptions{"point_labels"}})
+        .addNode("cpu.copy_typed_tensor", {{}, {"valid_mask"}, CpuCopyTypedTensorOptions{"valid_mask"}})
+        .bindModelInput("point_coords", "coords")
+        .bindModelInput("point_labels", "labels")
+        .bindModelInput("valid_mask", "mask");
+
+    const auto plan = builder.build(std::move(registry));
+    ASSERT_NE(plan, nullptr);
+    ASSERT_EQ(plan->modelInputs().size(), 3U);
+    EXPECT_EQ(plan->tensors().at("point_labels").data_type, TensorDataType::I32);
+    EXPECT_EQ(plan->tensors().at("valid_mask").data_type, TensorDataType::Bool);
+}
+
+TEST(BuiltinOperatorsTest, CpuCopyTypedTensorCopiesArbitraryDtypeAndValidatesContract)
+{
+    using namespace irt::engine;
+
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+
+    auto op = registry->create("cpu.copy_typed_tensor", {{}, {"labels"}, CpuCopyTypedTensorOptions{"labels"}});
+
+    const TensorDesc   desc{TensorDataType::I32, TensorLayout::Opaque, MemoryKind::HOST, irt::Shape{2, 2}};
+    std::vector<int32_t> storage(2U * 4U, -1);
+    TensorViewMap      tensors;
+    tensors.emplace("labels", TensorView{storage.data(), desc, desc.bytesPerRequest(), 2,
+                                         storage.size() * sizeof(int32_t)});
+    ResultMap      results;
+    TensorInputMap legacy_inputs;
+
+    // 1. Valid copy into request_index = 1 leaves request 0 slice untouched.
+    TypedTensorInputMap typed_inputs;
+    typed_inputs.emplace("labels", irt::HostTensor::fromVector<int32_t>(irt::Shape{2, 2}, {10, 20, 30, 40}));
+    OperatorContext ctx{0, 2, 1, nullptr, nullptr, tensors, results, &legacy_inputs, nullptr, 0, nullptr,
+                        &typed_inputs, nullptr};
+    ASSERT_NO_THROW(op->executeWithContract(ctx, op->contract()));
+    for (size_t i = 0; i < 4; ++i)
+    {
+        EXPECT_EQ(storage[i], -1);
+    }
+    EXPECT_EQ(storage[4], 10);
+    EXPECT_EQ(storage[5], 20);
+    EXPECT_EQ(storage[6], 30);
+    EXPECT_EQ(storage[7], 40);
+
+    // 2. Null typed_inputs map is rejected.
+    OperatorContext null_ctx{0, 2, 0, nullptr, nullptr, tensors, results, &legacy_inputs, nullptr, 0, nullptr,
+                             nullptr, nullptr};
+    EXPECT_THROW(op->executeWithContract(null_ctx, op->contract()), irt::Exception);
+
+    // 3. Mismatched data type is rejected.
+    TypedTensorInputMap wrong_dtype;
+    wrong_dtype.emplace("labels", irt::HostTensor::fromVector<float>(irt::Shape{2, 2}, {1.0F, 2.0F, 3.0F, 4.0F}));
+    OperatorContext dtype_ctx{0, 2, 0, nullptr, nullptr, tensors, results, &legacy_inputs, nullptr, 0, nullptr,
+                              &wrong_dtype, nullptr};
+    EXPECT_THROW(op->executeWithContract(dtype_ctx, op->contract()), irt::Exception);
+
+    // 4. Mismatched shape is rejected.
+    TypedTensorInputMap wrong_shape;
+    wrong_shape.emplace("labels", irt::HostTensor::fromVector<int32_t>(irt::Shape{4}, {1, 2, 3, 4}));
+    OperatorContext shape_ctx{0, 2, 0, nullptr, nullptr, tensors, results, &legacy_inputs, nullptr, 0, nullptr,
+                              &wrong_shape, nullptr};
+    EXPECT_THROW(op->executeWithContract(shape_ctx, op->contract()), irt::Exception);
+}
+
+TEST(InferenceResultTest, FindTensorViewReadsBothFloatOutputsAndTypedTensors)
+{
+    irt::engine::InferenceResult result;
+    result.outputs.emplace("logits", std::vector<float>{0.25F, 0.75F});
+    result.outputs.emplace("empty_f32", std::vector<float>{});
+    result.tensors.emplace("indices", irt::HostTensor::fromVector<int64_t>(irt::Shape{2}, {5LL, 9LL}));
+
+    const auto f32_view = result.findTensorView("logits");
+    ASSERT_TRUE(f32_view.has_value());
+    EXPECT_EQ(f32_view->desc.data_type, irt::TensorDataType::F32);
+    EXPECT_EQ(f32_view->bytes_per_request, 2U * sizeof(float));
+    EXPECT_FLOAT_EQ(static_cast<const float *>(f32_view->data)[1], 0.75F);
+
+    const auto empty_view = result.findTensorView("empty_f32");
+    ASSERT_TRUE(empty_view.has_value());
+    EXPECT_EQ(empty_view->data, nullptr);
+    EXPECT_EQ(empty_view->capacity_batch, 0);
+
+    const auto i64_view = result.findTensorView("indices");
+    ASSERT_TRUE(i64_view.has_value());
+    EXPECT_EQ(i64_view->desc.data_type, irt::TensorDataType::I64);
+    EXPECT_EQ(i64_view->desc.shape, (irt::Shape{2}));
+    EXPECT_EQ(static_cast<const int64_t *>(i64_view->data)[1], 9LL);
+
+    EXPECT_FALSE(result.findTensorView("missing").has_value());
 }
 
 } // namespace

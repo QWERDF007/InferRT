@@ -17,6 +17,7 @@
 
 #include <opencv2/core.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -133,77 +134,35 @@ inline irt::engine::EngineConfig makeConfig(const std::string_view example, std:
     return config;
 }
 
+/**
+ * @brief 构建示例与基准共用的不可变推理流水线计划。
+ * @param config 引擎配置（提供目标输入尺寸、色彩格式、填充模式与归一化参数）。
+ * @param max_source_size CUDA 预处理预分配的最大源图尺寸；非零时写入动态分辨率上界
+ *                        （``max_source_width`` / ``max_source_height``），允许同批混跑不超过该上界的任意分辨率图像；
+ *                        传入 ``{0, 0}`` 时，CPU 预处理直接建图，CUDA 预处理回退使用 ``config.preprocess`` 中的源图尺寸或最大源图尺寸。
+ * @param cuda_preprocess 为 ``true`` 时构建 CUDA（CVCUDA）预处理链路，否则构建 CPU 预处理链路。
+ * @return 编译并冻结后的不可变 ``PipelinePlan``。
+ */
 inline std::shared_ptr<const irt::engine::PipelinePlan>
-makePipeline(const irt::engine::EngineConfig &config, const cv::Size source_size, const bool cuda_preprocess)
+makePipeline(const irt::engine::EngineConfig &config, const cv::Size max_source_size, const bool cuda_preprocess)
 {
     using namespace irt::engine;
 
-    if (source_size.width <= 0 || source_size.height <= 0)
+    if ((max_source_size.width == 0) != (max_source_size.height == 0) || max_source_size.width < 0
+        || max_source_size.height < 0)
     {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Input image size must be positive");
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                             "max_source_size width and height must both be positive or both be zero");
     }
-
-    const auto makeTensor = [](const TensorDataType data_type, const TensorLayout layout, const MemoryKind memory_kind,
-                               const int width, const int height, const int channels)
-    {
-        return TensorDesc{data_type, layout, memory_kind, width, height, channels};
-    };
-
-    auto registry = std::make_shared<OperatorRegistry>();
-    registerBuiltinOperators(*registry);
 
     auto preprocess = config.preprocessSpec();
     preprocess.backend = cuda_preprocess ? irt::PreprocessBackend::CUDA : irt::PreprocessBackend::CPU;
-    if (cuda_preprocess)
+    if (cuda_preprocess && max_source_size.width > 0)
     {
-        preprocess.source_width  = source_size.width;
-        preprocess.source_height = source_size.height;
+        preprocess.max_source_width = max_source_size.width;
+        preprocess.max_source_height = max_source_size.height;
     }
-    preprocess.validate();
-
-    PipelineBuilder builder;
-    builder
-        .addTensor("model_input", makeTensor(TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE,
-                                               preprocess.input_width, preprocess.input_height,
-                                               preprocess.input_channels))
-        .setModelInput("model_input");
-
-    if (!cuda_preprocess)
-    {
-        builder.addTensor("host_input", makeTensor(TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST,
-                                                     preprocess.input_width, preprocess.input_height,
-                                                     preprocess.input_channels));
-        builder.addNode("cpu.image_to_tensor",
-                        {{}, {"host_input"}, CpuImageToTensorOptions{preprocess}});
-        builder.addNode("cuda.upload", {{"host_input"}, {"model_input"}, {}});
-        return builder.build(std::move(registry));
-    }
-
-    const int source_channels = irt::colorChannels(preprocess.src_color);
-    auto source = makeTensor(TensorDataType::U8, TensorLayout::HWC, MemoryKind::HOST, source_size.width,
-                             source_size.height, source_channels);
-    builder.addTensor("host_image", source);
-    source.memory_kind = MemoryKind::DEVICE;
-    builder.addTensor("device_image", source);
-    builder.addNode("cpu.copy_image", {{}, {"host_image"}, {}});
-    builder.addNode("cuda.upload", {{"host_image"}, {"device_image"}, {}});
-
-    if (preprocess.padding_mode == irt::PaddingMode::Letterbox)
-    {
-        builder.addNode("cvcuda.letterbox", {{"device_image"}, {"model_input"}, LetterBoxOptions{preprocess}});
-    }
-    else
-    {
-        const auto resized = makeTensor(TensorDataType::U8, TensorLayout::HWC, MemoryKind::DEVICE,
-                                        preprocess.input_width, preprocess.input_height, preprocess.input_channels);
-        builder.addTensor("resized_bgr", resized).addTensor("rgb", resized);
-        builder.addNode("cvcuda.resize", {{"device_image"}, {"resized_bgr"}, ResizeOptions{preprocess}});
-        auto color_spec      = preprocess;
-        color_spec.dst_color = irt::ColorFormat::RGB;
-        builder.addNode("cvcuda.cvt_color", {{"resized_bgr"}, {"rgb"}, CvtColorOptions{color_spec}});
-        builder.addNode("cvcuda.normalize", {{"rgb"}, {"model_input"}, NormalizeOptions{preprocess}});
-    }
-    return builder.build(std::move(registry));
+    return makeImagePipeline(preprocess);
 }
 
 } // namespace irt::sample::engine
