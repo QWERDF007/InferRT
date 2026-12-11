@@ -33,8 +33,9 @@ InferRT 针对“基于图像内局部区域（ROI）的检索与聚类”提供
 
 `RoiPatchLibrary` 支持两种构造方式：
 
-- **直接传入预编译 `.engine`**：需暴露 CLS token 与方形 patch tokens。
+- **直接传入预编译 `.engine`**（`Stretch` / `Letterbox`）：需暴露 CLS token 与方形 patch tokens。
 - **直接传入模型权重文件（`.wts` / `.safetensors` / `.pt` / `.pth`）与 `RoiPatchConfig`**：
-  - 按 `model_name`、`input_size`（默认 `80`）、`max_batch`（`1..50`）与 `precision`（默认 `FP16`）自动构建 TensorRT 引擎；
+  - 空间模式 `method` 支持 `Stretch`（默认，`shape_weight=0`）、`Letterbox`（保比例正方形，`shape_weight=0.25`）与 `Crop`（48px 短边 8:1 分条切块，内置 `HalfEncoder` FP16 / CUTLASS `Fp8LocalEncoder`）；
+  - 精度 `precision` 支持 `FP32`、`FP16`（默认）与 `FP8`（CUDA >= 12.8 + SM89+ CUTLASS 融合块与纯 GPU `calibrate()` 峰值标定）；
   - 缓存文件以独立命名 `.roi_patch_*.engine` 与 `.manifest.json` 存放在 `cache_dir`（默认置于权重旁），**绝不与 `CropMaskedMean` 普通编码缓存互相覆盖**；
-  - 通过 `saveIndex(path)` 保存的 FP16 索引文件不内嵌 TensorRT 引擎，且写入 `engine` 指纹校验；只有格式、指纹与载荷校验全部通过后才替换当前在用图库。
+  - 通过 `saveIndex(path)` 保存的 `ITROIDX2` 索引不内嵌 TensorRT 引擎，记录 `method`/`flags`/`shape_weight`/`engine` 指纹及可选 `calibration_peaks` 校验；校验全部通过后才替换当前在用图库。

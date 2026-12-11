@@ -305,6 +305,11 @@ private:
     {
         try
         {
+            if (config.precision() == ModelPrecision::FP8)
+            {
+                throw irt::Exception(Status::ERROR_NOT_IMPLEMENTED, "OpenVINO backend does not support FP8 precision");
+            }
+
             auto       new_model = read();
             ov::AnyMap properties{ov::hint::inference_precision(
                 config.precision() == ModelPrecision::FP16 ? ov::element::f16 : ov::element::f32)};

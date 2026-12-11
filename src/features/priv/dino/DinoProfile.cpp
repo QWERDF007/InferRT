@@ -272,7 +272,12 @@ void decode(const json::Value &v, DinoConsistencyMode &out)
     else throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected appearance or instance, got '%s'", name.c_str());
 }
 
-json::Value encode(model::ModelPrecision v, json::Allocator &a) { return json::encode(v == model::ModelPrecision::FP16 ? "fp16" : "fp32", a); }
+json::Value encode(model::ModelPrecision v, json::Allocator &a)
+{
+    if (v == model::ModelPrecision::FP8)
+        throw Exception(Status::ERROR_NOT_IMPLEMENTED, "DinoRegionSearch does not support FP8 precision");
+    return json::encode(v == model::ModelPrecision::FP16 ? "fp16" : "fp32", a);
+}
 void decode(const json::Value &v, model::ModelPrecision &out)
 {
     std::string name;

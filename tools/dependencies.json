@@ -196,6 +196,20 @@
       "windows": [
         "Lib/site-packages/torch/lib/zlibwapi.dll"
       ]
+    },
+    {
+      "name": "cutlass",
+      "requires": [
+        "INFERRT_ENABLE_ROI_FP8"
+      ],
+      "cmake": "cmake/ConfigCutlass.cmake",
+      "env": "CUTLASS_ROOT",
+      "root": "INFERRT_CUTLASS_ROOT",
+      "default": "F:/Github/cutlass",
+      "destinations": [],
+      "windows": [],
+      "linux": [],
+      "macos": []
     }
   ]
 }

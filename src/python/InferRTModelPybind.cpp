@@ -1606,7 +1606,8 @@ PYBIND11_MODULE(inferrt_model_py, m)
 
     py::enum_<irt::model::ModelPrecision>(m, "ModelPrecision")
         .value("FP32", irt::model::ModelPrecision::FP32)
-        .value("FP16", irt::model::ModelPrecision::FP16);
+        .value("FP16", irt::model::ModelPrecision::FP16)
+        .value("FP8", irt::model::ModelPrecision::FP8);
 
     py::class_<irt::model::IModelConfig>(m, "ModelConfig", "InferRT 模型配置对象。")
         .def(py::init<>(), "构造默认的 ImageNet 分类配置。")

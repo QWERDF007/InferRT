@@ -5,6 +5,7 @@
 #include <faiss/gpu/StandardGpuResources.h>
 #include <inferrt/features/RoiFeatureEncoder.hpp>
 #include <inferrt/features/RoiPatchLibrary.hpp>
+#include <inferrt/model/ModelFactory.hpp>
 #include <opencv2/imgcodecs.hpp>
 
 #include <algorithm>
@@ -55,15 +56,22 @@ try
 {
     cxxopts::Options options(argv[0], "Evaluate ROI preprocessing and retrieval");
     irt::samples::addPreprocessOption(options);
+    options.add_options()
+        ("method", "ROI spatial method: stretch|letterbox|crop", cxxopts::value<std::string>()->default_value("stretch"))
+        ("precision", "Model precision: fp32|fp16|fp8", cxxopts::value<std::string>()->default_value("fp16"))
+        ("shape-weight", "Area-IoU penalty weight (<0 for method default, [0,1] to override)",
+         cxxopts::value<float>()->default_value("-1.0"))
+        ("h,help", "Show usage");
     options.allow_unrecognised_options();
     const auto parsed     = options.parse(argc, argv);
     const auto positional = parsed.unmatched();
     argc                  = int(positional.size()) + 1;
-    if (argc < 4 || argc > 6)
+    if (parsed.count("help") || argc < 4 || argc > 6)
     {
         std::cerr << "usage: roi_patch_eval patch16|crop112 ENGINE_OR_WEIGHTS NXNY_SPLIT.json [cluster_count|fixed:K] "
-                     "[index_output] [--preprocess-backend cpu|cuda]\n";
-        return 2;
+                     "[index_output] [--preprocess-backend cpu|cuda] [--method stretch|letterbox|crop] "
+                     "[--precision fp32|fp16|fp8] [--shape-weight <float>]\n";
+        return parsed.count("help") ? 0 : 2;
     }
     const bool        fixed = argc >= 5 && std::string_view(positional[3]).starts_with("fixed:");
     int               top   = fixed ? std::stoi(positional[3].substr(6)) : 1;
@@ -71,11 +79,33 @@ try
     RoiPatchConfig    patchConfig;
     patchConfig.preprocess_backend = irt::samples::preprocessBackend(
         parsed, mode == "crop112" ? irt::PreprocessBackend::CPU : irt::PreprocessBackend::CUDA);
+    const auto method_arg = parsed["method"].as<std::string>();
+    if (method_arg == "stretch")
+        patchConfig.method = RoiPatchMethod::Stretch;
+    else if (method_arg == "letterbox")
+        patchConfig.method = RoiPatchMethod::Letterbox;
+    else if (method_arg == "crop")
+        patchConfig.method = RoiPatchMethod::Crop;
+    else
+        return 2;
+    const auto prec_arg = parsed["precision"].as<std::string>();
+    if (prec_arg == "fp32")
+        patchConfig.precision = irt::model::ModelPrecision::FP32;
+    else if (prec_arg == "fp16")
+        patchConfig.precision = irt::model::ModelPrecision::FP16;
+    else if (prec_arg == "fp8")
+        patchConfig.precision = irt::model::ModelPrecision::FP8;
+    else
+        return 2;
+    patchConfig.shape_weight = parsed["shape-weight"].as<float>();
     if (mode != "crop112" && mode != "patch16")
         return 2;
     if (((fixed || argc == 6) && mode != "patch16") || top < 1 || top > 50)
         return 2;
-    std::cerr << "Config: preprocess=" << irt::preprocessBackendName(patchConfig.preprocess_backend) << '\n';
+    std::cerr << "Config: preprocess=" << irt::preprocessBackendName(patchConfig.preprocess_backend)
+              << " method=" << roiPatchMethodName(patchConfig.method)
+              << " precision=" << irt::model::modelPrecisionName(patchConfig.precision)
+              << " shape_weight=" << patchConfig.shape_weight << '\n';
     auto                     doc = irt::internal::json::parseJsonFile(fs::u8path(positional[2]));
     std::vector<Frame>       frames;
     std::vector<std::string> labels;
@@ -119,7 +149,19 @@ try
     }
     else
     {
-        lib = std::make_unique<RoiPatchLibrary>(fs::u8path(positional[1]), patchConfig);
+        const auto model_path = fs::u8path(positional[1]);
+        lib                   = std::make_unique<RoiPatchLibrary>(model_path, patchConfig);
+        if (patchConfig.precision == irt::model::ModelPrecision::FP8 && irt::model::isModelWeightsFile(model_path))
+        {
+            std::vector<RoiPatchCalibrationFrame> calFrames;
+            for (const auto &f : frames)
+            {
+                if (f.train && !f.boxes.empty())
+                    calFrames.push_back({readImage(f.file), f.boxes});
+            }
+            if (!calFrames.empty())
+                lib->calibrate(calFrames);
+        }
     }
     const size_t limit = argc >= 5 && !fixed ? std::stoul(positional[3]) : labels.size();
     if (limit < 2 || limit > labels.size())

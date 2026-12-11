@@ -54,6 +54,18 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-12 — RoiPatchLibrary 整合拉伸 / Letterbox / Crop 与 FP16/FP8 加速
+
+1. **目标**：将 ROI 相似检索的 Stretch / Letterbox / Crop（保比例切条）三种空间适配方式、FP16 `HalfEncoder`/打包引擎、`StageFrame` AVX2 帧暂存，以及 `ModelPrecision::FP8` 与 SM89+ CUTLASS 融合块 / GPU 原生峰值标定整合至 `irt::features::RoiPatchLibrary`。
+2. **当前状态**：
+   - 已完成：扩展 `RoiPatchConfig`（`RoiPatchMethod`、`RoiPatchCalibrationMode`、`shape_weight`）与 `RoiPatchLibrary::calibrate`；升级 `PatchIndex` 为 `ITROIDX2`（支持 FP8 E4M3、16B `area` 及 48 个 `calibration_peaks`）；重构 `src/features/priv/patch/`（`PatchBuffers`、`Crop`、`StageFrame` AVX2、`HalfEncoder`、`Fp8Block`/`Fp8Plugin`/`Fp8Stub`、`PatchEngineBuilder`、`PatchBank`、`PatchSearch`、`RoiPatchLibrary`）；新增 `cmake/ConfigCutlass.cmake`、`src/internal/DinoWeightsAccess.hpp` 及 `ModelPrecision::FP8`（并在非支持后端显式拒绝）；更新 `Evaluate.cpp` CLI 与文档；完成两套 CUDA 工具链构建与真实权重测试。
+   - 尚未完成：未使用真实多图标注集重新运行 `inferrt_sample_roi_patch_eval` 端到端数据集评测（仅完成 `--help` 冒烟验证）。
+3. **验证证据**：
+   - `build/roi-fp8`（CUDA 12.8.61 + CUTLASS 4.3.0，`INFERRT_ENABLE_ROI_FP8=ON`）：`inferrt_test_features.exe --gtest_filter="PatchIndexTest.*:RoiPatchLibraryTest.*"` 配合 `dinov3_vits16.wts` 与 `build/roi-s80.engine` 13/13 通过；配合 HuggingFace `model.safetensors` 定向用例 3/3 通过；`inferrt_test_model.exe --gtest_filter="*DINO*:*Dino*:*Config*:*Precision*"` 297 通过、2 跳过（未构建 ORT/RFDETR 配置）、0 失败；`inferrt_sample_roi_patch_eval.exe --help` 退出码 0。
+   - `build/engine-validation`（CUDA 11.8.89，`INFERRT_ENABLE_ROI_FP8=OFF`，启用 TensorRT + ONNX Runtime + OpenVINO）：`PatchIndexTest.*:RoiPatchLibraryTest.*` 13/13 通过（含 FP8 回退拒绝用例）；`inferrt_test_model.exe --gtest_filter="*DINO*:*Precision*"` 9/9 通过。
+   - 门禁与文档：`python tools/quality_gates.py` 0 findings、`python -B tools/build_docs.py --check-sync` 退出码 0、`pytest tests/tools/test_cmake_metadata.py tests/tools/test_quality_gates.py -q` 35 passed、`git diff --check` 退出码 0。
+4. **下一步**：如有真实数据集划分文件，可执行 `inferrt_sample_roi_patch_eval` 实测三种空间模式与 FP16/FP8 召回及耗时基线。
+
 ### 2026-12-11 — 预处理二轮整改：索引契约、上传失败与 SDK 边界
 
 1. **目标**：落实[二轮方案](docs/cuda_preprocess_second_review_plan.md)，按公开契约区分严格加载与自动重建，统一设备失败语义及样例摘要。

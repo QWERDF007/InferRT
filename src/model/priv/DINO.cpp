@@ -1,5 +1,6 @@
 #include "DINO.hpp"
 
+#include "DinoWeightsAccess.hpp"
 #include "GraphBuilder.hpp"
 #include "Weights.hpp"
 
@@ -23,7 +24,6 @@ namespace {
 using priv::Binary;
 using priv::GraphTensor;
 using priv::Unary;
-constexpr float kPi = 3.14159265358979323846F;
 
 /**
  * @brief DINO 构建期派生出的输入几何信息。
@@ -97,44 +97,6 @@ std::vector<float> resolveRopePeriods(const WeightsMap &weights_map, const DINOI
             = std::pow(100.0F, 2.0F * static_cast<float>(i) / static_cast<float>(geometry.head_dim / 2));
     }
     return values;
-}
-
-std::vector<float> makeRopeTable(const DINOInputGeometry &geometry, const std::vector<float> &periods, bool make_sin)
-{
-    const size_t table_size = irt::checkedSizeProduct(
-        {static_cast<size_t>(geometry.num_patches), static_cast<size_t>(geometry.head_dim)}, "DINO RoPE table");
-    std::vector<float> table(table_size);
-    size_t             offset = 0;
-
-    for (int y = 0; y < geometry.grid_h; ++y)
-    {
-        const float coord_h = 2.0F * ((static_cast<float>(y) + 0.5F) / static_cast<float>(geometry.grid_h)) - 1.0F;
-        for (int x = 0; x < geometry.grid_w; ++x)
-        {
-            const float coord_w = 2.0F * ((static_cast<float>(x) + 0.5F) / static_cast<float>(geometry.grid_w)) - 1.0F;
-
-            std::vector<float> half_angles;
-            half_angles.reserve(static_cast<size_t>(geometry.head_dim / 2));
-            for (const float period : periods)
-            {
-                half_angles.push_back(2.0F * kPi * coord_h / period);
-            }
-            for (const float period : periods)
-            {
-                half_angles.push_back(2.0F * kPi * coord_w / period);
-            }
-
-            for (int repeat = 0; repeat < 2; ++repeat)
-            {
-                (void)repeat;
-                for (const float angle : half_angles)
-                {
-                    table[offset++] = make_sin ? std::sin(angle) : std::cos(angle);
-                }
-            }
-        }
-    }
-    return table;
 }
 
 int swigluHiddenDim(const DINOTransformerSpec &spec)
@@ -251,8 +213,10 @@ public:
         if (s.version == DINOVersion::V3)
         {
             auto periods = resolveRopePeriods(w, geo);
-            sin          = g.constant({1, 1, n, k}, g.own(makeRopeTable(geo, periods, true)));
-            cos          = g.constant({1, 1, n, k}, g.own(makeRopeTable(geo, periods, false)));
+            sin = g.constant({1, 1, n, k},
+                             g.own(internal::makeDinoV3RopeTable(geo.grid_h, geo.grid_w, k, periods, true)));
+            cos = g.constant({1, 1, n, k},
+                             g.own(internal::makeDinoV3RopeTable(geo.grid_h, geo.grid_w, k, periods, false)));
         }
         for (int i = 0; i < s.depth; ++i)
         {

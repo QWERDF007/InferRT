@@ -18,7 +18,8 @@ namespace irt::model {
 enum class ModelPrecision
 {
     FP32,
-    FP16
+    FP16,
+    FP8
 };
 
 INFERRT_MODEL_API inline const char *modelPrecisionName(ModelPrecision precision) noexcept
@@ -29,6 +30,8 @@ INFERRT_MODEL_API inline const char *modelPrecisionName(ModelPrecision precision
         return "FP32";
     case ModelPrecision::FP16:
         return "FP16";
+    case ModelPrecision::FP8:
+        return "FP8";
     }
     return "Unknown";
 }

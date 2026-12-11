@@ -1,14 +1,15 @@
 # ROI 搜索与聚类
 
-[公共接口](../../../src/features/include/inferrt/features/RoiPatchLibrary.hpp)接收已解码图像和矩形或多边形 ROI。首次按图调用 `append`，再用 `saveIndex` 保存图库。查询进程只需相同引擎和索引，无需重读入库图像。索引独立存储 FP16 特征、有效格与业务 ROI ID；标签表由调用方维护。
+[公共接口](../../../src/features/include/inferrt/features/RoiPatchLibrary.hpp)接收已解码图像和矩形或多边形 ROI，通过 `RoiPatchConfig` 支持 `Stretch` / `Letterbox` / `Crop` 三种空间适配方式以及 `FP32` / `FP16` / `FP8` 精度。首次按图调用 `append`（`FP8` 权重模式可在前先调用 `calibrate`），再用 `saveIndex` 保存 `ITROIDX2` 图库。查询进程只需相同权重或引擎及索引，无需重读入库图像。
 
 ~~~cpp
 using irt::features::RoiPatchLibrary;
-RoiPatchLibrary bank(engine_path);       // 默认 GPU 0
-bank.append(frame, gallery_rois);       // 可分多张图追加
+RoiPatchLibrary bank(engine_or_weights, config); // 默认 GPU 0
+bank.calibrate(cal_frames);                      // 仅 FP8 权重首次需要；也可由首次 append 自动校准
+bank.append(frame, gallery_rois);                // 可分多张图追加
 bank.saveIndex(index_path);
 
-RoiPatchLibrary reader(engine_path);
+RoiPatchLibrary reader(engine_or_weights, config);
 reader.loadIndex(index_path);
 auto best = reader.search(frame, queries);     // 每个查询默认返回一个样本
 auto ranked = reader.search(frame, queries, 3);

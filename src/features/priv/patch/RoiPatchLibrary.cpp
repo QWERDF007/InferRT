@@ -1,47 +1,49 @@
-#include "PatchIndex.hpp"
-
 #include "Crop.cuh"
+#include "DinoWeightsAccess.hpp"
+#include "Fp8Block.cuh"
+#include "HalfEncoder.cuh"
+#include "PatchBank.hpp"
+#include "PatchBuffers.hpp"
+#include "PatchEngineBuilder.hpp"
+#include "PatchIndex.hpp"
+#include "StageFrame.hpp"
 #include "Vectors.cuh"
 
 #include <NvInfer.h>
-#include <cublas_v2.h>
+#include <cuda_fp16.h>
 #include <inferrt/core/Exception.hpp>
+#include <inferrt/core/Tensor.hpp>
 #include <inferrt/features/RoiPatchLibrary.hpp>
-#include <inferrt/model/Buffers.hpp>
-#include <inferrt/model/IModel.h>
-#include <inferrt/model/ModelFactory.h>
+#include <inferrt/model/ModelFactory.hpp>
 #include <inferrt/util/FileManifest.hpp>
-#include <opencv2/imgproc.hpp>
+#include <inferrt/util/String.hpp>
 
-#include <cctype>
-#include <climits>
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
-#include <functional>
+#include <iomanip>
 #include <map>
-#include <numeric>
+#include <memory>
 #include <set>
+#include <sstream>
+#include <string>
+#include <vector>
 
 namespace irt::features {
+namespace {
+
+using namespace nvinfer1;
 using namespace patch;
 namespace fs = std::filesystem;
 
-namespace {
-using namespace nvinfer1;
+constexpr const char *kCacheVersion = "roi-patch-v2";
 
-void check(bool ok, Status code, const std::string &message)
+class TrtLogger final : public ILogger
 {
-    if (!ok)
-        throw Exception(code, "%s", message.c_str());
-}
-
-constexpr auto LoadFailed = Status::ERROR_INVALID_ARGUMENT, Unsupported = Status::ERROR_NOT_IMPLEMENTED,
-               Param = Status::ERROR_INVALID_ARGUMENT, Device = Status::ERROR_DEVICE,
-               Inference = Status::INVALID_OPERATION;
-
-struct Log : ILogger
-{
+public:
     std::string error;
 
     void log(Severity s, const char *msg) noexcept override
@@ -50,7 +52,7 @@ struct Log : ILogger
         {
             try
             {
-                error = msg;
+                error = msg ? msg : "";
             }
             catch (...)
             {
@@ -59,586 +61,1264 @@ struct Log : ILogger
     }
 };
 
-void gpu(cudaError_t e)
+struct StreamSyncGuard
 {
-    if (e != cudaSuccess)
-        throw Exception(Status::ERROR_DEVICE, "%s", cudaGetErrorString(e));
-}
+    cudaStream_t stream;
+    bool         done = false;
 
-struct Buffer
-{
-    void  *data                       = nullptr;
-    size_t cap                        = 0;
-    Buffer()                          = default;
-    Buffer(const Buffer &)            = delete;
-    Buffer &operator=(const Buffer &) = delete;
-
-    ~Buffer()
+    ~StreamSyncGuard()
     {
-        if (data)
-            cudaFree(data);
-    }
-
-    void swap(Buffer &b) noexcept
-    {
-        std::swap(data, b.data);
-        std::swap(cap, b.cap);
-    }
-
-    void *need(size_t n)
-    {
-        if (n > cap)
-        {
-            if (data)
-                gpu(cudaFree(data));
-            data = nullptr;
-            cap  = 0;
-            gpu(cudaMalloc(&data, n));
-            cap = n;
-        }
-        return data;
-    }
-
-    template<class T>
-    T *as(size_t n)
-    {
-        return static_cast<T *>(need(sizeof(T) * n));
+        if (!done && stream)
+            cudaStreamSynchronize(stream);
     }
 };
 
-std::vector<char> read(const fs::path &p)
+std::vector<char> readBinaryFile(const fs::path &path)
 {
-    std::ifstream f(p, std::ios::binary | std::ios::ate);
-    check(bool(f), LoadFailed, p.string());
-    auto n = f.tellg();
-    check(n > 0, LoadFailed, "空模型");
-    std::vector<char> buf(static_cast<size_t>(n));
-    f.seekg(0);
-    f.read(buf.data(), n);
-    check(bool(f), LoadFailed, "读取模型失败");
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to open file: %s", path.string().c_str());
+    const auto sz = in.tellg();
+    if (sz <= 0)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Empty file: %s", path.string().c_str());
+    std::vector<char> buf(static_cast<size_t>(sz));
+    in.seekg(0);
+    in.read(buf.data(), sz);
+    if (!in)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to read file: %s", path.string().c_str());
     return buf;
 }
 
-
-struct Stream
+void writeBinaryFileAtomic(const fs::path &path, const std::vector<char> &bytes)
 {
-    cudaStream_t s = nullptr;
-
-    ~Stream()
+    if (!path.parent_path().empty())
+        fs::create_directories(path.parent_path());
+    const auto tmp = path.parent_path() / (path.filename().string() + ".tmp");
     {
-        if (s)
-            cudaStreamDestroy(s);
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to create file: %s", tmp.string().c_str());
+        out.write(bytes.data(), std::streamsize(bytes.size()));
+        if (!out)
+        {
+            std::error_code ec;
+            fs::remove(tmp, ec);
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed writing file: %s", path.string().c_str());
+        }
+    }
+    std::error_code ec;
+    fs::rename(tmp, path, ec);
+    if (ec)
+    {
+        fs::remove(tmp, ec);
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed finalizing file %s: %s", path.string().c_str(),
+                        ec.message().c_str());
+    }
+}
+
+void validateImageMat(const cv::Mat &im)
+{
+    const int ch = im.channels();
+    if (im.empty() || im.depth() != CV_8U || (ch != 1 && ch != 3 && ch != 4))
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected non-empty 8-bit 1/3/4-channel image");
+}
+
+float resolveShapeWeight(const RoiPatchConfig &cfg)
+{
+    if (cfg.shape_weight == -1.0f)
+        return defaultRoiPatchShapeWeight(cfg.method);
+    if (!std::isfinite(cfg.shape_weight) || cfg.shape_weight < 0.0f || cfg.shape_weight > 1.0f)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "RoiPatchConfig::shape_weight must be -1 or in [0, 1]");
+    return cfg.shape_weight;
+}
+
+std::string serializePeaksHex(const std::vector<float> &peaks)
+{
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0');
+    for (float v : peaks)
+    {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof(bits));
+        oss << std::setw(8) << bits;
+    }
+    return oss.str();
+}
+
+bool parsePeaksHex(const std::string &hex, std::vector<float> &peaks)
+{
+    if (hex.size() != 48u * 8u)
+        return false;
+    peaks.resize(48);
+    for (size_t i = 0; i < 48; ++i)
+    {
+        uint32_t bits = 0;
+        try
+        {
+            bits = static_cast<uint32_t>(std::stoul(hex.substr(i * 8, 8), nullptr, 16));
+        }
+        catch (...)
+        {
+            return false;
+        }
+        std::memcpy(&peaks[i], &bits, sizeof(float));
+        if (!std::isfinite(peaks[i]))
+            return false;
+    }
+    return true;
+}
+
+uint64_t computeWeightsIdentity(const fs::path &weights_file, const RoiPatchConfig &cfg)
+{
+    const auto bytes = readBinaryFile(weights_file);
+    uint64_t   h     = fingerprint(std::span<const char>(bytes.data(), bytes.size()));
+    auto       mix   = [&](const std::string &s)
+    {
+        h = fingerprint(std::span<const char>(s.data(), s.size()), h);
+    };
+    mix("|");
+    mix(cfg.model_name);
+    mix("|");
+    mix(roiPatchMethodName(cfg.method));
+    mix("|");
+    mix(std::to_string(cfg.input_size));
+    mix("|");
+    mix(model::modelPrecisionName(cfg.precision));
+    return h;
+}
+
+fs::path cachedEnginePath(const fs::path &weights_file, const RoiPatchConfig &cfg)
+{
+    const fs::path dir = cfg.cache_dir.empty() ? weights_file.parent_path() : cfg.cache_dir;
+    std::string    prec = model::modelPrecisionName(cfg.precision);
+    for (char &ch : prec) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    const std::string name = ".roi_patch_" + util::sanitizeFileStem(cfg.model_name) + "_" + prec + "_s"
+                           + std::to_string(cfg.input_size) + "_b" + std::to_string(cfg.max_batch) + ".engine";
+    return dir / name;
+}
+
+util::ManifestEntries buildEngineManifest(const fs::path &weights_file, const RoiPatchConfig &cfg,
+                                          const std::string &peaks_hex = "")
+{
+    const auto            stamp = util::readFileStamp(weights_file);
+    util::ManifestEntries entries{
+        {"cache_version", kCacheVersion},
+        {"weights_file", weights_file.filename().string()},
+        {"weights_size", std::to_string(stamp.size)},
+        {"weights_mtime_ns", std::to_string(stamp.modified.time_since_epoch().count())},
+        {"model_name", cfg.model_name},
+        {"precision", model::modelPrecisionName(cfg.precision)},
+        {"input_size", std::to_string(cfg.input_size)},
+        {"max_batch", std::to_string(cfg.max_batch)},
+    };
+    if (!peaks_hex.empty())
+        entries.emplace_back("calibration_peaks", peaks_hex);
+    return entries;
+}
+
+struct FrozenBatch
+{
+    std::unique_ptr<IExecutionContext> ctx;
+    cudaGraphExec_t                    graph{nullptr};
+
+    FrozenBatch()                               = default;
+    FrozenBatch(const FrozenBatch &)            = delete;
+    FrozenBatch &operator=(const FrozenBatch &) = delete;
+
+    ~FrozenBatch()
+    {
+        if (graph)
+            cudaGraphExecDestroy(graph);
     }
 };
 
-Meta geometry(const RoiFeatureItem &roi, cv::Size img, cv::Size dst, std::vector<uint8_t> &masks)
+struct Fp8LocalEncoder
 {
-    Meta        m{};
-    float       w, h;
-    cv::Point2f center;
-    const auto  coord = [](float x)
+    int                         dim{0};
+    float                       patch_scale{0.0f};
+    float                       eps{1e-5f};
+    PatchDeviceBuffer           patch_w, patch_b, special, norm, cos, sin;
+    std::array<Fp8BlockParams, 12>    params{};
+    std::array<PatchDeviceBuffer, 12> layer_w{};
+    std::array<PatchDeviceBuffer, 12> layer_v{};
+
+    void load(const Fp8LocalWeights &w, cudaStream_t stream)
     {
-        return std::isfinite(x) && std::abs(x) < 1e8f;
-    };
-    if (roi.polygon.empty())
-    {
-        auto b = roi.roi;
-        check(coord(b.x1) && coord(b.x2) && coord(b.y1) && coord(b.y2) && b.x2 > b.x1 && b.y2 > b.y1 && b.x2 > 0
-                  && b.y2 > 0 && b.x1 < img.width && b.y1 < img.height,
-              Param, "Invalid ROI rectangle");
-        w      = b.x2 - b.x1;
-        h      = b.y2 - b.y1;
-        center = {b.x1 + w * .5f, b.y1 + h * .5f};
-    }
-    else
-    {
-        check(roi.polygon.size() >= 3, Param, "ROI polygon needs three vertices");
-        std::vector<cv::Point> poly;
-        for (auto point : roi.polygon)
+        dim         = w.dim;
+        patch_scale = w.patch_scale;
+        eps         = w.norm_epsilon;
+        auto upload = [&](PatchDeviceBuffer &dst, const void *src, size_t bytes)
         {
-            check(coord(point.x) && coord(point.y), Param, "Invalid polygon coordinate");
-            poly.emplace_back(cvRound(point.x), cvRound(point.y));
+            checkGpu(cudaMemcpyAsync(dst.need(bytes), src, bytes, cudaMemcpyHostToDevice, stream));
+        };
+        upload(patch_w, w.patch_w.data(), w.patch_w.size());
+        upload(patch_b, w.patch_b.data(), w.patch_b.size() * sizeof(uint16_t));
+        upload(special, w.special.data(), w.special.size() * sizeof(uint16_t));
+        upload(norm, w.norm.data(), w.norm.size() * sizeof(float));
+        upload(cos, w.rope_cos.data(), w.rope_cos.size() * sizeof(uint16_t));
+        upload(sin, w.rope_sin.data(), w.rope_sin.size() * sizeof(uint16_t));
+        for (int j = 0; j < 12; ++j)
+        {
+            params[size_t(j)] = w.params[size_t(j)];
+            upload(layer_w[size_t(j)], w.layer_w[size_t(j)].data(), w.layer_w[size_t(j)].size());
+            upload(layer_v[size_t(j)], w.layer_v[size_t(j)].data(), w.layer_v[size_t(j)].size() * sizeof(float));
         }
-        auto rect = cv::boundingRect(poly) & cv::Rect(0, 0, img.width, img.height);
-        check(!rect.empty() && cv::contourArea(poly) > 0, Param, "Empty ROI polygon");
-        cv::Mat mask(rect.size(), CV_8U, cv::Scalar(0));
-        for (auto &p : poly) p -= rect.tl();
-        cv::fillPoly(mask, std::vector<std::vector<cv::Point>>{poly}, 255);
-        check(cv::countNonZero(mask) > 0 && masks.size() + mask.total() <= INT_MAX, Param, "Invalid ROI mask");
-        m.offset = int(masks.size());
-        m.left   = rect.x;
-        m.top    = rect.y;
-        m.maskW  = rect.width;
-        m.maskH  = rect.height;
-        masks.insert(masks.end(), mask.data, mask.data + mask.total());
-        w      = float(rect.width);
-        h      = float(rect.height);
-        center = {rect.x + w * .5f, rect.y + h * .5f};
+        checkGpu(cudaStreamSynchronize(stream));
     }
-    m.roiW   = w;
-    m.roiH   = h;
-    float sx = dst.width / w, sy = dst.height / h;
-    m.x0   = (dst.width - w * sx) * .5f;
-    m.y0   = (dst.height - h * sy) * .5f;
-    m.x1   = dst.width - m.x0;
-    m.y1   = dst.height - m.y0;
-    m.m[0] = 1 / sx;
-    m.m[4] = 1 / sy;
-    m.m[2] = center.x - .5f - .5f * dst.width * m.m[0];
-    m.m[5] = center.y - .5f - .5f * dst.height * m.m[4];
-    return m;
-}
+};
+
 } // namespace
 
 struct RoiPatchLibrary::Impl
 {
-    Log                                log;
-    int                                device = 0, w = 0, h = 0, d = 0, grid = 0, minBatch = 1, maxBatch = 1;
-    bool                               dynamic = false, packed = false;
-    int                                boundBatch = 0;
-    std::string                        input, cls, patch;
+    RoiPatchConfig config;
+    float          shape_weight{0.0f};
+    int            device{0};
+    bool           from_weights{false};
+    fs::path       source_path;
+    uint64_t       engine_fp{0};
+
+    PatchStream stream;
+    PatchBank   bank;
+    TrtLogger   trt_log;
+
+    // Model specs
+    int  d{0};
+    int  grid{0};
+    int  w{0};
+    int  h{0};
+    int  min_batch{1};
+    int  max_batch{1};
+    bool dynamic{false};
+    bool packed{false};
+    bool fp8_ready{false};
+
+    // Loaded weights & FP8 calibration state
+    bool                               has_dino_weights{false};
+    irt::model::internal::DinoV3Weights dino_weights;
+    std::vector<float>                 calibration_peaks;
+
+    // TensorRT runtime (Stretch / Letterbox)
     std::unique_ptr<IRuntime>          runtime;
     std::unique_ptr<ICudaEngine>       engine;
-    Buffer                             activation;
-    std::unique_ptr<IExecutionContext> ctx;
+    std::unique_ptr<IExecutionContext> first_context;
+    std::string                        input_name, cls_name, patch_name;
+    int                                full_batch_profile{-1};
+    PatchDeviceBuffer                  activation;
+    std::map<std::string, PatchDeviceBuffer> bindings, float_casts;
+    std::map<int, std::unique_ptr<FrozenBatch>> frozen;
 
-    struct Frozen
-    {
-        std::unique_ptr<IExecutionContext> ctx;
-        cudaGraphExec_t                    graph = nullptr;
+    // Native local Crop encoders
+    std::unique_ptr<HalfEncoder, decltype(&destroyHalfEncoder)> half_encoder{nullptr, destroyHalfEncoder};
+    std::unique_ptr<Fp8LocalEncoder>                            fp8_local;
 
-        ~Frozen()
-        {
-            if (graph)
-                cudaGraphExecDestroy(graph);
-        }
-    };
-
-    std::map<int, std::unique_ptr<Frozen>> frozen;
-    Stream                                 stream;
-    uint64_t                               engineHash{};
-    cublasHandle_t                         blas{};
-    Buffer                                 finalHits, tileRows;
-    model::PinnedHostBuffer download;
-    size_t                                 capacity = 0;
-    std::vector<int64_t>                   ids;
-    std::set<int64_t>                      known;
-    Buffer                                 bankCls, bankPatch, bankValid, scores, best, indices, pairs;
-    Vectors                                bank;
-    model::PinnedHostBuffer upload;
-    irt::PreprocessBackend                 preprocess_backend{irt::PreprocessBackend::CUDA};
-    std::vector<float>                     host_pixels, host_weights;
-    Buffer                                 src, weights, coarse, quant, valid;
-    std::map<std::string, Buffer>          bindings, floats;
+    // Reusable staging & batch scratch buffers (all GPU/pinned allocations inside PatchBuffers owners)
+    PatchPinnedBuffer upload, segment_upload, area_upload, crop_host_upload;
+    PatchDeviceBuffer src_dev, tiles_dev, area_dev, mask_weights_dev, acc_dev;
+    PatchDeviceBuffer crop_px_dev, emb_dev, a_dev, b_dev, ws_dev, seg_dev, out_cls_dev, out_patch_dev;
+    PatchDeviceBuffer coarse_dev, quant_dev, valid_dev;
+    std::vector<uint8_t>  host_pixels, host_area;
+    std::vector<float>    host_weights;
+    std::vector<Hit>      host_hits;
 
     ~Impl()
     {
-        releaseDeviceResources();
-    }
-
-    void releaseDeviceResources()
-    {
         cudaSetDevice(device);
         if (stream.s)
-        {
             cudaStreamSynchronize(stream.s);
-            cudaStreamDestroy(stream.s);
-            stream.s = nullptr;
-        }
-        if (blas)
-        {
-            cublasDestroy(blas);
-            blas = nullptr;
-        }
         frozen.clear();
-        ctx.reset();
+        first_context.reset();
         engine.reset();
         runtime.reset();
-        input.clear();
-        cls.clear();
-        patch.clear();
-        boundBatch = 0;
-        dynamic    = false;
-        packed     = false;
+        half_encoder.reset();
+        fp8_local.reset();
     }
 
-    static std::string sanitizeToken(const std::string &value)
+    void validateConfig(const fs::path &model_file, const RoiPatchConfig &cfg, int dev)
     {
-        std::string out;
-        out.reserve(value.size());
-        for (unsigned char ch : value)
+        if (!fs::is_regular_file(model_file))
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Model or weights file not found: %s",
+                            model_file.string().c_str());
+
+        if (cfg.method != RoiPatchMethod::Stretch && cfg.method != RoiPatchMethod::Letterbox
+            && cfg.method != RoiPatchMethod::Crop)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid RoiPatchMethod");
+
+        shape_weight = resolveShapeWeight(cfg);
+
+        if (cfg.max_batch < 1 || cfg.max_batch > 50)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "RoiPatchConfig::max_batch must be in [1, 50]");
+
+        if (cfg.max_calibration_samples < 1)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT,
+                            "RoiPatchConfig::max_calibration_samples must be >= 1");
+
+        if (cfg.preprocess_backend != PreprocessBackend::CPU && cfg.preprocess_backend != PreprocessBackend::CUDA)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "RoiPatchLibrary supports CPU or CUDA preprocess");
+
+        if (cfg.calibration_mode != RoiPatchCalibrationMode::Sampled
+            && cfg.calibration_mode != RoiPatchCalibrationMode::All)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid RoiPatchCalibrationMode");
+
+        from_weights = model::isModelWeightsFile(model_file);
+        if (!from_weights)
         {
-            if (std::isalnum(ch) || ch == '_' || ch == '-')
-                out.push_back(static_cast<char>(ch));
-            else
-                out.push_back('_');
-        }
-        return out;
-    }
-
-    static void validateWeightsConfig(const fs::path &weights, const RoiPatchConfig &config)
-    {
-        check(fs::is_regular_file(weights), LoadFailed, "Weights file not found: " + weights.string());
-        check(model::isSupportedModel(config.model_name), Param, "Unsupported model: " + config.model_name);
-        check(config.input_size > 0, Param, "RoiPatchConfig input_size must be positive");
-        check(config.max_batch >= 1 && config.max_batch <= 50, Param, "RoiPatchConfig max_batch must be in [1, 50]");
-    }
-
-    static fs::path cacheEnginePath(const fs::path &weights, const RoiPatchConfig &config)
-    {
-        const fs::path    dir  = config.cache_dir.empty() ? weights.parent_path() : config.cache_dir;
-        const std::string tail = ".roi_patch_" + sanitizeToken(config.model_name) + "_"
-                               + std::to_string(config.input_size) + "_" + model::modelPrecisionName(config.precision)
-                               + ".engine";
-        fs::path file = dir / weights.stem();
-        file += fs::path(tail);
-        return file;
-    }
-
-    static util::ManifestEntries cacheManifestEntries(const fs::path &weights, const RoiPatchConfig &config,
-                                                      int gpuId)
-    {
-        std::error_code ec;
-        const auto      file_size = fs::file_size(weights, ec);
-        const auto      mtime     = fs::last_write_time(weights, ec);
-        return {
-            {        "version",                                             "1"},
-            {           "kind",                              "roi_patch_engine"},
-            {     "model_name",                               config.model_name},
-            {    "source_file",         fs::absolute(weights).generic_string()},
-            {    "source_size",                         std::to_string(file_size)},
-            {   "source_mtime",      std::to_string(mtime.time_since_epoch().count())},
-            {     "input_size",                 std::to_string(config.input_size)},
-            {      "precision",        model::modelPrecisionName(config.precision)},
-            {      "max_batch",                  std::to_string(config.max_batch)},
-            {         "device",                           std::to_string(gpuId)},
-            {"feature_tensors",                           "cls,x_norm_patchtokens"},
-        };
-    }
-
-    static void buildCachedEngine(const fs::path &weights, const RoiPatchConfig &config, int gpuId,
-                                  const fs::path &cached_engine, const util::ManifestEntries &entries)
-    {
-        auto model_cfg = std::make_unique<model::IModelConfig>();
-        model_cfg->setInputShape({1, 3, config.input_size, config.input_size});
-        model_cfg->setFeatureOnly(true);
-        model_cfg->setFeatureTensorNames({"cls", "x_norm_patchtokens"});
-        model_cfg->setOutputTensorNames({"cls", "x_norm_patchtokens"});
-        model_cfg->setRuntime(model::ModelRuntime::parse("tensorrt:" + std::to_string(gpuId)));
-        model_cfg->setPrecision(config.precision);
-        model_cfg->setDynamicBatchRange(1, std::min(16, config.max_batch), config.max_batch);
-
-        auto model = model::CreateModel(config.model_name, std::move(model_cfg));
-        check(bool(model), Param, "Failed to create model for RoiPatchLibrary: " + config.model_name);
-        model->setLogLevel(model::LogLevel::Warning);
-        model->build(weights.string());
-        if (cached_engine.has_parent_path())
-            fs::create_directories(cached_engine.parent_path());
-        model->save(cached_engine.string());
-        util::writeJsonManifest(util::manifestPathForDataFile(cached_engine), entries);
-    }
-
-    void loadOrBuild(const fs::path &model_file, const RoiPatchConfig &config, int gpuId)
-    {
-        if (!model::isModelWeightsFile(model_file))
-        {
-            load(model_file, gpuId);
+            if (cfg.method == RoiPatchMethod::Crop)
+                throw Exception(Status::ERROR_INVALID_ARGUMENT,
+                                "RoiPatchMethod::Crop requires weights file (.wts/.safetensors/.pt/.pth)");
             return;
         }
-        validateWeightsConfig(model_file, config);
-        const fs::path cached_engine = cacheEnginePath(model_file, config);
-        const fs::path manifest_path = util::manifestPathForDataFile(cached_engine);
-        const auto     entries       = cacheManifestEntries(model_file, config, gpuId);
 
-        if (fs::is_regular_file(cached_engine) && fs::is_regular_file(manifest_path)
-            && util::manifestMatches(util::loadJsonManifest(manifest_path), entries))
+        if (cfg.method == RoiPatchMethod::Crop)
         {
-            try
-            {
-                load(cached_engine, gpuId);
-                return;
-            }
-            catch (const std::exception &)
-            {
-                releaseDeviceResources();
-            }
+            if (cfg.precision == model::ModelPrecision::FP32)
+                throw Exception(Status::ERROR_INVALID_ARGUMENT,
+                                "RoiPatchMethod::Crop supports FP16 or FP8 only (FP32 is unsupported)");
+            if (!model::internal::isDinoV3PatchBackbone(cfg.model_name))
+                throw Exception(Status::ERROR_NOT_IMPLEMENTED,
+                                "RoiPatchMethod::Crop requires dinov3_vits16 or dinov3_vitb16, got: %s",
+                                cfg.model_name.c_str());
         }
-        buildCachedEngine(model_file, config, gpuId, cached_engine, entries);
-        load(cached_engine, gpuId);
+        else
+        {
+            if (cfg.input_size <= 0 || cfg.input_size % 16 != 0)
+                throw Exception(Status::ERROR_INVALID_ARGUMENT,
+                                "RoiPatchConfig::input_size must be a positive multiple of 16, got %d",
+                                cfg.input_size);
+        }
+
+        if (cfg.precision == model::ModelPrecision::FP8)
+        {
+            if (!fp8FusedSupported())
+                throw Exception(Status::ERROR_NOT_IMPLEMENTED,
+                                "FP8 ROI inference requires CUDA >= 12.8 and CUTLASS SM89+ fused blocks");
+            if (!model::internal::isDinoV3PatchBackbone(cfg.model_name))
+                throw Exception(Status::ERROR_NOT_IMPLEMENTED,
+                                "FP8 ROI inference requires dinov3_vits16 or dinov3_vitb16, got: %s",
+                                cfg.model_name.c_str());
+            if (cfg.method != RoiPatchMethod::Crop)
+            {
+                const int patches = (cfg.input_size / 16) * (cfg.input_size / 16);
+                if (patches + 5 > 77)
+                    throw Exception(Status::ERROR_INVALID_ARGUMENT,
+                                    "FP8 fused square engine requires (input_size/16)^2 + 5 <= 77, got input_size=%d",
+                                    cfg.input_size);
+            }
+            checkGpu(cudaSetDevice(dev));
+            cudaDeviceProp prop{};
+            checkGpu(cudaGetDeviceProperties(&prop, dev));
+            if (prop.major * 10 + prop.minor < 89)
+                throw Exception(Status::ERROR_NOT_IMPLEMENTED, "FP8 ROI inference requires SM89+ GPU");
+        }
+        else if (cfg.precision != model::ModelPrecision::FP16 && cfg.precision != model::ModelPrecision::FP32)
+        {
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Unsupported RoiPatchConfig::precision");
+        }
+        else if (!model::internal::isDinoV3PatchBackbone(cfg.model_name)
+                 && !model::isSupportedModel(cfg.model_name))
+        {
+            throw Exception(Status::ERROR_NOT_IMPLEMENTED, "Unsupported ROI patch model: %s", cfg.model_name.c_str());
+        }
     }
 
-    void load(const fs::path &p, int gpuId)
+    void checkInputTensorContract(const std::string &name, const Dims &sh, DataType dt) const
     {
-        device    = gpuId;
-        int count = 0;
-        gpu(cudaGetDeviceCount(&count));
-        check(device >= 0 && device < count, Device, "无效 GPU 序号");
-        gpu(cudaSetDevice(device));
-        gpu(cudaStreamCreateWithFlags(&stream.s, cudaStreamNonBlocking));
-        auto blob  = read(p);
-        engineHash = fingerprint(blob);
-        check(cublasCreate(&blas) == CUBLAS_STATUS_SUCCESS && cublasSetStream(blas, stream.s) == CUBLAS_STATUS_SUCCESS,
-              Device, "Cannot initialize GPU similarity search");
-        runtime.reset(createInferRuntime(log));
-        check(bool(runtime), LoadFailed, "创建推理运行时失败");
-        engine.reset(runtime->deserializeCudaEngine(blob.data(), blob.size()));
-        check(bool(engine), LoadFailed,
-              "无法加载引擎；请使用与平台匹配的 TensorRT 引擎，或选择原始 ONNX 重新构建。" + log.error);
-        ctx.reset(engine->createExecutionContext(ExecutionContextAllocationStrategy::kUSER_MANAGED));
-        if (ctx)
+        if (config.precision == model::ModelPrecision::FP8 || (!from_weights && dt == DataType::kFP8))
         {
-            size_t bytes = engine->getDeviceMemorySizeV2();
-            ctx->setDeviceMemoryV2(activation.need(bytes), bytes);
-            ctx->setNvtxVerbosity(ProfilingVerbosity::kNONE);
+            const int side = from_weights ? config.input_size : int(std::sqrt(double(sh.d[1]))) * 16;
+            const int expected_p = (side / 16) * (side / 16);
+            if (name != "roi_p16" || dt != DataType::kFP8 || sh.nbDims != 3 || sh.d[1] != expected_p
+                || sh.d[2] != 768)
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected FP8 packed engine input roi_p16");
         }
-        check(bool(ctx), LoadFailed, "创建推理上下文失败");
+        else if (name == "roi_halfpatch")
+        {
+            if (dt != DataType::kHALF || sh.nbDims != 3 || sh.d[1] <= 0 || sh.d[2] != 768)
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid roi_halfpatch tensor contract");
+        }
+        else
+        {
+            if (sh.nbDims != 4 || sh.d[1] != 3 || sh.d[2] != sh.d[3] || sh.d[2] <= 0 || sh.d[2] % 16 != 0)
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected square NCHW patch input divisible by 16");
+        }
+    }
+
+    void deserializeSquareEngine(const std::vector<char> &blob)
+    {
+        frozen.clear();
+        first_context.reset();
+        engine.reset();
+        runtime.reset();
+        bindings.clear();
+        float_casts.clear();
+        input_name.clear();
+        cls_name.clear();
+        patch_name.clear();
+        full_batch_profile = -1;
+
+        runtime.reset(createInferRuntime(trt_log));
+        if (!runtime)
+            throw Exception(Status::ERROR_DEVICE, "Failed to create TensorRT runtime");
+        if (fp8FusedSupported())
+            registerFp8Blocks(runtime->getPluginRegistry());
+
+        engine.reset(runtime->deserializeCudaEngine(blob.data(), blob.size()));
+        if (!engine)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to deserialize TensorRT engine: %s",
+                            trt_log.error.c_str());
+
+        const size_t act_bytes = engine->getDeviceMemorySizeV2();
+        activation.need(act_bytes);
+        std::unique_ptr<IExecutionContext> probe(
+            engine->createExecutionContext(ExecutionContextAllocationStrategy::kUSER_MANAGED));
+        if (!probe)
+            throw Exception(Status::ERROR_DEVICE, "Failed to create TensorRT execution context");
+
+        min_batch = 1;
+        max_batch = 1;
+        dynamic   = false;
+        packed    = false;
+
         for (int i = 0; i < engine->getNbIOTensors(); ++i)
         {
-            std::string n  = engine->getIOTensorName(i);
-            auto        sh = engine->getTensorShape(n.c_str());
+            const std::string n  = engine->getIOTensorName(i);
+            const Dims        sh = engine->getTensorShape(n.c_str());
             if (engine->getTensorIOMode(n.c_str()) == nvinfer1::TensorIOMode::kINPUT)
             {
-                const int tiles = sh.nbDims == 3 && sh.d[1] > 0 ? int(std::sqrt(double(sh.d[1]))) : 0;
-                packed          = n == "roi_p16" && tiles > 0 && tiles * tiles == sh.d[1] && sh.d[2] == 768;
-                check(input.empty() && (packed || (sh.nbDims == 4 && sh.d[1] == 3 && sh.d[2] > 0 && sh.d[3] > 0)),
-                      Unsupported, "仅支持静态空间尺寸的 NCHW RGB 输入");
-                check(!packed || engine->getTensorDataType(n.c_str()) == DataType::kFP8, Unsupported,
-                      "Packed input must be E4M3");
-                input     = n;
-                h         = packed ? tiles * 16 : int(sh.d[2]);
-                w         = packed ? tiles * 16 : int(sh.d[3]);
-                dynamic   = sh.d[0] < 0;
-                auto prof = [&](OptProfileSelector sel)
+                if (!input_name.empty())
+                    throw Exception(Status::ERROR_INVALID_ARGUMENT, "Engine must have a single input");
+                const DataType dt = engine->getTensorDataType(n.c_str());
+                checkInputTensorContract(n, sh, dt);
+                packed          = (dt == DataType::kFP8) || (n == "roi_halfpatch");
+                const int tiles = packed ? int(std::sqrt(double(sh.d[1]))) : 0;
+                if (packed && tiles * tiles != sh.d[1])
+                    throw Exception(Status::ERROR_INVALID_ARGUMENT, "Packed input patches must form a square grid");
+                input_name = n;
+                h          = packed ? tiles * 16 : int(sh.d[2]);
+                w          = packed ? tiles * 16 : int(sh.d[3]);
+                dynamic    = sh.d[0] < 0;
+                auto prof  = [&](OptProfileSelector sel)
                 {
                     return dynamic ? int(engine->getProfileShape(n.c_str(), 0, sel).d[0]) : int(sh.d[0]);
                 };
-                minBatch = prof(OptProfileSelector::kMIN);
-                check(minBatch <= 50, Unsupported, "Engine minimum batch exceeds 50");
-                maxBatch = std::max(minBatch, std::min(50, prof(OptProfileSelector::kMAX)));
+                min_batch = prof(OptProfileSelector::kMIN);
+                max_batch = std::max(min_batch, std::min(config.max_batch, prof(OptProfileSelector::kMAX)));
             }
             else if (sh.nbDims == 3 && n.find("patch") != std::string::npos)
-                patch = n;
-            else if (sh.nbDims == 2 && (cls.empty() || n.find("cls") != std::string::npos))
-                cls = n;
+            {
+                patch_name = n;
+            }
+            else if (sh.nbDims == 2 && (cls_name.empty() || n.find("cls") != std::string::npos))
+            {
+                cls_name = n;
+            }
         }
-        check(!input.empty() && (!cls.empty() && !patch.empty()) && minBatch > 0, Unsupported, "未识别模型张量");
-        shape(minBatch);
-        if (!cls.empty())
-            d = int(ctx->getTensorShape(cls.c_str()).d[1]);
-        if (!patch.empty())
+
+        if (input_name.empty() || cls_name.empty() || patch_name.empty() || min_batch <= 0)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Unrecognized patch engine I/O tensors");
+
+        if (dynamic && config.method == RoiPatchMethod::Letterbox
+            && config.precision == model::ModelPrecision::FP16 && max_batch == 50 && !packed)
         {
-            auto sh = ctx->getTensorShape(patch.c_str());
-            grid    = int(std::sqrt(double(sh.d[1])));
-            check(grid > 0 && grid * grid == sh.d[1] && (!d || sh.d[2] == d), Unsupported,
-                  "Patch 网格或特征维度不匹配");
-            d = int(sh.d[2]);
+            for (int p = 1; p < engine->getNbOptimizationProfiles(); ++p)
+            {
+                const auto lo = engine->getProfileShape(input_name.c_str(), p, OptProfileSelector::kMIN);
+                const auto hi = engine->getProfileShape(input_name.c_str(), p, OptProfileSelector::kMAX);
+                if (lo.nbDims == 4 && hi.nbDims == 4 && lo.d[0] == 50 && hi.d[0] == 50 && lo.d[1] == 3
+                    && hi.d[1] == 3 && lo.d[2] == h && hi.d[2] == h && lo.d[3] == w && hi.d[3] == w)
+                {
+                    full_batch_profile = p;
+                    break;
+                }
+            }
         }
-        check(d > 0 && d <= 8192, Unsupported, "不支持的特征维度");
-    }
 
-    void shape(int b)
-    {
         if (dynamic)
-            check(ctx->setInputShape(input.c_str(),
-                                     packed ? Dims(Dims3{b, (h / 16) * (w / 16), 768}) : Dims(Dims4{b, 3, h, w})),
-                  Inference, "设置 batch 失败");
-    }
+        {
+            const Dims shape = packed ? Dims(Dims3{max_batch, (h / 16) * (w / 16), 768}) : Dims(Dims4{max_batch, 3, h, w});
+            if (!probe->setInputShape(input_name.c_str(), shape))
+                throw Exception(Status::ERROR_DEVICE, "Failed to bind max_batch shape on engine");
+        }
 
-    float *fp(const std::string &name)
-    {
-        if (name.empty())
-            return nullptr;
-        return static_cast<float *>(
-            (engine->getTensorDataType(name.c_str()) == DataType::kHALF ? floats : bindings)[name].data);
-    }
+        d          = int(probe->getTensorShape(cls_name.c_str()).d[1]);
+        const auto psh = probe->getTensorShape(patch_name.c_str());
+        grid       = int(std::sqrt(double(psh.d[1])));
+        if (d <= 0 || grid <= 0 || grid * grid != psh.d[1] || psh.d[2] != d)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid CLS / patch output dimensions");
 
-    void bind(int b)
-    {
-        if (boundBatch == b)
-            return;
-        shape(b);
         for (int i = 0; i < engine->getNbIOTensors(); ++i)
         {
-            std::string n   = engine->getIOTensorName(i);
-            auto        sh  = ctx->getTensorShape(n.c_str());
-            size_t      vol = 1;
+            const std::string n  = engine->getIOTensorName(i);
+            const Dims        sh = probe->getTensorShape(n.c_str());
+            size_t            vol = 1;
             for (int k = 0; k < sh.nbDims; ++k)
             {
-                check(sh.d[k] > 0, Unsupported, "模型张量形状未确定");
+                if (sh.d[k] <= 0)
+                    throw Exception(Status::ERROR_INVALID_ARGUMENT, "Unresolved engine tensor dim");
                 vol *= size_t(sh.d[k]);
             }
-            auto type = engine->getTensorDataType(n.c_str());
-            check((type == DataType::kHALF || type == DataType::kFLOAT
-                   || (packed && n == input && type == DataType::kFP8))
-                      && engine->getTensorFormat(n.c_str()) == TensorFormat::kLINEAR,
-                  Unsupported, "需要线性 FP16、FP32 或约定的 E4M3 打包输入");
-            check(ctx->setTensorAddress(n.c_str(), bindings[n].need(vol
-                                                                    * (type == DataType::kHALF  ? 2
-                                                                       : type == DataType::kFP8 ? 1
-                                                                                                : 4))),
-                  Inference, "绑定张量失败");
+            const DataType type = engine->getTensorDataType(n.c_str());
+            if (!((type == DataType::kHALF || type == DataType::kFLOAT
+                   || (packed && n == input_name && type == DataType::kFP8))
+                  && engine->getTensorFormat(n.c_str()) == TensorFormat::kLINEAR))
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Unsupported tensor type/format in engine");
+            const size_t elem = (type == DataType::kHALF) ? 2u : (type == DataType::kFP8 ? 1u : 4u);
+            bindings[n].need(vol * elem);
         }
-        boundBatch = b;
+
+        first_context = std::move(probe);
     }
 
-    // Each captured graph has its own immutable shape/context. All execute serially on this stream,
-    // so their activation arena and max-profile I/O bindings can safely be shared.
+    void loadOrBuild(const fs::path &model_file, const RoiPatchConfig &cfg, int dev)
+    {
+        config = cfg;
+        device = dev;
+        source_path = model_file;
+        checkGpu(cudaSetDevice(device));
+        validateConfig(model_file, cfg, dev);
+
+        if (!from_weights)
+        {
+            const auto blob = readBinaryFile(model_file);
+            deserializeSquareEngine(blob);
+            engine_fp = fingerprint(std::span<const char>(blob.data(), blob.size()));
+            fp8_ready = true;
+            bank.configure(device, d, config.precision == model::ModelPrecision::FP8, shape_weight > 0.0f);
+            return;
+        }
+
+        if (config.precision == model::ModelPrecision::FP8 || config.method == RoiPatchMethod::Crop
+            || (model::internal::isDinoV3PatchBackbone(config.model_name)
+                && config.precision == model::ModelPrecision::FP16))
+        {
+            dino_weights     = model::internal::loadDinoV3Weights(model_file, config.model_name);
+            has_dino_weights = true;
+            d                = dino_weights.embed_dim;
+        }
+
+        if (config.precision == model::ModelPrecision::FP8)
+        {
+            engine_fp = computeWeightsIdentity(model_file, config);
+            bank.configure(device, d, true, shape_weight > 0.0f);
+            if (config.method == RoiPatchMethod::Crop)
+            {
+                w         = 1;
+                h         = 1;
+                max_batch = config.max_batch;
+                fp8_ready = false;
+                return;
+            }
+            const auto eng_path = cachedEnginePath(model_file, config);
+            const auto man_path = util::manifestPathForDataFile(eng_path);
+            if (fs::is_regular_file(eng_path) && fs::is_regular_file(man_path))
+            {
+                const auto manifest = util::loadJsonManifest(man_path);
+                if (util::manifestMatches(manifest, buildEngineManifest(model_file, config)))
+                {
+                    auto it = manifest.find("calibration_peaks");
+                    std::vector<float> cached_peaks;
+                    if (it != manifest.end() && parsePeaksHex(it->second, cached_peaks))
+                    {
+                        const auto blob = readBinaryFile(eng_path);
+                        deserializeSquareEngine(blob);
+                        calibration_peaks = std::move(cached_peaks);
+                        fp8_ready         = true;
+                        return;
+                    }
+                }
+            }
+            w         = config.input_size;
+            h         = config.input_size;
+            max_batch = config.max_batch;
+            fp8_ready = false;
+            return;
+        }
+
+        if (config.method == RoiPatchMethod::Crop)
+        {
+            w            = 1;
+            h            = 1;
+            max_batch    = config.max_batch;
+            packed       = false;
+            engine_fp    = computeWeightsIdentity(model_file, config);
+            half_encoder.reset(createHalfEncoder(d, stream.s, packHalfEncoderWeights(dino_weights, 0)));
+            fp8_ready    = true;
+            bank.configure(device, d, false, shape_weight > 0.0f);
+            return;
+        }
+
+        // Stretch / Letterbox with FP16 or FP32
+        const auto        eng_path = cachedEnginePath(model_file, config);
+        const auto        man_path = util::manifestPathForDataFile(eng_path);
+        const auto        expected = buildEngineManifest(model_file, config);
+        std::vector<char> blob;
+        bool              hit = false;
+        if (fs::is_regular_file(eng_path) && fs::is_regular_file(man_path))
+        {
+            const auto manifest = util::loadJsonManifest(man_path);
+            if (util::manifestMatches(manifest, expected))
+            {
+                blob = readBinaryFile(eng_path);
+                hit  = true;
+            }
+        }
+        if (!hit)
+        {
+            blob = has_dino_weights
+                     ? buildFp16PackedEngine(dino_weights, config.input_size, config.max_batch, device)
+                     : buildStandardEngine(model_file, config, device);
+            writeBinaryFileAtomic(eng_path, blob);
+            util::writeJsonManifest(man_path, expected);
+        }
+        deserializeSquareEngine(blob);
+        engine_fp = fingerprint(std::span<const char>(blob.data(), blob.size()));
+        fp8_ready = true;
+        bank.configure(device, d, false, shape_weight > 0.0f);
+    }
+
+    void materializeFp8FromPeaks(const std::vector<float> &peaks)
+    {
+        if (peaks.size() != 48)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "FP8 calibration requires 48 peak floats");
+        if (!has_dino_weights)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Loaded DINOv3 weights required to materialize FP8 engine");
+
+        Fp8CalibrationData cal{};
+        std::copy_n(peaks.data(), 48, cal.peaks.data());
+
+        if (config.method == RoiPatchMethod::Crop)
+        {
+            auto enc = std::make_unique<Fp8LocalEncoder>();
+            enc->load(packFp8LocalWeights(dino_weights, cal), stream.s);
+            fp8_local         = std::move(enc);
+            calibration_peaks = peaks;
+            fp8_ready         = true;
+            return;
+        }
+
+        const auto        eng_path  = cachedEnginePath(source_path, config);
+        const auto        man_path  = util::manifestPathForDataFile(eng_path);
+        const std::string peaks_hex = serializePeaksHex(peaks);
+        const auto        expected  = buildEngineManifest(source_path, config, peaks_hex);
+        std::vector<char> blob;
+        bool              hit = false;
+        if (fs::is_regular_file(eng_path) && fs::is_regular_file(man_path))
+        {
+            const auto manifest = util::loadJsonManifest(man_path);
+            if (util::manifestMatches(manifest, expected))
+            {
+                blob = readBinaryFile(eng_path);
+                hit  = true;
+            }
+        }
+        if (!hit)
+        {
+            blob = buildFp8FusedEngine(dino_weights, cal, config.input_size, config.max_batch, device);
+            writeBinaryFileAtomic(eng_path, blob);
+            util::writeJsonManifest(man_path, expected);
+        }
+        deserializeSquareEngine(blob);
+        calibration_peaks = peaks;
+        fp8_ready         = true;
+    }
+
+    void calibrate(const std::vector<RoiPatchCalibrationFrame> &frames)
+    {
+        if (config.precision != model::ModelPrecision::FP8 || fp8_ready)
+            return;
+        if (!has_dino_weights)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "FP8 calibration requires weights file initialization");
+
+        struct CalEntry
+        {
+            size_t frame_idx;
+            Meta   meta;
+        };
+        struct FrameData
+        {
+            std::vector<Meta>    metas;
+            std::vector<uint8_t> masks;
+        };
+
+        std::vector<FrameData> frame_data(frames.size());
+        std::vector<CalEntry>  all;
+        const cv::Size         dst_sz = (config.method == RoiPatchMethod::Crop)
+                                            ? cv::Size{1, 1}
+                                            : cv::Size{config.input_size, config.input_size};
+        for (size_t fi = 0; fi < frames.size(); ++fi)
+        {
+            validateImageMat(frames[fi].image);
+            for (const auto &item : frames[fi].items)
+            {
+                Meta m{};
+                if (buildGeometry(item, frames[fi].image.size(), dst_sz, m, frame_data[fi].masks))
+                {
+                    if (config.method == RoiPatchMethod::Letterbox)
+                        applyLetterbox(m, config.input_size);
+                    all.push_back({fi, m});
+                }
+            }
+        }
+
+        if (all.empty())
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "FP8 calibration requires at least one valid ROI");
+
+        std::vector<CalEntry> selected;
+        if (config.calibration_mode == RoiPatchCalibrationMode::Sampled
+            && all.size() > size_t(config.max_calibration_samples))
+        {
+            const size_t target = size_t(config.max_calibration_samples);
+            selected.reserve(target);
+            for (size_t i = 0; i < target; ++i)
+                selected.push_back(all[(i * all.size()) / target]);
+        }
+        else
+        {
+            selected = std::move(all);
+        }
+
+        checkGpu(cudaSetDevice(device));
+        const int fixed_grid = (config.method == RoiPatchMethod::Crop) ? 0 : (config.input_size / 16);
+        std::unique_ptr<HalfEncoder, decltype(&destroyHalfEncoder)> probe_enc(
+            createHalfEncoder(d, stream.s, packHalfEncoderWeights(dino_weights, fixed_grid)), destroyHalfEncoder);
+
+        PatchDeviceBuffer peaks_dev;
+        auto             *d_peaks = peaks_dev.as<float>(48);
+        checkGpu(cudaMemsetAsync(d_peaks, 0, 48 * sizeof(float), stream.s));
+
+        // Regroup selected ROIs per frame to reuse source uploads.
+        std::vector<std::vector<Meta>> per_frame_metas(frames.size());
+        for (const auto &e : selected) per_frame_metas[e.frame_idx].push_back(e.meta);
+
+        StreamSyncGuard sync{stream.s};
+        for (size_t fi = 0; fi < frames.size(); ++fi)
+        {
+            auto &ms = per_frame_metas[fi];
+            if (ms.empty())
+                continue;
+            const auto &im    = frames[fi].image;
+            const auto &polys = frame_data[fi].masks;
+            const size_t mb   = ms.size() * sizeof(Meta);
+            const size_t off  = mb + polys.size();
+            auto        *dev  = stageFrame(im, ms, polys, dst_sz.width, dst_sz.height, upload, src_dev, stream.s);
+            auto        *dm   = reinterpret_cast<Meta *>(dev);
+            auto        *mask_ptr = polys.empty() ? nullptr : (dev + mb);
+            auto        *px_src   = dev + off;
+            const int    pitch    = im.cols * im.channels();
+
+            if (config.method != RoiPatchMethod::Crop)
+            {
+                const int np        = fixed_grid * fixed_grid;
+                const int seq       = np + 5;
+                const int chunk_cap = std::max(1, 4096 / seq);
+                for (size_t start = 0; start < ms.size(); start += size_t(chunk_cap))
+                {
+                    const int n = int(std::min(size_t(chunk_cap), ms.size() - start));
+                    std::vector<int2> host_segs(size_t(n), int2{});
+                    for (int j = 0; j < n; ++j) host_segs[size_t(j)] = make_int2(j * seq, seq);
+                    auto *d_seg = seg_dev.as<int2>(size_t(n));
+                    checkGpu(cudaMemcpyAsync(d_seg, host_segs.data(), size_t(n) * sizeof(int2), cudaMemcpyHostToDevice,
+                                             stream.s));
+                    auto *d_px = crop_px_dev.need(size_t(n) * np * 768 * 2);
+                    cropDirect(px_src, im.cols, im.rows, pitch, im.channels(), dm + start, mask_ptr, n,
+                               config.input_size, config.input_size, d_px, 1, true, fixed_grid, nullptr,
+                               config.method == RoiPatchMethod::Letterbox, stream.s);
+                    auto *d_emb = emb_dev.need(size_t(n) * np * d * 2);
+                    const int n32 = seq <= 32 ? n : 0;
+                    const int n64 = (seq > 32 && seq <= 64) ? n : 0;
+                    measureHalfPeaks(probe_enc.get(), n * seq, n, n * np, n32, n64, d_seg, d_px, d_emb, d_peaks, true);
+                    checkGpu(cudaStreamSynchronize(stream.s));
+                }
+            }
+            else
+            {
+                std::map<int, std::vector<CropTile>> buckets;
+                for (int j = 0; j < int(ms.size()); ++j)
+                {
+                    const auto layout = computeTileLayout(ms[size_t(j)]);
+                    for (int k = 0; k < layout.parts; ++k) buckets[layout.width].push_back({j, k, layout.parts});
+                }
+                std::vector<CropTile> list;
+                std::vector<int>      widths;
+                for (const auto &grp : buckets)
+                {
+                    list.insert(list.end(), grp.second.begin(), grp.second.end());
+                    widths.insert(widths.end(), grp.second.size(), grp.first);
+                }
+                auto *d_tiles = tiles_dev.as<CropTile>(list.size());
+                checkGpu(cudaMemcpyAsync(d_tiles, list.data(), list.size() * sizeof(CropTile), cudaMemcpyHostToDevice,
+                                         stream.s));
+                auto *host_segs = reinterpret_cast<int2 *>(segment_upload.reserve(list.size() * sizeof(int2)));
+                int   row       = 0;
+                for (size_t idx = 0; idx < list.size(); ++idx)
+                {
+                    const int seq = 3 * widths[idx] / 16 + 5;
+                    if (row + seq > 4096)
+                        row = 0;
+                    host_segs[idx] = make_int2(row, seq);
+                    row += seq;
+                }
+                auto *d_segs = seg_dev.as<int2>(list.size());
+                checkGpu(cudaMemcpyAsync(d_segs, host_segs, list.size() * sizeof(int2), cudaMemcpyHostToDevice, stream.s));
+                for (size_t first = 0; first < list.size();)
+                {
+                    size_t end = first;
+                    int    rows = 0, patches = 0, n32 = 0, n64 = 0;
+                    while (end < list.size())
+                    {
+                        const int np  = widths[end] / 16 * 3;
+                        const int seq = np + 5;
+                        if (rows + seq > 4096)
+                            break;
+                        rows += seq;
+                        patches += np;
+                        n32 += seq <= 32 ? 1 : 0;
+                        n64 += (seq > 32 && seq <= 64) ? 1 : 0;
+                        ++end;
+                    }
+                    auto *d_px = crop_px_dev.need(size_t(patches) * 768 * 2);
+                    auto *d_mw = mask_weights_dev.as<float>(size_t(patches));
+                    int   pi   = 0;
+                    for (size_t j = first; j < end;)
+                    {
+                        size_t k = j + 1;
+                        while (k < end && widths[k] == widths[j]) ++k;
+                        localInput(px_src, im.cols, im.rows, pitch, im.channels(), dm, mask_ptr, d_tiles + j, int(k - j),
+                                   widths[j], static_cast<char *>(d_px) + size_t(pi) * 768 * 2, false, d_mw + pi,
+                                   stream.s);
+                        pi += int(k - j) * widths[j] / 16 * 3;
+                        j = k;
+                    }
+                    auto *d_emb = emb_dev.need(size_t(patches) * d * 2);
+                    measureHalfPeaks(probe_enc.get(), rows, int(end - first), patches, n32, n64, d_segs + first, d_px,
+                                     d_emb, d_peaks, false);
+                    first = end;
+                }
+                checkGpu(cudaStreamSynchronize(stream.s));
+            }
+        }
+        std::vector<float> host_peaks(48, 0.0f);
+        checkGpu(cudaMemcpyAsync(host_peaks.data(), d_peaks, 48 * sizeof(float), cudaMemcpyDeviceToHost, stream.s));
+        checkGpu(cudaStreamSynchronize(stream.s));
+        sync.done = true;
+
+        materializeFp8FromPeaks(host_peaks);
+    }
+
+    float *fpOutput(const std::string &name)
+    {
+        return static_cast<float *>(
+            (engine->getTensorDataType(name.c_str()) == DataType::kHALF ? float_casts : bindings)[name].data());
+    }
+
+    void castOutputToFloat(const std::string &name, size_t count)
+    {
+        if (engine->getTensorDataType(name.c_str()) == DataType::kHALF)
+            halfToFloat(bindings[name].data(), float_casts[name].as<float>(count), count, stream.s);
+    }
+
     void inferFrozen(int b)
     {
-        auto &slot = frozen[b];
-        if (slot)
+        auto it = frozen.find(b);
+        if (it != frozen.end())
         {
-            if (slot->graph)
-                gpu(cudaGraphLaunch(slot->graph, stream.s));
-            else
-                check(slot->ctx->enqueueV3(stream.s), Inference, log.error);
+            const cudaError_t err = cudaGraphLaunch(it->second->graph, stream.s);
+            if (err != cudaSuccess)
+            {
+                cudaStreamSynchronize(stream.s);
+                frozen.erase(it);
+                checkGpu(err);
+            }
             return;
         }
-        auto next = std::make_unique<Frozen>();
-        next->ctx.reset(engine->createExecutionContext(ExecutionContextAllocationStrategy::kUSER_MANAGED));
-        check(bool(next->ctx), Inference, "创建固定批量上下文失败");
+
+        auto next = std::make_unique<FrozenBatch>();
+        next->ctx = std::move(first_context);
+        if (!next->ctx)
+            next->ctx.reset(engine->createExecutionContext(ExecutionContextAllocationStrategy::kUSER_MANAGED));
+        if (!next->ctx)
+            throw Exception(Status::ERROR_DEVICE, "Failed to create TensorRT execution context");
+
         auto &cx = *next->ctx;
-        cx.setDeviceMemoryV2(activation.data, activation.cap);
+        if (b == 50 && full_batch_profile >= 0)
+        {
+            if (!cx.setOptimizationProfileAsync(full_batch_profile, stream.s))
+                throw Exception(Status::ERROR_DEVICE, "Failed setting full-batch Letterbox profile");
+        }
+        cx.setDeviceMemoryV2(activation.data(), activation.capacity());
         cx.setNvtxVerbosity(ProfilingVerbosity::kNONE);
         if (dynamic)
-            check(cx.setInputShape(input.c_str(),
-                                   packed ? Dims(Dims3{b, (h / 16) * (w / 16), 768}) : Dims(Dims4{b, 3, h, w})),
-                  Inference, "设置查询批量失败");
-        for (auto &kv : bindings)
-            check(cx.setTensorAddress(kv.first.c_str(), kv.second.data), Inference, "绑定查询缓冲失败");
-        check(cx.enqueueV3(stream.s), Inference, "TensorRT 推理失败: " + log.error);
-        if (cudaStreamBeginCapture(stream.s, cudaStreamCaptureModeThreadLocal) == cudaSuccess)
         {
-            cudaGraph_t graph = nullptr;
-            bool        ok    = cx.enqueueV3(stream.s);
-            auto        end   = cudaStreamEndCapture(stream.s, &graph);
-            if (ok && end == cudaSuccess && graph)
-                cudaGraphInstantiate(&next->graph, graph, nullptr, nullptr, 0);
-            if (graph)
-                cudaGraphDestroy(graph);
+            const Dims shape = packed ? Dims(Dims3{b, (h / 16) * (w / 16), 768}) : Dims(Dims4{b, 3, h, w});
+            if (!cx.setInputShape(input_name.c_str(), shape))
+                throw Exception(Status::ERROR_DEVICE, "Failed to set dynamic batch shape");
         }
-        cudaGetLastError();
-        slot = std::move(next);
+        for (const auto &kv : bindings)
+        {
+            if (!cx.setTensorAddress(kv.first.c_str(), kv.second.data()))
+                throw Exception(Status::ERROR_DEVICE, "Failed to bind TensorRT I/O address");
+        }
+        if (!cx.enqueueV3(stream.s))
+            throw Exception(Status::ERROR_DEVICE, "TensorRT enqueueV3 failed: %s", trt_log.error.c_str());
+
+        const cudaError_t begin = cudaStreamBeginCapture(stream.s, cudaStreamCaptureModeThreadLocal);
+        cudaGraph_t       graph = nullptr;
+        if (begin != cudaSuccess)
+        {
+            cudaStreamSynchronize(stream.s);
+            checkGpu(begin);
+        }
+        const bool        ok   = cx.enqueueV3(stream.s);
+        const cudaError_t end  = cudaStreamEndCapture(stream.s, &graph);
+        const cudaError_t inst = (ok && end == cudaSuccess && graph)
+                                   ? cudaGraphInstantiate(&next->graph, graph, nullptr, nullptr, 0)
+                                   : cudaErrorInvalidValue;
+        if (graph)
+            cudaGraphDestroy(graph);
+        if (!ok || end != cudaSuccess || inst != cudaSuccess)
+        {
+            cudaStreamSynchronize(stream.s);
+            if (!ok)
+                throw Exception(Status::ERROR_DEVICE, "TensorRT CUDA Graph capture failed: %s", trt_log.error.c_str());
+            checkGpu(end);
+            checkGpu(inst);
+        }
+        frozen.emplace(b, std::move(next));
     }
 
-    void cast(const std::string &n, size_t size, bool toHalf)
+    template<class ConsumeFn>
+    void runCropBatches(const cv::Mat &im, const std::vector<RoiFeatureItem> &items, ConsumeFn &&consume)
     {
-        if (!n.empty() && engine->getTensorDataType(n.c_str()) == DataType::kHALF)
-            gpu(model::convertHalf(bindings[n].data, floats[n].as<float>(size), size, toHalf, stream.s));
-    }
+        const bool is_fp8    = (config.precision == model::ModelPrecision::FP8);
+        const bool has_area  = shape_weight > 0.0f;
+        const int  stride    = bank.stride();
+        const size_t elem    = is_fp8 ? 1u : 2u;
 
-    using Consume = std::function<void(Vectors, size_t, int, cudaStream_t)>;
-
-    void batches(const cv::Mat &im, const std::vector<RoiFeatureItem> &items, const Consume &consume)
-    {
-        gpu(cudaSetDevice(device));
-        if (items.empty())
+        std::vector<Meta>    ms;
+        std::vector<uint8_t> masks;
+        ms.reserve(items.size());
+        for (const auto &item : items)
+        {
+            Meta m{};
+            buildGeometry(item, im.size(), {1, 1}, m, masks);
+            ms.push_back(m);
+        }
+        if (ms.empty())
             return;
-        check(!im.empty() && im.depth() == CV_8U && (im.channels() == 1 || im.channels() == 3 || im.channels() == 4),
-              Param, "Expected 8-bit ROI image");
-        std::vector<Meta>    descriptors;
-        std::vector<uint8_t> mask;
-        descriptors.reserve(items.size());
-        for (auto &item : items) descriptors.push_back(geometry(item, im.size(), {w, h}, mask));
-        const size_t metaBytes = descriptors.size() * sizeof(Meta), offset = metaBytes + mask.size(),
-                     pitch = size_t(im.cols) * im.channels(), bytes = offset + pitch * im.rows;
-        auto                 s = stream.s;
 
-        struct Fence
+        const size_t mb       = ms.size() * sizeof(Meta);
+        const size_t offset   = mb + masks.size();
+        const int    pitch    = (config.preprocess_backend == PreprocessBackend::CUDA) ? (im.cols * im.channels()) : 0;
+        uint8_t     *staged_dev = nullptr;
+        Meta        *dm_base    = nullptr;
+        uint8_t     *mask_dev   = nullptr;
+        uint8_t     *pix_dev    = nullptr;
+
+        StreamSyncGuard sync{stream.s};
+        if (config.preprocess_backend == PreprocessBackend::CUDA)
         {
-            cudaStream_t s;
-
-            bool pending = true;
-
-            ~Fence()
-            {
-                if (pending)
-                    cudaStreamSynchronize(s);
-            }
-        } fence{s};
-
-        uint8_t *base = nullptr;
-        if (preprocess_backend == irt::PreprocessBackend::CUDA)
-        {
-            upload.resize(bytes, TensorDataType::U8);
-            auto *host = static_cast<uint8_t *>(upload.data());
-            memcpy(host, descriptors.data(), metaBytes);
-            if (!mask.empty())
-                memcpy(host + metaBytes, mask.data(), mask.size());
-            if (im.isContinuous())
-                memcpy(host + offset, im.data, bytes - offset);
-            else
-                for (int y = 0; y < im.rows; ++y) memcpy(host + offset + y * pitch, im.ptr(y), pitch);
-            base = src.as<uint8_t>(bytes);
-            gpu(cudaMemcpyAsync(base, host, bytes, cudaMemcpyHostToDevice, s));
+            staged_dev = stageFrame(im, ms, masks, 1, 1, upload, src_dev, stream.s);
+            dm_base    = reinterpret_cast<Meta *>(staged_dev);
+            mask_dev   = masks.empty() ? nullptr : (staged_dev + mb);
+            pix_dev    = staged_dev + offset;
         }
-        const auto ty   = engine->getTensorDataType(input.c_str());
-        int        kind = ty == DataType::kHALF ? 1 : ty == DataType::kFP8 ? 2 : 0;
-        bind(maxBatch);
-        size_t plane = size_t(w) * h * 3 * (kind == 2 ? 1 : kind == 1 ? 2 : 4);
-        for (size_t start = 0; start < items.size();)
+        else
         {
-            int   n          = int(std::min<size_t>(maxBatch, items.size() - start));
-            int   b          = std::max(n, minBatch);
-            auto *in         = static_cast<uint8_t *>(bindings[input].data);
-            auto *weightsGpu = weights.as<float>(size_t(n) * grid * grid);
-            if (preprocess_backend == irt::PreprocessBackend::CPU)
-            {
-                if (start)
-                    gpu(cudaStreamSynchronize(s));
-                host_pixels.resize((n * plane + sizeof(float) - 1) / sizeof(float));
-                host_weights.resize(size_t(n) * grid * grid);
-                cropHost(im.data, im.cols, im.rows, im.step, im.channels(), descriptors.data() + start, mask.data(), n,
-                         w, h, host_pixels.data(), kind, packed, grid, host_weights.data());
-                gpu(cudaMemcpyAsync(in, host_pixels.data(), n * plane, cudaMemcpyHostToDevice, s));
-                gpu(cudaMemcpyAsync(weightsGpu, host_weights.data(), host_weights.size() * sizeof(float),
-                                    cudaMemcpyHostToDevice, s));
-            }
-            else
-                cropDirect(base + offset, im.cols, im.rows, int(pitch), im.channels(),
-                           reinterpret_cast<Meta *>(base) + start, base + metaBytes, n, w, h, in, kind, packed, grid,
-                           weightsGpu, s);
-            if (b > n)
-                gpu(cudaMemsetAsync(in + n * plane, 0, (b - n) * plane, s));
-            inferFrozen(b);
-            cast(cls, size_t(n) * d, false);
-            cast(patch, size_t(n) * grid * grid * d, false);
-            int     stride = bank.stride, cells = bank.cells;
-            size_t  row = size_t(stride) * 2;
-            Vectors out{coarse.need(n * row), quant.need(n * row * cells), valid.as<uint8_t>(size_t(n) * cells), stride,
-                        cells};
-            poolNative(fp(cls), fp(patch), weightsGpu, n, grid, d, 4, out, s);
-            gpu(cudaPeekAtLastError());
-            consume(out, start, n, s);
-            start += n;
+            dm_base = src_dev.as<Meta>(ms.size());
+            checkGpu(cudaMemcpyAsync(dm_base, ms.data(), mb, cudaMemcpyHostToDevice, stream.s));
         }
-        gpu(cudaStreamSynchronize(s));
-        fence.pending = false;
+
+        for (size_t first = 0; first < ms.size(); first += size_t(max_batch))
+        {
+            const int n = int(std::min(size_t(max_batch), ms.size() - first));
+            std::map<int, std::vector<CropTile>> buckets;
+            for (int j = 0; j < n; ++j)
+            {
+                const auto layout = computeTileLayout(ms[first + size_t(j)]);
+                for (int k = 0; k < layout.parts; ++k) buckets[layout.width].push_back({j, k, layout.parts});
+            }
+            std::vector<CropTile> list;
+            std::vector<int>      widths;
+            for (const auto &grp : buckets)
+            {
+                list.insert(list.end(), grp.second.begin(), grp.second.end());
+                widths.insert(widths.end(), grp.second.size(), grp.first);
+            }
+
+            auto *d_tiles = tiles_dev.as<CropTile>(list.size());
+            checkGpu(cudaMemcpyAsync(d_tiles, list.data(), list.size() * sizeof(CropTile), cudaMemcpyHostToDevice, stream.s));
+            auto *acc = acc_dev.as<float>(size_t(n) * 17 * d);
+            checkGpu(cudaMemsetAsync(acc, 0, size_t(n) * 17 * d * sizeof(float), stream.s));
+
+            uint8_t *area_ptr = nullptr;
+            if (has_area)
+            {
+                area_ptr = area_dev.as<uint8_t>(size_t(n) * 16);
+                if (config.preprocess_backend == PreprocessBackend::CUDA)
+                {
+                    shapeCoverage(dm_base + first, mask_dev, n, im.cols, im.rows, 1, 1, area_ptr, stream.s);
+                }
+                else
+                {
+                    host_area.resize(size_t(n) * 16);
+                    shapeCoverageHost(ms.data() + first, masks.data(), n, im.cols, im.rows, 1, 1, host_area.data());
+                    auto *staged_area = area_upload.reserve(host_area.size());
+                    std::memcpy(staged_area, host_area.data(), host_area.size());
+                    checkGpu(cudaMemcpyAsync(area_ptr, staged_area, host_area.size(), cudaMemcpyHostToDevice, stream.s));
+                }
+            }
+
+            auto *host_segs = reinterpret_cast<int2 *>(segment_upload.reserve(list.size() * sizeof(int2)));
+            int   row       = 0;
+            for (size_t idx = 0; idx < list.size(); ++idx)
+            {
+                const int seq = 3 * widths[idx] / 16 + 5;
+                if (row + seq > 4096)
+                    row = 0;
+                host_segs[idx] = make_int2(row, seq);
+                row += seq;
+            }
+            auto *d_segs = seg_dev.as<int2>(list.size());
+            checkGpu(cudaMemcpyAsync(d_segs, host_segs, list.size() * sizeof(int2), cudaMemcpyHostToDevice, stream.s));
+
+            for (size_t c_first = 0; c_first < list.size();)
+            {
+                size_t c_end = c_first;
+                int    rows = 0, patches = 0, n32 = 0, n64 = 0;
+                while (c_end < list.size())
+                {
+                    const int np  = widths[c_end] / 16 * 3;
+                    const int seq = np + 5;
+                    if (rows + seq > 4096)
+                        break;
+                    rows += seq;
+                    patches += np;
+                    n32 += seq <= 32 ? 1 : 0;
+                    n64 += (seq > 32 && seq <= 64) ? 1 : 0;
+                    ++c_end;
+                }
+                const int nt = int(c_end - c_first);
+                auto     *px = crop_px_dev.need(size_t(patches) * 768 * elem);
+                auto     *mw = mask_weights_dev.as<float>(size_t(patches));
+
+                if (config.preprocess_backend == PreprocessBackend::CPU)
+                {
+                    if (c_first > 0)
+                        checkGpu(cudaStreamSynchronize(stream.s));
+                    host_pixels.resize(size_t(patches) * 768 * elem);
+                    host_weights.resize(size_t(patches));
+                    int pi = 0;
+                    for (size_t j = c_first; j < c_end;)
+                    {
+                        size_t k = j + 1;
+                        while (k < c_end && widths[k] == widths[j]) ++k;
+                        localInputHost(im.data, im.cols, im.rows, im.step, im.channels(), ms.data() + first, masks.data(),
+                                       list.data() + j, int(k - j), widths[j],
+                                       host_pixels.data() + size_t(pi) * 768 * elem, is_fp8, host_weights.data() + pi);
+                        pi += int(k - j) * widths[j] / 16 * 3;
+                        j = k;
+                    }
+                    checkGpu(cudaMemcpyAsync(px, host_pixels.data(), host_pixels.size(), cudaMemcpyHostToDevice,
+                                             stream.s));
+                    checkGpu(cudaMemcpyAsync(mw, host_weights.data(), host_weights.size() * sizeof(float),
+                                             cudaMemcpyHostToDevice, stream.s));
+                }
+                else
+                {
+                    int pi = 0;
+                    for (size_t j = c_first; j < c_end;)
+                    {
+                        size_t k = j + 1;
+                        while (k < c_end && widths[k] == widths[j]) ++k;
+                        localInput(pix_dev, im.cols, im.rows, pitch, im.channels(), dm_base + first, mask_dev,
+                                   d_tiles + j, int(k - j), widths[j],
+                                   static_cast<char *>(px) + size_t(pi) * 768 * elem, is_fp8, mw + pi, stream.s);
+                        pi += int(k - j) * widths[j] / 16 * 3;
+                        j = k;
+                    }
+                }
+
+                auto *ep = emb_dev.need(size_t(patches) * d * 2);
+                auto *co = out_cls_dev.as<float>(size_t(nt) * d);
+                auto *po = out_patch_dev.as<float>(size_t(patches) * d);
+                if (is_fp8)
+                {
+                    const auto &le  = *fp8_local;
+                    const void *pp[] = {px, le.patch_w.data(), le.patch_b.data()};
+                    if (runFp8Patch(le.patch_scale, patches, d, pp, ep, stream.s))
+                        throw Exception(Status::ERROR_DEVICE, "Local FP8 patch projection failed");
+                    void *x  = a_dev.need(size_t(rows) * d * 2);
+                    void *y  = b_dev.need(size_t(rows) * d * 2);
+                    void *ws = ws_dev.need(fp8BlockScratchBytes(rows, d));
+                    tokensJoin(ep, le.special.data(), d_segs + c_first, nt, d, x, stream.s);
+                    for (int layer = 0; layer < 12; ++layer)
+                    {
+                        const void *in[] = {x, le.cos.data(), le.sin.data(), le.layer_w[size_t(layer)].data(),
+                                            le.layer_v[size_t(layer)].data()};
+                        if (runFp8LocalRows(le.params[size_t(layer)], nt, rows, d, in, y, ws, stream.s,
+                                            d_segs + c_first, n32, n64))
+                            throw Exception(Status::ERROR_DEVICE, "Local FP8 fused block failed");
+                        std::swap(x, y);
+                    }
+                    tokensSplit(x, d_segs + c_first, nt, d, static_cast<const float *>(le.norm.data()), le.eps, co, po,
+                                stream.s);
+                }
+                else
+                {
+                    encodeHalf(half_encoder.get(), rows, nt, patches, n32, n64, d_segs + c_first, px, ep, co, po);
+                }
+
+                const auto *dm_batch = dm_base + first;
+                int         pi       = 0;
+                for (size_t j = c_first; j < c_end;)
+                {
+                    size_t k = j + 1;
+                    while (k < c_end && widths[k] == widths[j]) ++k;
+                    localPool(co + (j - c_first) * d, po + size_t(pi) * d, mw + pi, dm_batch, d_tiles + j,
+                              int(k - j), widths[j], d, acc, stream.s);
+                    pi += int(k - j) * widths[j] / 16 * 3;
+                    j = k;
+                }
+                c_first = c_end;
+            }
+
+            const size_t row_bytes = size_t(stride) * elem;
+            Vectors      out{coarse_dev.need(size_t(n) * row_bytes),
+                        quant_dev.need(size_t(n) * 16u * row_bytes),
+                        valid_dev.as<uint8_t>(size_t(n) * 16u),
+                        stride,
+                        16,
+                        is_fp8,
+                        area_ptr};
+            localFinish(acc, n, d, out, stream.s);
+            checkGpu(cudaPeekAtLastError());
+            consume(out, first, n, stream.s);
+            checkGpu(cudaStreamSynchronize(stream.s));
+        }
+        sync.done = true;
     }
 
-    void replaceBank(size_t cap, const PatchIndex *index = nullptr)
+    template<class ConsumeFn>
+    void runSquareBatches(const cv::Mat &im, const std::vector<RoiFeatureItem> &items, ConsumeFn &&consume)
     {
-        gpu(cudaSetDevice(device));
-        int     stride = (d + 15) / 16 * 16;
-        size_t  n      = index ? index->ids.size() : ids.size();
-        Buffer  a, b, c;
-        Vectors next{a.need(cap * stride * 2), b.need(cap * stride * 32), c.as<uint8_t>(cap * 16), stride, 16};
-        if (n)
+        const bool is_fp8   = (config.precision == model::ModelPrecision::FP8);
+        const bool has_area = shape_weight > 0.0f;
+        const int  stride   = bank.stride();
+
+        std::vector<Meta>    ms;
+        std::vector<uint8_t> masks;
+        ms.reserve(items.size());
+        for (const auto &item : items)
         {
-            auto kind = index ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
-            gpu(cudaMemcpyAsync(next.cls, index ? static_cast<const void *>(index->cls.data()) : bank.cls,
-                                n * stride * 2, kind, stream.s));
-            gpu(cudaMemcpyAsync(next.patch, index ? static_cast<const void *>(index->patch.data()) : bank.patch,
-                                n * stride * 32, kind, stream.s));
-            gpu(cudaMemcpyAsync(next.valid, index ? static_cast<const void *>(index->valid.data()) : bank.valid, n * 16,
-                                kind, stream.s));
-            gpu(cudaStreamSynchronize(stream.s));
+            Meta m{};
+            buildGeometry(item, im.size(), {w, h}, m, masks);
+            if (config.method == RoiPatchMethod::Letterbox)
+                applyLetterbox(m, w);
+            ms.push_back(m);
         }
-        a.swap(bankCls);
-        b.swap(bankPatch);
-        c.swap(bankValid);
-        bank     = next;
-        capacity = cap;
+        if (ms.empty())
+            return;
+
+        const size_t mb     = ms.size() * sizeof(Meta);
+        const size_t offset = mb + masks.size();
+        const int    pitch  = im.cols * im.channels();
+        uint8_t     *staged_dev = nullptr;
+        Meta        *dm         = nullptr;
+        uint8_t     *mask_d     = nullptr;
+        uint8_t     *pix_d      = nullptr;
+
+        StreamSyncGuard sync{stream.s};
+        if (config.preprocess_backend == PreprocessBackend::CUDA)
+        {
+            staged_dev = stageFrame(im, ms, masks, w, h, upload, src_dev, stream.s);
+            dm         = reinterpret_cast<Meta *>(staged_dev);
+            mask_d     = masks.empty() ? nullptr : (staged_dev + mb);
+            pix_d      = staged_dev + offset;
+        }
+
+        const DataType ty   = engine->getTensorDataType(input_name.c_str());
+        const int      kind = (ty == DataType::kHALF) ? 1 : (ty == DataType::kFP8 ? 2 : 0);
+        const size_t   sz   = (kind == 2) ? 1u : (kind == 1 ? 2u : 4u);
+        const size_t   plane = size_t(w) * h * 3 * sz;
+        auto          *in   = static_cast<uint8_t *>(bindings[input_name].data());
+
+        for (size_t start = 0; start < ms.size();)
+        {
+            const int n = int(std::min<size_t>(max_batch, ms.size() - start));
+            int       bucket = (d == 384) ? 8 : 1;
+            while (bucket < std::max(n, min_batch)) bucket *= 2;
+            const int b = std::max(min_batch, std::min(max_batch, bucket));
+
+            auto    *weights_gpu = mask_weights_dev.as<float>(size_t(n) * grid * grid);
+            uint8_t *area_ptr    = has_area ? area_dev.as<uint8_t>(size_t(n) * 16) : nullptr;
+
+            if (config.preprocess_backend == PreprocessBackend::CPU)
+            {
+                if (start > 0)
+                    checkGpu(cudaStreamSynchronize(stream.s));
+                host_pixels.resize(size_t(n) * plane);
+                host_weights.resize(size_t(n) * grid * grid);
+                cropHost(im.data, im.cols, im.rows, im.step, im.channels(), ms.data() + start, masks.data(), n, w, h,
+                         host_pixels.data(), kind, packed, grid, host_weights.data(),
+                         config.method == RoiPatchMethod::Letterbox);
+                auto *staged_px = crop_host_upload.reserve(host_pixels.size());
+                std::memcpy(staged_px, host_pixels.data(), host_pixels.size());
+                checkGpu(cudaMemcpyAsync(in, staged_px, host_pixels.size(), cudaMemcpyHostToDevice, stream.s));
+                checkGpu(cudaMemcpyAsync(weights_gpu, host_weights.data(), host_weights.size() * sizeof(float),
+                                         cudaMemcpyHostToDevice, stream.s));
+                if (area_ptr)
+                {
+                    host_area.resize(size_t(n) * 16);
+                    shapeCoverageHost(ms.data() + start, masks.data(), n, im.cols, im.rows, w, h, host_area.data());
+                    auto *staged_area = area_upload.reserve(host_area.size());
+                    std::memcpy(staged_area, host_area.data(), host_area.size());
+                    checkGpu(cudaMemcpyAsync(area_ptr, staged_area, host_area.size(), cudaMemcpyHostToDevice, stream.s));
+                }
+            }
+            else
+            {
+                if (area_ptr)
+                    shapeCoverage(dm + start, mask_d, n, im.cols, im.rows, w, h, area_ptr, stream.s);
+                cropDirect(pix_d, im.cols, im.rows, pitch, im.channels(), dm + start, mask_d, n, w, h, in, kind, packed,
+                           grid, weights_gpu, config.method == RoiPatchMethod::Letterbox, stream.s);
+            }
+
+            if (b > n)
+                checkGpu(cudaMemsetAsync(in + size_t(n) * plane, 0, size_t(b - n) * plane, stream.s));
+
+            inferFrozen(b);
+            castOutputToFloat(cls_name, size_t(n) * d);
+            castOutputToFloat(patch_name, size_t(n) * grid * grid * d);
+
+            const size_t elem_bytes = is_fp8 ? 1u : 2u;
+            const size_t row_bytes  = size_t(stride) * elem_bytes;
+            Vectors      out{coarse_dev.need(size_t(n) * row_bytes),
+                        quant_dev.need(size_t(n) * 16u * row_bytes),
+                        valid_dev.as<uint8_t>(size_t(n) * 16u),
+                        stride,
+                        16,
+                        is_fp8,
+                        area_ptr};
+            poolNative(fpOutput(cls_name), fpOutput(patch_name), weights_gpu, n, grid, d, 4, out, stream.s);
+            checkGpu(cudaPeekAtLastError());
+            consume(out, start, n, stream.s);
+            start += size_t(n);
+        }
+        checkGpu(cudaStreamSynchronize(stream.s));
+        sync.done = true;
+    }
+
+    template<class ConsumeFn>
+    void extractBatches(const cv::Mat &im, const std::vector<RoiFeatureItem> &items, ConsumeFn &&consume)
+    {
+        validateImageMat(im);
+        if (config.precision == model::ModelPrecision::FP8 && !fp8_ready)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "FP8 model is not calibrated yet");
+        checkGpu(cudaSetDevice(device));
+        if (config.method == RoiPatchMethod::Crop)
+            runCropBatches(im, items, std::forward<ConsumeFn>(consume));
+        else
+            runSquareBatches(im, items, std::forward<ConsumeFn>(consume));
     }
 };
 
@@ -650,122 +1330,66 @@ RoiPatchLibrary::RoiPatchLibrary(const fs::path &model_file, int device)
 RoiPatchLibrary::RoiPatchLibrary(const fs::path &weights_file, RoiPatchConfig config, int device)
     : impl_(std::make_unique<Impl>())
 {
-    impl_->preprocess_backend = config.preprocess_backend;
     impl_->loadOrBuild(weights_file, config, device);
-}
-
-void RoiPatchLibrary::saveIndex(const fs::path &path) const
-{
-    auto &p = *impl_;
-    check(!p.ids.empty(), Param, "Empty ROI gallery");
-    gpu(cudaSetDevice(p.device));
-    PatchIndex i;
-    i.engine = p.engineHash;
-    i.stride = p.bank.stride;
-    i.resize(p.ids.size());
-    i.ids = p.ids;
-    gpu(cudaMemcpy(i.cls.data(), p.bank.cls, i.cls.size(), cudaMemcpyDeviceToHost));
-    gpu(cudaMemcpy(i.patch.data(), p.bank.patch, i.patch.size(), cudaMemcpyDeviceToHost));
-    gpu(cudaMemcpy(i.valid.data(), p.bank.valid, i.valid.size(), cudaMemcpyDeviceToHost));
-    i.save(path);
-}
-
-void RoiPatchLibrary::loadIndex(const fs::path &path)
-{
-    auto      &p = *impl_;
-    PatchIndex i;
-    i.engine = p.engineHash;
-    i.stride = (p.d + 15) / 16 * 16;
-    i.read(path);
-    std::set<int64_t> ids(i.ids.begin(), i.ids.end());
-    check(ids.size() == i.ids.size(), Param, "Duplicate index IDs");
-    p.replaceBank(i.ids.size(), &i);
-    p.ids.swap(i.ids);
-    p.known.swap(ids);
 }
 
 RoiPatchLibrary::~RoiPatchLibrary() = default;
 
+void RoiPatchLibrary::calibrate(const std::vector<RoiPatchCalibrationFrame> &frames)
+{
+    impl_->calibrate(frames);
+}
+
 void RoiPatchLibrary::append(const cv::Mat &image, const std::vector<RoiFeatureItem> &items)
 {
     auto &p = *impl_;
-    check(items.size() <= INT_MAX - p.ids.size(), Param, "Too many ROI rows");
+    validateImageMat(image);
     std::set<int64_t> incoming;
-    for (auto &item : items)
-        check(!p.known.contains(item.roi_id) && incoming.insert(item.roi_id).second, Param, "Duplicate ROI identity");
-    if (p.ids.size() + items.size() > p.capacity)
-        p.replaceBank(
-            std::max(p.ids.size() + items.size(), std::min<size_t>(INT_MAX, std::max<size_t>(64, p.capacity * 2))));
-    p.batches(image, items,
-              [&](Vectors src, size_t start, int n, cudaStream_t stream)
-              {
-                  auto   dst   = p.bank.at(int(p.ids.size() + start));
-                  size_t bytes = size_t(n) * src.stride * 2;
-                  gpu(cudaMemcpyAsync(dst.cls, src.cls, bytes, cudaMemcpyDeviceToDevice, stream));
-                  gpu(cudaMemcpyAsync(dst.patch, src.patch, bytes * src.cells, cudaMemcpyDeviceToDevice, stream));
-                  gpu(cudaMemcpyAsync(dst.valid, src.valid, size_t(n) * src.cells, cudaMemcpyDeviceToDevice, stream));
-              });
-    for (auto &item : items) p.ids.push_back(item.roi_id);
-    p.known.merge(incoming);
+    p.bank.validateAppendIds(items, incoming);
+    if (items.empty())
+        return;
+
+    if (p.config.precision == model::ModelPrecision::FP8 && !p.fp8_ready)
+        p.calibrate({{image, items}});
+
+    p.bank.reserveForAppend(items.size(), p.stream.s);
+    p.extractBatches(image, items,
+                     [&](Vectors src, size_t start, int n, cudaStream_t s)
+                     { p.bank.appendSlice(src, start, n, s); });
+    p.bank.commitAppendIds(items, incoming, p.stream.s);
 }
 
 std::vector<std::vector<RoiPatchHit>> RoiPatchLibrary::search(const cv::Mat                     &image,
                                                               const std::vector<RoiFeatureItem> &queries, int top_k)
 {
-    auto &p    = *impl_;
-    int   rows = int(p.ids.size());
-    check(rows > 0 && top_k > 0 && top_k <= 50, Param, "Empty gallery or invalid top_k");
-    int                                   k = std::min(rows, std::max(5, top_k));
+    auto     &p    = *impl_;
+    const int rows = int(p.bank.size());
+    if (rows <= 0 || top_k <= 0 || top_k > 50)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Empty gallery or invalid top_k");
+    const int take  = std::min(rows, top_k);
+    const size_t total = checkedSizeMul(queries.size(), size_t(take), "Search hits");
+    p.host_hits.resize(total);
+
     std::vector<std::vector<RoiPatchHit>> result(queries.size());
-    int                                   take = std::min(k, top_k);
-    size_t                                count = checkedSizeMul(queries.size(), size_t(take), "Search hits");
-    p.download.resize(checkedSizeMul(count, sizeof(Hit), "Search hit bytes"), TensorDataType::U8);
-    auto *host = static_cast<Hit *>(p.download.data());
-    p.batches(image, queries,
-              [&](Vectors query, size_t start, int n, cudaStream_t stream)
-              {
-                  auto *scores = p.scores.as<float>(size_t(n) * std::min(rows, 4096));
-                  auto *best   = p.best.as<float>(size_t(n) * k);
-                  auto *ids    = p.indices.as<int>(size_t(n) * k);
-                  auto *pairs  = p.pairs.as<Hit>(size_t(n) * k);
-                  for (int off = 0; off < rows;)
-                  {
-                      int  m    = std::min(4096, rows - off);
-                      auto tile = p.bank.at(off);
-                      // cuBLAS can choose a different reduction for a short tail. Use the same GEMM shape
-                      // for every tile so identical rows on opposite sides of the boundary stay tied.
-                      int  ld = std::min(rows, 4096);
-                      if (m < ld)
-                      {
-                          auto rowBytes = size_t(tile.stride) * 2;
-                          auto data     = p.tileRows.as<uint8_t>(ld * rowBytes);
-                          gpu(cudaMemcpyAsync(data, tile.cls, m * rowBytes, cudaMemcpyDeviceToDevice, stream));
-                          gpu(cudaMemsetAsync(data + m * rowBytes, 0, (ld - m) * rowBytes, stream));
-                          tile.cls = data;
-                      }
-                      const float one = 1, zero = 0;
-                      check(cublasGemmEx(p.blas, CUBLAS_OP_T, CUBLAS_OP_N, ld, n, tile.stride, &one, tile.cls,
-                                         CUDA_R_16F, tile.stride, query.cls, CUDA_R_16F, query.stride, &zero, scores,
-                                         CUDA_R_32F, ld, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT)
-                                == CUBLAS_STATUS_SUCCESS,
-                            Device, "GPU coarse search failed");
-                      mergeCandidates(scores, ld, nullptr, n, m, off, k, best, ids, off == 0, stream);
-                      off += m;
-                  }
-                  rankPatches(query, p.bank, n, p.d, 4, k, ids, best, 0, .4f, pairs, stream);
-                  auto *out = p.finalHits.as<Hit>(size_t(n) * take);
-                  selectRanked(pairs, n, k, take, out, stream);
-                  gpu(cudaPeekAtLastError());
-                  gpu(cudaMemcpyAsync(host + start * take, out, size_t(n) * take * sizeof(Hit), cudaMemcpyDeviceToHost,
-                                      stream));
-              });
+    if (queries.empty())
+        return result;
+
+    // Validate all query IDs / image before allocating, then execute.
+    p.extractBatches(image, queries,
+                     [&](Vectors query, size_t start, int n, cudaStream_t s)
+                     {
+                         p.bank.searchBatch(query, n, top_k, p.shape_weight, p.host_hits.data() + start * size_t(take),
+                                            s);
+                     });
+
+    const auto &bank_ids = p.bank.ids();
     for (size_t i = 0; i < result.size(); ++i)
     {
-        result[i].reserve(take);
+        result[i].reserve(size_t(take));
         for (int j = 0; j < take; ++j)
         {
-            auto h = host[i * take + j];
-            result[i].push_back({p.ids[h.id], h.score});
+            const Hit h = p.host_hits[i * size_t(take) + size_t(j)];
+            result[i].push_back({bank_ids.at(size_t(h.id)), h.score});
         }
     }
     return result;
@@ -774,31 +1398,39 @@ std::vector<std::vector<RoiPatchHit>> RoiPatchLibrary::search(const cv::Mat     
 ops::HDBSCANResult RoiPatchLibrary::cluster(const ops::HDBSCANConfig &config)
 {
     auto &p = *impl_;
-    gpu(cudaSetDevice(p.device));
-    const size_t n = p.ids.size();
-    check(n >= 2, Param, "Clustering needs at least two ROIs");
-    auto               pairs = checkedSizeMul(n, n - 1, "ROI pairs") / 2;
-    std::vector<float> distances(pairs);
-    const size_t       block  = std::min<size_t>(32, n);
-    auto              *device = p.pairs.as<Hit>(block * n);
-    std::vector<Hit>   host(block * n);
-    for (size_t start = 0; start < n; start += block)
-    {
-        int rows = int(std::min(block, n - start));
-        rankPatches(p.bank.at(int(start)), p.bank, rows, p.d, 4, int(n), nullptr, nullptr, 0, .4f, device, p.stream.s);
-        gpu(cudaMemcpyAsync(host.data(), device, rows * n * sizeof(Hit), cudaMemcpyDeviceToHost, p.stream.s));
-        gpu(cudaStreamSynchronize(p.stream.s));
-        for (int b = 0; b < rows; ++b)
-            for (size_t j = 0; j < n; ++j)
-            {
-                size_t i = start + b;
-                if (i == j)
-                    continue;
-                auto lo = std::min(i, j), hi = std::max(i, j);
-                auto at = pairs - (n - lo) * (n - lo - 1) / 2 + hi - lo - 1;
-                distances[at] += .5f * (1 - std::clamp(host[b * n + j].score, -1.f, 1.f));
-            }
-    }
-    return ops::hdbscanPrecomputed(distances, int64_t(n), config);
+    return p.bank.cluster(config, p.shape_weight, p.stream.s);
 }
+
+void RoiPatchLibrary::saveIndex(const fs::path &path) const
+{
+    auto      &p = *impl_;
+    PatchIndex idx;
+    p.bank.exportIndex(idx, p.engine_fp, static_cast<uint32_t>(p.config.method), p.shape_weight, p.calibration_peaks,
+                       p.stream.s);
+    idx.save(path);
+}
+
+void RoiPatchLibrary::loadIndex(const fs::path &path)
+{
+    auto      &p = *impl_;
+    PatchIndex idx;
+    idx.engine       = p.engine_fp;
+    idx.stride       = uint64_t(p.bank.stride());
+    idx.method       = static_cast<uint32_t>(p.config.method);
+    idx.flags        = (p.config.precision == model::ModelPrecision::FP8 ? PatchIndex::kFlagFp8 : 0u)
+                     | (p.shape_weight > 0.0f ? PatchIndex::kFlagHasArea : 0u);
+    idx.shape_weight = p.shape_weight;
+    idx.read(path);
+
+    if (p.config.precision == model::ModelPrecision::FP8)
+    {
+        if (idx.calibration_peaks.size() != 48)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "FP8 patch index missing calibration peaks");
+        if (!p.fp8_ready || p.calibration_peaks != idx.calibration_peaks)
+            p.materializeFp8FromPeaks(idx.calibration_peaks);
+    }
+
+    p.bank.importIndex(idx, p.stream.s);
+}
+
 } // namespace irt::features

@@ -162,6 +162,11 @@ void ONNXModel::build(const std::string &onnx_file)
         throw irt::Exception(Status::ERROR_INTERNAL, "Failed to create InferBuilder");
     }
 
+    if (modelConfig().precision() == ModelPrecision::FP8)
+    {
+        throw irt::Exception(Status::ERROR_NOT_IMPLEMENTED, "ONNXModel does not support uncalibrated FP8 precision");
+    }
+
     const bool use_fp16 = modelConfig().precision() == ModelPrecision::FP16;
     const auto flags    = use_fp16 ? 0U : 1U << static_cast<uint32_t>(NetworkDefinitionCreationFlag::kSTRONGLY_TYPED);
     auto       network  = std::unique_ptr<INetworkDefinition>(builder->createNetworkV2(flags));
