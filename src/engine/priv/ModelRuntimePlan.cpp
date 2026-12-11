@@ -116,6 +116,38 @@ void validateSupportedDataTypes(const std::vector<irt::TensorInfo> &infos, const
 
 } // namespace
 
+void validateRuntimePlanContract(const irt::IExecutionPlan &plan, const EngineConfig &config, const PlanSource source)
+{
+    const char *backend_label = source == PlanSource::Injected ? "injected" : backendDisplayName(config.runtime.backend());
+    const auto inputs = plan.inputs();
+    const auto outputs = plan.outputs();
+    if (inputs.empty() || outputs.empty())
+    {
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                             "%s runtime must expose at least one input and one output", backend_label);
+    }
+    validateSupportedDataTypes(inputs, "input");
+    validateSupportedDataTypes(outputs, "output");
+
+    const int fixed_batch = plan.capabilities().fixed_batch_size;
+    if (source == PlanSource::Loaded && fixed_batch > 0 && (config.min_batch_size != fixed_batch || config.max_batch_size != fixed_batch))
+    {
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                             "Configured batch range [%d, %d] does not match static %s engine batch %d",
+                             config.min_batch_size, config.max_batch_size, backend_label, fixed_batch);
+    }
+    for (const auto &name : config.output_tensor_names)
+    {
+        if (std::none_of(outputs.begin(), outputs.end(), [&name](const irt::TensorInfo &info)
+                         { return info.name == name; }))
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "Configured output tensor does not exist in %s runtime: %s", backend_label,
+                                 name.c_str());
+        }
+    }
+}
+
 std::shared_ptr<irt::IExecutionPlan> CreateEngineRuntimePlan(const EngineConfig &config, const int device_id,
                                                              const PipelinePlan *pipeline)
 {
@@ -128,15 +160,21 @@ std::shared_ptr<irt::IExecutionPlan> CreateEngineRuntimePlan(const EngineConfig 
         }
         return plan;
     }
+    std::shared_ptr<irt::IExecutionPlan> plan;
     if (irt::model::isModelWeightsFile(config.engine_file))
     {
         auto model = irt::model::CreateModel(config.model_name,
             std::make_unique<irt::model::IModelConfig>(makeBackendConfig(config, device_id, pipeline)));
         if (!model) throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unknown model: %s", config.model_name.c_str());
         model->buildOrLoad(config.engine_file.string());
-        return model;
+        plan = std::move(model);
     }
-    return std::make_shared<ModelRuntimePlan>(config, device_id, pipeline);
+    else
+    {
+        plan = std::make_shared<ModelRuntimePlan>(config, device_id, pipeline);
+    }
+    validateRuntimePlanContract(*plan, config, PlanSource::Loaded);
+    return plan;
 }
 
 void SetEngineRuntimePlanFactoryOverride(const EngineRuntimePlanFactory factory) noexcept
@@ -159,32 +197,7 @@ ModelRuntimePlan::ModelRuntimePlan(const EngineConfig &config, const int device_
     backend->load(config.engine_file.string(), backend_config, config.model_name);
     inputs_  = backend->inputs();
     outputs_ = backend->outputs();
-    if (inputs_.empty() || outputs_.empty())
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "%s runtime must expose at least one input and one output", backend_label);
-    }
-    validateSupportedDataTypes(inputs_, "input");
-    validateSupportedDataTypes(outputs_, "output");
-
     capabilities_ = backend->capabilities();
-    const int fixed_batch = capabilities_.fixed_batch_size;
-    if (fixed_batch > 0 && (config.min_batch_size != fixed_batch || config.max_batch_size != fixed_batch))
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "Configured batch range [%d, %d] does not match static %s engine batch %d",
-                             config.min_batch_size, config.max_batch_size, backend_label, fixed_batch);
-    }
-    for (const auto &name : config.output_tensor_names)
-    {
-        if (std::none_of(outputs_.begin(), outputs_.end(), [&name](const irt::TensorInfo &info)
-                         { return info.name == name; }))
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Configured output tensor does not exist in %s runtime: %s", backend_label,
-                                 name.c_str());
-        }
-    }
     capabilities_.supports_feature_outputs = config.feature_only || !config.feature_tensor_names.empty();
     backend_ = std::move(backend);
 }

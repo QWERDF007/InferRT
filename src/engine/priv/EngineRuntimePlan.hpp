@@ -18,6 +18,9 @@ namespace irt::engine::priv {
 using EngineRuntimePlanFactory = std::shared_ptr<irt::IExecutionPlan> (*)(const EngineConfig &, int,
                                                                             const PipelinePlan *);
 
+enum class PlanSource { Loaded, Injected };
+void validateRuntimePlanContract(const irt::IExecutionPlan &plan, const EngineConfig &config, PlanSource source);
+
 /** Create the production model runtime-plan adapter, or the test override. */
 INFERRT_ENGINE_API std::shared_ptr<irt::IExecutionPlan> CreateEngineRuntimePlan(const EngineConfig &config,
                                                                                  int device_id,

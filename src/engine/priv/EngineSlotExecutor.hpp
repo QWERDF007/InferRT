@@ -33,6 +33,7 @@ public:
         size_t completion_workers{0};
         size_t host_worker_count{0};
         size_t joinable_host_workers{0};
+        size_t joinable_completion_workers{0};
     };
 
     using FailureStateReader  = std::function<bool()>;
@@ -51,13 +52,14 @@ public:
     SlotExecutor &operator=(const SlotExecutor &) = delete;
 
     void startDispatcher();
-    void startCompletionWorkers();
+    void startCompletionWorkers(std::function<void(size_t)> before_create = {});
     void stop() noexcept;
     void notifyFailure() noexcept;
 
     [[nodiscard]] Snapshot snapshot() const;
 
 private:
+    void closeCompletionWorkers() noexcept;
     void dispatcherLoop();
     void completeSlot(Slot &slot);
     void hostWorkerLoop(Slot &slot);

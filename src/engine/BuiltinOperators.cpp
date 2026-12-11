@@ -820,18 +820,26 @@ private:
     CenterCropOptions options_;
 };
 
+const ResizeOptions &resizeOptions(const NodeConfig &config)
+{
+    const auto &options = parameters<ResizeOptions>(config, "cvcuda.resize");
+    options.preprocess.validate();
+    if (options.crop_to_input && options.preprocess.padding_mode != irt::PaddingMode::CenterCrop)
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "cvcuda.resize crop_to_input requires CenterCrop");
+    return options;
+}
+
 class ResizeOperator final : public IOperator
 {
 public:
     explicit ResizeOperator(const NodeConfig &config)
-        : options_(parameters<ResizeOptions>(config, "cvcuda.resize"))
+        : options_(resizeOptions(config))
     {
         if (config.inputs.size() != 1 || config.outputs.size() != 1)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                                  "cvcuda.resize requires exactly 1 input and 1 output");
         }
-        options_.preprocess.validate();
         input_  = config.inputs.front();
         output_ = config.outputs.front();
     }
@@ -863,8 +871,12 @@ public:
         const auto geometry = irt::resolvePreprocessGeometry(options_.preprocess, src_desc.width(), src_desc.height());
         if (options_.crop_to_input)
         {
-            requireStatus(irt::cvcuda::resizeRegion(static_cast<const uint8_t *>(source.dataForRequest(context.request_index)),
-                static_cast<uint8_t *>(destination.dataForRequest(context.request_index)), {src_desc.width(), src_desc.height()},
+            const auto *src = static_cast<const uint8_t *>(source.dataForRequest(context.request_index));
+            auto *dst = static_cast<uint8_t *>(destination.dataForRequest(context.request_index));
+            if (destination.desc.width() != options_.preprocess.input_width || destination.desc.height() != options_.preprocess.input_height
+                || destination.desc.byteSize() > destination.bytes_per_request || !src || !dst)
+                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "cvcuda.resize crop_to_input requires matching output geometry and sufficient storage");
+            requireStatus(irt::cvcuda::resizeRegion(src, dst, {src_desc.width(), src_desc.height()},
                 {geometry.resized_width, geometry.resized_height}, {geometry.crop_left, geometry.crop_top, destination.desc.width(), destination.desc.height()},
                 src_desc.channels(), preprocessInterpolation(options_.preprocess.interpolation), context.stream), "cvcuda.resizeRegion");
             return;
@@ -1225,7 +1237,7 @@ void registerBuiltinOperators(OperatorRegistry &registry)
             }
             if (config.parameters.has_value())
             {
-                parameters<ResizeOptions>(config, "cvcuda.resize");
+                resizeOptions(config);
             }
         });
 

@@ -65,7 +65,7 @@ struct INFERRT_ENGINE_API RequestOptions
     TypedTensorInputMap       typed_inputs;
 };
 
-/** 已完成预处理的单请求模型输入。owner 保持数据与可选的生产者事件存活至请求结束。 */
+/** 已完成预处理的单请求模型输入。引擎保留 owner 至 GPU 完成读取；在 CPU 后处理及保序交付前释放。 */
 struct ExternalTensorInput
 {
     irt::BufferView             view;
@@ -185,6 +185,7 @@ struct INFERRT_ENGINE_API EngineMetricsSnapshot
     size_t output_ticket_count{0};
     size_t thread_count{0};
     size_t joinable_thread_count{0};
+    size_t session_device_memory_bytes{0}; ///< 运行中各槽后端上报的会话设备内存估算之和；不含未上报项。
 };
 
 /**

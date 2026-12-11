@@ -58,10 +58,13 @@ enum class PipelineStage
     CPU_POSTPROCESS,
 };
 
-/** @brief 控制模型原始输出张量的默认 D2H 与结果物化策略。 */
+/** @brief 控制模型原始输出的 D2H 与结果物化。
+ * 未显式选模式时，流水线既消费 model.* 又绑定 addResult() 则采用 ExplicitOnly。
+ * 要同时保留全部原始输出，请显式调用 setModelOutputMode(ModelOutputMode::All)。
+ */
 enum class ModelOutputMode
 {
-    All,          ///< 默认：全部模型输出均执行 D2H，暴露给 CPU 后处理并自动拷贝到 InferenceResult::outputs。
+    All,          ///< 全部模型输出均执行 D2H，暴露给 CPU 后处理并自动拷贝到 InferenceResult::outputs。
     ExplicitOnly, ///< 按需：仅对被 CPU_POSTPROCESS 消费或通过 addModelOutput() 显式声明的输出执行 D2H；仅显式声明项自动写入 InferenceResult::outputs。
 };
 

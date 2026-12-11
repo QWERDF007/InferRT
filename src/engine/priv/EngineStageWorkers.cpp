@@ -190,6 +190,7 @@ void EngineStageWorkers::joinWorkers(std::vector<std::thread> &workers) noexcept
             worker.join();
         }
     }
+    std::erase_if(workers, [](const std::thread &worker) { return !worker.joinable(); });
 }
 
 EngineStageWorkers::Snapshot EngineStageWorkers::snapshot() const
@@ -214,11 +215,13 @@ bool EngineStageWorkers::removeInvalidBeforeSubmit(BatchState &batch)
         {
             if (request->cancelled.load())
             {
+                request->external_inputs.clear();
                 completion_order_.completeFailure(request, cancelledError(), FailureKind::Cancelled);
                 return true;
             }
             if (request->deadline <= now)
             {
+                request->external_inputs.clear();
                 completion_order_.completeFailure(request, timeoutError(), FailureKind::TimedOut);
                 return true;
             }
@@ -356,7 +359,7 @@ void EngineStageWorkers::runPrepareLeader(std::vector<std::unique_ptr<IOperator>
             leader.release();
             for (int request_index = 0; request_index < batch->actual_batch; ++request_index)
             {
-                executeCpuPreprocessRequest(operators, pipeline_->nodes(), *batch, request_index, config_.device_id,
+                executeCpuPreprocessRequest(operators, pipeline_->nodes(), *batch, request_index, config_.resolvedDeviceId(),
                                             ticket->tensors);
             }
             batch->cpu_preprocess_finished = std::chrono::steady_clock::now();
@@ -411,7 +414,7 @@ void EngineStageWorkers::runPrepareSlice(std::vector<std::unique_ptr<IOperator>>
     {
         try
         {
-            executeCpuPreprocessRequest(operators, pipeline_->nodes(), *job->batch, slice_index, config_.device_id,
+            executeCpuPreprocessRequest(operators, pipeline_->nodes(), *job->batch, slice_index, config_.resolvedDeviceId(),
                                         job->batch->input_ticket->tensors);
         }
         catch (...)
@@ -690,6 +693,7 @@ void EngineStageWorkers::failBatch(const BatchPtr &batch, const std::exception_p
     }
     for (const auto &request : batch->requests)
     {
+        request->external_inputs.clear();
         const bool cancelled = request->cancelled.load();
         completion_order_.completeFailure(request, cancelled ? cancelledError() : error,
                                           cancelled ? FailureKind::Cancelled : FailureKind::Failed);

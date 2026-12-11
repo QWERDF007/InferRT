@@ -57,7 +57,7 @@ TEST(EngineSlotExecutorTest, OwnsSlotsAndStopsDispatcherAndPollerIdempotently)
     EXPECT_EQ(started.idle_slot_count, 1U);
     EXPECT_EQ(started.active_slot_count, 0U);
     EXPECT_TRUE(started.dispatcher_joinable);
-    EXPECT_TRUE(started.completion_workers);
+    EXPECT_EQ(started.joinable_completion_workers, started.slot_count);
 
     std::thread first_stop([&executor] { executor.stop(); });
     std::thread second_stop([&executor] { executor.stop(); });
@@ -69,7 +69,40 @@ TEST(EngineSlotExecutorTest, OwnsSlotsAndStopsDispatcherAndPollerIdempotently)
     EXPECT_EQ(stopped.idle_slot_count, 1U);
     EXPECT_EQ(stopped.active_slot_count, 0U);
     EXPECT_FALSE(stopped.dispatcher_joinable);
-    EXPECT_FALSE(stopped.completion_workers);
+    EXPECT_EQ(stopped.joinable_completion_workers, 0U);
+}
+
+TEST(EngineSlotExecutorTest, HostWorkersAreJoinedOnConcurrentAndUnstartedStop)
+{
+    using namespace irt::engine::priv;
+    for (const bool start : {false, true})
+    {
+        StageQueue input, output;
+        auto pipeline = makeDeviceOnlyPlan();
+        TicketPool pool(makePoolConfig(), pipeline, {});
+        std::vector<std::unique_ptr<Slot>> slots;
+        for (int i = 0; i < 2; ++i)
+        {
+            auto slot = std::make_unique<Slot>(-1);
+            slot->execution_domain = ExecutionDomain::Host;
+            slots.push_back(std::move(slot));
+        }
+        SlotExecutor executor(*pipeline, input, output, pool, std::move(slots), {}, [] { return false; },
+            [](const BatchPtr &, std::exception_ptr) {}, [](irt::engine::FaultStage, int, const RequestPtr &, std::exception_ptr, bool) {},
+            [] {}, [](const BatchPtr &) {});
+        if (start)
+        {
+            executor.startDispatcher();
+            executor.startCompletionWorkers();
+            EXPECT_EQ(executor.snapshot().joinable_host_workers, 2U);
+            EXPECT_EQ(executor.snapshot().joinable_completion_workers, 0U);
+        }
+        std::thread other([&] { executor.stop(); });
+        executor.stop();
+        other.join();
+        EXPECT_EQ(executor.snapshot().host_worker_count, 0U);
+        EXPECT_EQ(executor.snapshot().joinable_host_workers, 0U);
+    }
 }
 
 } // namespace

@@ -10,6 +10,10 @@
 #include <utility>
 
 namespace irt::engine::priv {
+namespace {
+// A worker may request shutdown; the owning thread performs the joins and destroys sessions.
+thread_local const SlotExecutor *current_executor = nullptr;
+} // namespace
 
 SlotExecutor::SlotExecutor(const PipelinePlan &pipeline, StageQueue &gpu_queue, StageQueue &postprocess_queue,
                            TicketPool &ticket_pool, std::vector<std::unique_ptr<Slot>> slots,
@@ -99,20 +103,51 @@ void SlotExecutor::startDispatcher()
     }
 }
 
-void SlotExecutor::startCompletionWorkers()
+void SlotExecutor::startCompletionWorkers(std::function<void(size_t)> before_create)
 {
     std::lock_guard lock(lifecycle_mutex_);
     if (stop_requested_.load()) throw irt::Exception(irt::Status::INVALID_OPERATION, "SlotExecutor has stopped");
     if (execution_domain_ == ExecutionDomain::Host || !completion_workers_.empty()) return;
-    completion_workers_.reserve(slots_.size());
-    for (const auto &slot : slots_)
+    try
     {
-        completion_workers_.emplace_back([this, ptr = slot.get()] { completeSlot(*ptr); });
+        completion_workers_.reserve(slots_.size());
+        for (const auto &slot : slots_)
+        {
+            if (before_create) before_create(completion_workers_.size());
+            completion_workers_.emplace_back([this, ptr = slot.get()] { completeSlot(*ptr); });
+        }
     }
+    catch (...)
+    {
+        stop_requested_.store(true);
+        gpu_queue_.close();
+        notifyFailure();
+        closeCompletionWorkers();
+        throw;
+    }
+}
+
+void SlotExecutor::closeCompletionWorkers() noexcept
+{
+    for (auto &slot : slots_)
+    {
+        std::lock_guard lock(slot->mutex);
+        slot->dispatch_closed = true;
+        slot->dispatched.notify_one();
+    }
+    for (auto &worker : completion_workers_)
+        if (worker.joinable()) worker.join();
+    completion_workers_.clear();
 }
 
 void SlotExecutor::stop() noexcept
 {
+    if (current_executor == this)
+    {
+        stop_requested_.store(true);
+        gpu_queue_.close();
+        return;
+    }
     std::lock_guard lifecycle_lock(lifecycle_mutex_);
     stop_requested_.store(true);
     gpu_queue_.close();
@@ -131,14 +166,7 @@ void SlotExecutor::stop() noexcept
     }
     host_workers_.clear();
 
-    for (auto &slot : slots_)
-    {
-        std::lock_guard lock(slot->mutex);
-        slot->dispatch_closed = true;
-        slot->dispatched.notify_one();
-    }
-    for (auto &worker : completion_workers_) worker.join();
-    completion_workers_.clear();
+    closeCompletionWorkers();
 
     for (auto &slot : slots_)
     {
@@ -173,7 +201,9 @@ SlotExecutor::Snapshot SlotExecutor::snapshot() const
     const size_t joinable_host_workers = static_cast<size_t>(std::count_if(
         host_workers_.begin(), host_workers_.end(), [](const std::thread &worker) { return worker.joinable(); }));
     return {slots_.size(), idle_slots_.size(), active_slot_count, dispatcher_.joinable(),
-            completion_workers_.size(), host_workers_.size(), joinable_host_workers};
+            completion_workers_.size(), host_workers_.size(), joinable_host_workers,
+            static_cast<size_t>(std::count_if(completion_workers_.begin(), completion_workers_.end(),
+                [](const std::thread &worker) { return worker.joinable(); }))};
 }
 
 Slot *SlotExecutor::acquireIdleSlot()
@@ -222,6 +252,7 @@ void SlotExecutor::synchronizeSlot(Slot &slot) const noexcept
 
 void SlotExecutor::dispatcherLoop()
 {
+    current_executor = this;
     for (;;)
     {
         auto batch = gpu_queue_.waitPop();
@@ -292,6 +323,7 @@ void SlotExecutor::dispatcherLoop()
 
 void SlotExecutor::hostWorkerLoop(Slot &slot)
 {
+    current_executor = this;
     for (;;)
     {
         auto batch = gpu_queue_.waitPop();
@@ -375,6 +407,7 @@ void SlotExecutor::hostWorkerLoop(Slot &slot)
 
 void SlotExecutor::completeSlot(Slot &slot)
 {
+    current_executor = this;
     for (;;)
     {
         BatchPtr batch;
@@ -401,17 +434,23 @@ void SlotExecutor::completeSlot(Slot &slot)
             const bool fatal = injected || isFatalCudaError(status);
             if (fatal) transition_failed_();
             synchronizeSlot(slot);
+            batch->releaseExternalInputs();
             const auto error = std::make_exception_ptr(irt::Exception(irt::Status::ERROR_INTERNAL, "%s",
                 injected ? "Injected completion worker failure" : cudaGetErrorString(status)));
             ticket_pool_.releaseInput(batch->input_ticket);
             ticket_pool_.releaseOutput(batch->output_ticket);
             batch->input_ticket = nullptr;
             batch->output_ticket = nullptr;
-            record_fault_(FaultStage::CompletionPoll, slot.device_id, batch->requests.front(), error, fatal);
+            record_fault_(FaultStage::CompletionPoll, slot.device_id,
+                          batch->requests.empty() ? nullptr : batch->requests.front(), error, fatal);
             fail_batch_(batch, error);
             finish_batch_(batch);
         }
-        else batch->gpu_finished = std::chrono::steady_clock::now();
+        else
+        {
+            batch->gpu_finished = std::chrono::steady_clock::now();
+            batch->releaseExternalInputs();
+        }
         {
             std::lock_guard lock(slot.mutex);
             slot.active_batch.reset();

@@ -212,6 +212,102 @@ TEST(InferenceEngineGpuTest, DynamicBatchMapsEveryResultToItsSourceSequence)
     engine->shutdown();
 }
 
+TEST(InferenceEngineGpuTest, ExternalInputOwnerReleasesBeforeCpuPostprocessFinishes)
+{
+    using namespace irt::engine;
+    if (!hasCudaGpu()) GTEST_SKIP() << "CUDA GPU is unavailable";
+    struct Gate
+    {
+        std::promise<bool> entered;
+        std::promise<void> release;
+    };
+    class Observe final : public IOperator
+    {
+    public:
+        explicit Observe(std::shared_ptr<Gate> gate) : gate_(std::move(gate)) {}
+        OperatorContract contract() const override { return {ExecutionKind::CPU, PipelineStage::CPU_POSTPROCESS, 1, 0, false, true, 0}; }
+        void execute(OperatorContext &ctx) override
+        {
+            gate_->entered.set_value(ctx.image == nullptr);
+            gate_->release.get_future().wait_for(std::chrono::seconds(10));
+        }
+    private:
+        std::shared_ptr<Gate> gate_;
+    };
+    auto gate = std::make_shared<Gate>();
+    auto entered = gate->entered.get_future();
+    auto registry = std::make_shared<OperatorRegistry>();
+    ASSERT_TRUE(registry->registerCreator("test.observe", Observe(gate).contract(),
+        [gate](const NodeConfig &) { return std::make_unique<Observe>(gate); }));
+    TensorDesc desc{TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 2, 2, 3};
+    auto plan = PipelineBuilder{}.addTensor("prepared", desc).bindModelInput("prepared", "image")
+        .addNode("test.observe", {{"model.output"}, {}, {}}).build(registry);
+    auto engine = InferenceEngine::create(makeGpuConfig(buildIdentityEngine(false)), plan);
+    engine->start();
+    auto device = std::make_shared<irt::model::DeviceBuffer>(12);
+    ASSERT_EQ(cudaMemset(device->data(), 0, desc.byteSize()), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    std::weak_ptr<const void> probe = device;
+    ExternalInputs inputs{{"prepared", {{device->data(), desc, desc.byteSize(), 1}, device, nullptr, 0}}};
+    device.reset();
+    auto result = engine->submit(std::move(inputs)).takeFuture();
+    const auto status = entered.wait_for(std::chrono::seconds(5));
+    if (status == std::future_status::ready)
+    {
+        EXPECT_TRUE(entered.get());
+        EXPECT_TRUE(probe.expired());
+    }
+    gate->release.set_value();
+    ASSERT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(result.get().outputs.at("output"), std::vector<float>(12, 0.F));
+}
+
+TEST(InferenceEngineGpuTest, PureAndMixedPinnedBatchesPreserveEveryInputOnCudaImagePipeline)
+{
+    using namespace irt::engine;
+    if (!hasCudaGpu()) GTEST_SKIP() << "CUDA GPU is unavailable";
+    auto config = makeGpuConfig(buildIdentityEngine(false));
+    config.max_batch_size = config.opt_batch_size = 2;
+    config.max_wait = std::chrono::seconds(1);
+    config.preprocess.backend = irt::PreprocessBackend::CUDA;
+    config.preprocess.padding_mode = irt::PaddingMode::DirectResize;
+    config.preprocess.max_source_width = config.preprocess.max_source_height = 8;
+    config.preprocess.mean = {0.F, 0.F, 0.F};
+    config.preprocess.stddev = {1.F, 1.F, 1.F};
+    auto plan = makeImagePipeline(config.preprocessSpec());
+    const auto name = plan->modelInputs().front().tensor_name;
+    auto desc = plan->tensors().at(name);
+    desc.memory_kind = MemoryKind::PINNED_HOST;
+    auto engine = InferenceEngine::create(config, plan);
+    engine->start();
+    auto submit_pinned = [&](float base) {
+        auto pinned = std::make_shared<irt::model::PinnedHostBuffer>(12);
+        auto *values = static_cast<float *>(pinned->data());
+        for (int i = 0; i < 12; ++i) values[i] = base + i;
+        return engine->submit(ExternalInputs{{name, {{values, desc, desc.byteSize(), 1}, pinned}}}).takeFuture();
+    };
+    auto first = submit_pinned(11.F);
+    auto second = submit_pinned(31.F);
+    auto third = submit_pinned(51.F);
+    cv::Mat image(3, 5, CV_8UC3, cv::Scalar(20, 80, 160));
+    auto fourth = engine->submit(image);
+    auto expect_pinned = [](const InferenceResult &result, float base) {
+        const auto &values = result.outputs.at("output");
+        ASSERT_EQ(values.size(), 12U);
+        for (int i = 0; i < 12; ++i) EXPECT_FLOAT_EQ(values[i], base + i);
+    };
+    expect_pinned(first.get(), 11.F);
+    expect_pinned(second.get(), 31.F);
+    expect_pinned(third.get(), 51.F);
+    const auto actual = fourth.get().outputs.at("output");
+    const auto expected = irt::model::ImageNetUtil::imageToTensorCHW(
+        irt::model::ImageNetUtil::preprocessWithGeometry(image, config.preprocessSpec()).image);
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < actual.size(); ++i) EXPECT_NEAR(actual[i], expected[i], 1e-5F);
+    engine->shutdown();
+    EXPECT_EQ(engine->metrics().completed_batches, 2U);
+}
+
 TEST(InferenceEngineGpuTest, SubmitsOwnedPreparedDeviceAndPinnedTensors)
 {
     using namespace irt::engine;
@@ -237,6 +333,9 @@ TEST(InferenceEngineGpuTest, SubmitsOwnedPreparedDeviceAndPinnedTensors)
     input.device_id = 1;
     EXPECT_THROW(engine->submit(ExternalInputs{{"image_device", input}}), irt::Exception);
     input.device_id = 0;
+    input.view.capacity_bytes = 47;
+    EXPECT_THROW(engine->submit(ExternalInputs{{"image_device", input}}), irt::Exception);
+    input.view.capacity_bytes = 0;
     auto first = engine->submit(ExternalInputs{{"image_device", input}}).takeFuture();
     input.ready = nullptr;
     input.view.desc.memory_kind = MemoryKind::PINNED_HOST;

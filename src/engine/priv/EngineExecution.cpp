@@ -24,7 +24,7 @@ void executePipelineStage(const std::vector<std::unique_ptr<IOperator>> &operato
         for (int request_index = 0; request_index < batch.actual_batch; ++request_index)
         {
             const auto     &request = batch.requests[static_cast<size_t>(request_index)];
-            if (!request->external_inputs.empty() && stage < PipelineStage::CUDA_POSTPROCESS) continue;
+            if (request->has_external_inputs && stage < PipelineStage::CUDA_POSTPROCESS) continue;
             auto &operator_instance = operators[node_index];
             auto *runtime_shapes    = static_cast<size_t>(request_index) < batch.request_tensor_shapes.size()
                                         ? &batch.request_tensor_shapes[static_cast<size_t>(request_index)]
@@ -33,7 +33,7 @@ void executePipelineStage(const std::vector<std::unique_ptr<IOperator>> &operato
                                     batch.actual_batch,
                                     request_index,
                                     stream,
-                                    request->external_inputs.empty() ? &request->image : nullptr,
+                                    request->has_external_inputs ? nullptr : &request->image,
                                     tensors,
                                     results,
                                     &request->extra_inputs,
@@ -53,7 +53,7 @@ void executeCpuPreprocessRequest(const std::vector<std::unique_ptr<IOperator>> &
                                  TensorViewMap &tensors)
 {
     const auto &request        = batch.requests[static_cast<size_t>(request_index)];
-    if (!request->external_inputs.empty()) return;
+    if (request->has_external_inputs) return;
     auto       *runtime_shapes = static_cast<size_t>(request_index) < batch.request_tensor_shapes.size()
                                    ? &batch.request_tensor_shapes[static_cast<size_t>(request_index)]
                                    : nullptr;
@@ -98,6 +98,38 @@ void dispatchGpuBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pip
     executePipelineStage(slot.operators, pipeline.nodes(), PipelineStage::H2D, *batch, slot.device_id, slot.h2d_stream,
                          tensors, ignored);
 
+    const bool all_external = std::all_of(batch->requests.begin(), batch->requests.end(),
+        [](const RequestPtr &request) { return request->has_external_inputs; });
+    // Mixed batches may reuse the uploaded image's arena block for model input after preprocessing.
+    const auto gather = [&](const std::string &pipeline_name, TensorView &destination, cudaStream_t stream, bool early) {
+        for (int i = 0; i < batch->actual_batch; ++i)
+        {
+            const auto &request = batch->requests[i];
+            if (!request->has_external_inputs) continue;
+            const auto &input = request->external_inputs.at(pipeline_name);
+            const bool early_copy = all_external && input.view.desc.memory_kind == MemoryKind::PINNED_HOST;
+            if (early_copy != early) continue;
+            if (input.ready)
+                irt::model::checkCuda(cudaStreamWaitEvent(stream, input.ready, 0), "wait external input");
+            const auto &view = input.view;
+            if (batch->execution_batch == 1 && view.desc.memory_kind == MemoryKind::DEVICE &&
+                reinterpret_cast<std::uintptr_t>(view.data) % kDeviceAlignment == 0)
+            {
+                destination = view;
+            }
+            else
+            {
+                const auto kind = view.desc.memory_kind == MemoryKind::DEVICE ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
+                auto *dst = destination.dataForRequest(i);
+                if (!dst) throw irt::Exception(irt::Status::ERROR_INTERNAL, "External input exceeds slot capacity: %s", pipeline_name.c_str());
+                irt::model::checkCuda(cudaMemcpyAsync(dst, view.data,
+                    view.bytes_per_request, kind, stream), "gather external model input");
+            }
+        }
+    };
+    if (all_external)
+        for (const auto &binding : slot.model_inputs)
+            gather(binding.tensor_name, tensors.at(binding.tensor_name), slot.h2d_stream, true);
     irt::model::checkCuda(cudaEventRecord(slot.h2d_done, slot.h2d_stream), "cudaEventRecord(H2D)");
     irt::model::checkCuda(cudaStreamWaitEvent(slot.compute_stream, slot.h2d_done, 0), "cudaStreamWaitEvent(H2D)");
     executePipelineStage(slot.operators, pipeline.nodes(), PipelineStage::CUDA_PREPROCESS, *batch, slot.device_id,
@@ -113,26 +145,7 @@ void dispatchGpuBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pip
             throw irt::Exception(irt::Status::ERROR_INTERNAL, "Pipeline model input is unavailable on the device: %s",
                                  pipeline_name.c_str());
         }
-        for (int i = 0; i < batch->actual_batch; ++i)
-        {
-            const auto &inputs = batch->requests[i]->external_inputs;
-            if (inputs.empty()) continue;
-            const auto &input = inputs.at(pipeline_name);
-            if (input.ready)
-                irt::model::checkCuda(cudaStreamWaitEvent(slot.compute_stream, input.ready, 0), "wait external input");
-            const auto &view = input.view;
-            if (batch->execution_batch == 1 && view.desc.memory_kind == MemoryKind::DEVICE &&
-                reinterpret_cast<std::uintptr_t>(view.data) % kDeviceAlignment == 0)
-            {
-                model_input->second = view;
-            }
-            else
-            {
-                const auto kind = view.desc.memory_kind == MemoryKind::DEVICE ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
-                irt::model::checkCuda(cudaMemcpyAsync(model_input->second.dataForRequest(i), view.data,
-                    view.bytes_per_request, kind, slot.compute_stream), "gather external model input");
-            }
-        }
+        gather(pipeline_name, model_input->second, slot.compute_stream, false);
         if (batch->execution_batch > batch->actual_batch)
         {
             auto *tail = model_input->second.dataForRequest(batch->actual_batch);
@@ -505,7 +518,7 @@ void processPostprocessRequest(
                                 batch->actual_batch,
                                 batch_index,
                                 nullptr,
-                                request->external_inputs.empty() ? &request->image : nullptr,
+                                request->has_external_inputs ? nullptr : &request->image,
                                 tensors,
                                 result.outputs,
                                 &request->extra_inputs,

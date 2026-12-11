@@ -6,6 +6,7 @@
 #include <inferrt/engine/InferenceEngine.hpp>
 #include <inferrt/engine/Pipeline.hpp>
 #include <inferrt/model/Utils.hpp>
+#include <inferrt/model/Buffers.hpp>
 
 #include "TestEngineHelpers.hpp"
 #include "../../src/engine/priv/EngineStageWorkers.hpp"
@@ -211,6 +212,20 @@ std::unique_ptr<irt::engine::InferenceEngine> createTestEngine(irt::engine::Engi
 TEST(EngineConfigTest, AcceptsValidConfiguration)
 {
     EXPECT_NO_THROW(makeConfig().validate());
+}
+
+TEST(EngineConfigTest, ResolvesRuntimeDeviceIdAndRejectsConflictingDeviceIds)
+{
+    auto config = makeConfig();
+    config.device_id = 2;
+    EXPECT_EQ(config.resolvedDeviceId(), 2);
+    config.runtime = irt::model::ModelRuntime::parse("tensorrt:1");
+    EXPECT_THROW(config.validate(), irt::Exception);
+    config.device_id = 0;
+    EXPECT_NO_THROW(config.validate());
+    EXPECT_EQ(config.resolvedDeviceId(), 1);
+    config.runtime = irt::model::ModelRuntime::parse("onnxruntime:cpu");
+    EXPECT_EQ(config.resolvedDeviceId(), 0);
 }
 
 TEST(EngineConfigTest, RejectsInvalidBatchRange)
@@ -542,6 +557,41 @@ TEST(ImagePipelineTest, MaterializesCenterCropStage)
     EXPECT_EQ(tensors.at("resized_source").height(), 2);
     EXPECT_EQ(tensors.at("cropped_source").width(), 2);
     EXPECT_EQ(tensors.at("cropped_source").height(), 2);
+}
+
+TEST(BuiltinOperatorTest, CropToInputValidatesModeGeometryAndDestinationCapacity)
+{
+    using namespace irt::engine;
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+    auto spec = makeConfig().preprocess;
+    spec.input_width = spec.input_height = 2;
+    spec.padding_mode = irt::PaddingMode::DirectResize;
+    const TensorDesc src{TensorDataType::U8, TensorLayout::HWC, MemoryKind::DEVICE, 4, 2, 3};
+    const TensorDesc dst{TensorDataType::U8, TensorLayout::HWC, MemoryKind::DEVICE, 2, 2, 3};
+    PipelineBuilder builder;
+    builder.addTensor("src", src).addTensor("dst", dst)
+        .addNode("cvcuda.resize", {{"src"}, {"dst"}, ResizeOptions{spec, true}}).setModelInput("dst");
+    EXPECT_THROW(builder.build(registry), irt::Exception);
+    spec.padding_mode = irt::PaddingMode::CenterCrop;
+    auto op = registry->create("cvcuda.resize", {{"src"}, {"dst"}, ResizeOptions{spec, true}});
+    irt::model::DeviceBuffer source(src.byteSize(), TensorDataType::U8), destination(src.byteSize(), TensorDataType::U8);
+    TensorViewMap tensors{{"src", {source.data(), src, src.byteSize(), 1}},
+                          {"dst", {destination.data(), src, src.byteSize(), 1}}};
+    ResultMap results;
+    OperatorContext context{0, 1, 0, nullptr, nullptr, tensors, results};
+    auto rejects = [&] {
+        try { op->execute(context); FAIL() << "Invalid destination accepted"; }
+        catch (const irt::Exception &e) { EXPECT_EQ(e.code(), irt::Status::ERROR_INVALID_ARGUMENT); }
+    };
+    rejects();
+    tensors.at("dst") = {destination.data(), dst, dst.byteSize() - 1, 1};
+    rejects();
+    tensors.at("dst") = {destination.data(), dst, dst.byteSize(), 1, dst.byteSize() - 1};
+    rejects();
+    tensors.at("dst").capacity_bytes = dst.byteSize();
+    ASSERT_NO_THROW(op->execute(context));
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
 }
 
 TEST(BuiltinOperatorTest, CenterCropCopiesCenteredPixels)
@@ -1927,7 +1977,8 @@ TEST(EngineStartCreationFaultTest, RollsBackAfterASecondSlotOrWorkerWasCreated)
 
     for (const auto point : {irt::engine::priv::StartFaultPoint::Slot,
                              irt::engine::priv::StartFaultPoint::PrepareWorker,
-                             irt::engine::priv::StartFaultPoint::PostprocessWorker})
+                             irt::engine::priv::StartFaultPoint::PostprocessWorker,
+                             irt::engine::priv::StartFaultPoint::CompletionWorkers})
     {
         irt::engine::priv::EngineTestOptions options;
         options.start_fault_point = point;
@@ -2517,6 +2568,7 @@ TEST(EngineStageWorkersTest, RunsCpuPreprocessIntraBatchConcurrentlyAndHonorsFai
         }
 
         workers.stopPrepare();
+        EXPECT_EQ(workers.snapshot().prepare_worker_count, 0U);
         EXPECT_EQ(workers.snapshot().joinable_prepare_workers, 0U);
     };
 
@@ -2627,6 +2679,7 @@ TEST(EngineStageWorkersTest, IsolatesSingleRequestCpuPostprocessFailureAndPreser
     }
 
     workers.stopPostprocess();
+    EXPECT_EQ(workers.snapshot().postprocess_worker_count, 0U);
     EXPECT_EQ(ticket_pool.snapshot().output_in_use, 0U);
     EXPECT_EQ(metrics.inflightBatches(), 0U);
     EXPECT_EQ(metrics.snapshot().completed_requests, 3U);
@@ -2725,6 +2778,19 @@ TEST(InferenceResultTest, FindTensorViewReadsBothFloatOutputsAndTypedTensors)
     EXPECT_EQ(f32_view->bytes_per_request, 2U * sizeof(float));
     EXPECT_FLOAT_EQ(static_cast<const float *>(f32_view->data)[1], 0.75F);
 
+    for (const auto &shape : {irt::Shape{}, irt::Shape{-1, 2}, irt::Shape{0}, irt::Shape{3},
+                              irt::Shape{INT64_MAX, INT64_MAX}})
+    {
+        result.float_descriptors["logits"] = {irt::TensorDataType::F32, irt::TensorLayout::Opaque, irt::MemoryKind::HOST, shape};
+        EXPECT_EQ(result.findTensorView("logits")->desc.shape, irt::Shape{2});
+    }
+    for (auto desc : {irt::TensorDesc{irt::TensorDataType::I32, irt::TensorLayout::Opaque, irt::MemoryKind::HOST, irt::Shape{1, 2}},
+                      irt::TensorDesc{irt::TensorDataType::F32, irt::TensorLayout::Opaque, irt::MemoryKind::DEVICE, irt::Shape{1, 2}}})
+    {
+        result.float_descriptors["logits"] = desc;
+        EXPECT_EQ(result.findTensorView("logits")->desc.shape, irt::Shape{2});
+    }
+    result.float_descriptors["empty_f32"] = {};
     const auto empty_view = result.findTensorView("empty_f32");
     ASSERT_TRUE(empty_view.has_value());
     EXPECT_EQ(empty_view->data, nullptr);

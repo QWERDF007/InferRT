@@ -1,4 +1,4 @@
-#include "../../src/engine/priv/EngineRuntimePlan.hpp"
+#include "../../src/engine/priv/EngineSlot.hpp"
 #include "../../src/engine/priv/EngineTestHooks.hpp"
 #include "../../src/model/priv/BackendRuntime.hpp"
 
@@ -360,6 +360,17 @@ TEST(EngineRuntimeFactoryTest, FactoryFailureRollsBackBeforeAnySlotIsPublished)
     EXPECT_NE(engine->faults().back().message.find("factory failure"), std::string::npos);
 }
 
+TEST(EngineRuntimeFactoryTest, ReservationsCannotWrapDeviceBudget)
+{
+    using irt::engine::priv::validateDeviceMemoryBudget;
+    EXPECT_NO_THROW(validateDeviceMemoryBudget(128, 100, 28));
+    for (auto [sessions, arena] : {std::pair<size_t, size_t>{129, 0}, {100, 29}, {SIZE_MAX, SIZE_MAX}})
+    {
+        try { validateDeviceMemoryBudget(128, sessions, arena); FAIL() << "over-budget allocation accepted"; }
+        catch (const irt::Exception &error) { EXPECT_EQ(error.code(), irt::Status::ERROR_OUT_OF_MEMORY); }
+    }
+}
+
 TEST(EngineRuntimeFactoryTest, RejectsAggregateActivationBudgetBeforeCreatingAnySession)
 {
     auto config = makeConfig();
@@ -371,6 +382,41 @@ TEST(EngineRuntimeFactoryTest, RejectsAggregateActivationBudgetBeforeCreatingAny
     ASSERT_FALSE(engine->faults().empty());
     EXPECT_EQ(engine->faults().back().status, irt::Status::ERROR_OUT_OF_MEMORY);
     EXPECT_EQ(plan->sessions_created, 0U);
+}
+
+TEST(EngineRuntimeFactoryTest, MissingConfiguredOutputFailsBeforeCreatingSessions)
+{
+    auto config = makeConfig();
+    config.output_tensor_names = {"missing_out"};
+    auto plan = std::make_shared<FakeRuntimePlan>();
+    auto engine = irt::engine::InferenceEngine::create(config, makePipeline(), plan);
+    EXPECT_THROW(engine->start(), irt::Exception);
+    EXPECT_EQ(engine->state(), irt::engine::EngineState::Failed);
+    EXPECT_EQ(plan->sessions_created, 0U);
+}
+
+TEST(EngineRuntimeFactoryTest, ReportsAndBudgetsSessionMemoryWithArenas)
+{
+    if (!hasCudaDevice()) GTEST_SKIP() << "CUDA GPU is unavailable";
+    auto config = makeConfig();
+    config.execution_slots = 2;
+    auto create = [&] { return irt::engine::InferenceEngine::create(config, makePipeline(), std::make_shared<FakeRuntimePlan>()); };
+    auto engine = create();
+    engine->start();
+    const auto running = engine->metrics();
+    EXPECT_EQ(running.session_device_memory_bytes, 8192U);
+    config.device_memory_limit_bytes = running.device_arena_bytes + 8192;
+    engine->shutdown();
+    EXPECT_EQ(engine->metrics().session_device_memory_bytes, 0U);
+    engine = create();
+    EXPECT_NO_THROW(engine->start());
+    engine->shutdown();
+    --config.device_memory_limit_bytes;
+    engine = create();
+    EXPECT_THROW(engine->start(), irt::Exception);
+    ASSERT_FALSE(engine->faults().empty());
+    EXPECT_EQ(engine->faults().back().status, irt::Status::ERROR_OUT_OF_MEMORY);
+    EXPECT_EQ(engine->metrics().session_device_memory_bytes, 0U);
 }
 
 TEST(ModelRuntimePlanShapeTest, DetectsFixedBatchFromStaticEngineMetadata)

@@ -10,7 +10,7 @@ CMakeLists.txt[FV9S]: F:统一定义 InferRT 项目版本与构建能力，按�
 CMakePresets.json[FV7S]: F:为 core-only、cpu-vision、cuda、full 定义配套配置和 Release 构建预设 | R:code:CMakeLists.txt,code:src/CMakeLists.txt | A:core-only,cpu-vision,cuda,full | S:cpu-vision 构建 OpenCV 视觉及示例基准，同时关闭 CUDA、TensorRT、Faiss 检索和 Python
 LICENSE[SM3M]: F:项目 Apache License 2.0 开源许可证全文 | R:- | A:- | S:-
 README.md[SG5T]: F:提供 InferRT 项目概览、CMake 预设构建部署验证命令以及工程与手册总索引导航 | R:code:docs/README.md,code:CMakePresets.json,code:tools/README.md,code:WORKLOG.md | A:- | S:不复述实现与部署脚本细节，工程唯一真相索引收口至 docs/README.md
-WORKLOG.md[SG6L]: F:记录可恢复的交付状态、验证证据、下一步与待裁决事项 | R:code:AGENTS.md | A:- | S:固定示例后的第一条是真实最新日志，未验证事项不能记为完成
+WORKLOG.md[SG6L]: F:记录项目任务状态、可复验的命令与结果，以及恢复工作的下一步 | R:code:AGENTS.md | A:- | S:真实日志位于固定示例之后，按最新在前排列；待用户裁决与未验证项分别标明
 启动mcp.bat[OG3T]: F:在 Windows 调用本机 PowerShell 启动脚本并传入项目目录 | R:- | A:- | S:脚本路径与仓库位置固定在 F 盘
 
 ===/<repository>/.codex/===
@@ -96,6 +96,7 @@ VersionUtils.h.in[CV3T]: F:内部版本辅助头文件模板，注入仓库 Git 
 
 ===/<repository>/docs/===
 README.md[SG7T]: F:作为 InferRT 工程文档唯一真相索引，串联门禁、任务入口、十个组件、构建打包、离线手册、样例与契约文件 | R:code:WORKLOG.md,code:AGENTS.md,code:tools/quality_gates.py,code:docs/manual/index.md | A:- | S:只保留指针表与边界引用，严禁复述源码或构建脚本实现逻辑
+engine_review_remediation_plan.md[SQ7L]: F:定义引擎十项审查问题的修复范围、验收用例与质量门禁 | R:code:src/engine/priv/EngineExecution.cpp,code:src/engine/priv/EngineSlotExecutor.cpp | A:- | S:外部输入释放不得改变后处理图像空值契约；混合批须避免提前覆写复用的设备图像块
 requirements.txt[FS5T]: F:锁定离线 SDK HTML 手册构建所需的 Sphinx、myst-parser、furo 与 jieba 精确版本 | R:code:docs/manual/conf.py,code:tools/docs_runtime.py | A:Sphinx,myst-parser,furo,jieba | S:resolve_docs_python 通过导入四项依赖探测可用的文档 Python 解释器
 
 ===/<repository>/samples/===
@@ -282,44 +283,44 @@ saturate.cuh[CH5T]: F:提供设备侧仿 OpenCV saturate_cast 类型饱和转换
 type.cuh[CH4T]: F:定义 CUDA 标量到 float2/4、uchar2/4、int2/4、double2/4 的向量类型萃取模板 | R:code:src/cvcuda/priv/OpResizeImpl.cu | A:make_vector2_t,make_vector4_t | S:-
 
 ===/<repository>/src/engine/===
-BuiltinOperators.cpp[DH8L]: F:注册 CPU 图像及张量输入算子和 CUDA 图像预处理算子，按请求写入流水线缓冲区 | R:code:src/engine/include/inferrt/engine/BuiltinOperators.hpp,code:src/core/include/inferrt/core/PreprocessSpec.hpp | A:registerBuiltinOperators | S:几何取自当前请求的实际尺寸；CPU 归一化结果直接写入对应请求的平面张量
+BuiltinOperators.cpp[DH8L]: F:提供流式图像裁剪缩放、颜色变换、张量转换与宿主输入算子，并注册参数契约 | R:code:src/engine/include/inferrt/engine/BuiltinOperators.hpp,code:src/core/include/inferrt/core/PreprocessSpec.hpp | A:registerBuiltinOperators | S:融合裁剪仅用于 CenterCrop，目的形状必须等于模型输入且该请求切片可写；CPU 归一化直接写入目标平面
 CMakeLists.txt[FV6T]: F:构建 engine 共享库，通过 model 使用模型运行后端并私有链接 CVCUDA 与 JSON | R:code:src/CMakeLists.txt | A:engine | S:公开 CUDA 运行时和 OpenCV，组件自身不直接链接 TensorRT
-EngineConfig.cpp[FC8M]: F:从 JSON 读取模型运行目标、图像规格、批次和资源策略并校验配置 | R:code:src/engine/include/inferrt/engine/EngineConfig.hpp,code:src/internal/JsonHelpers.hpp | A:EngineConfig::load,EngineConfig::validate | S:注入已有计划时可不指定模型文件，文件路径仍按配置目录解析
+EngineConfig.cpp[FC8M]: F:读取 JSON 模型、预处理、批次与资源配置，解析运行目标并校验字段关联 | R:code:src/engine/include/inferrt/engine/EngineConfig.hpp | A:EngineConfig::load,EngineConfig::validate,EngineConfig::resolvedDeviceId | S:单 GPU 模式下两个非零设备号必须相同；注入执行计划时模型文件可为空
 ImagePipeline.cpp[AW7S]: F:依照预处理规格与模型输入的内存位置构建通用图像流水线 | R:code:src/engine/BuiltinOperators.cpp,code:src/engine/Pipeline.cpp | A:makeImagePipeline | S:设备预处理按源图上界预留空间，实际几何随请求计算
-InferenceEngine.cpp[AB9L]: F:编排执行计划、设备槽、票据与阶段线程的启停，并为图像和张量请求提供异步结果 | R:code:src/engine/priv/ModelRuntimePlan.cpp,code:src/engine/priv/EngineScheduler.cpp | A:InferenceEngine,RequestHandle | S:启动资源全部就绪才提交；注入的计划由引擎保活，各槽使用独立会话
+InferenceEngine.cpp[AB9L]: F:事务性启动多个运行计划与分级队列，接收请求、查询结果并聚合运行指标 | R:code:src/engine/priv/ModelRuntimePlan.cpp,code:src/engine/priv/EngineSlotExecutor.cpp | A:InferenceEngine,InferenceResult::findTensorView,RequestHandle | S:按设备累积独立会话预算，启动提交后才公布估算；注入静态计划允许在固定容量以内填充批次
 Pipeline.cpp[DR8L]: F:编译节点和张量关联，校验阶段、模型端口与最终结果投影并冻结可复用计划 | R:code:src/engine/include/inferrt/engine/Pipeline.hpp | A:PipelineBuilder,PipelinePlan,OperatorRegistry | S:显式选择结果和 CPU 后处理所需原始输出是两个不同约束；结果别名不可冲突
 design.md[SA5T]: F:索引引擎接口、请求调度、执行计划适配与资源管理的源码和测试入口 | R:code:src/engine/InferenceEngine.cpp,code:WORKLOG.md | A:- | S:-
 
 ===/<repository>/src/engine/include/inferrt/engine/===
 BuiltinOperators.hpp[DH6T]: F:声明内置图像及张量算子的配置、注册入口与标准图像流水线工厂 | R:code:src/engine/ImagePipeline.cpp,code:src/engine/BuiltinOperators.cpp | A:registerBuiltinOperators,makeImagePipeline,CpuCopyTypedTensorOptions | S:模型输入的内存位置与几何规格分别指定
-EngineConfig.hpp[FC7S]: F:公开执行后端、背压、批次、线程与设备和锁页内存预算配置 | R:code:src/engine/EngineConfig.cpp | A:EngineConfig,QueuePolicy,StaticBatchPolicy | S:输入和输出票据独立配置，注入计划可省略文件名
-InferenceEngine.hpp[EB9M]: F:公开图像与命名张量提交、执行计划注入、类型化结果、故障与指标接口 | R:code:src/engine/InferenceEngine.cpp,code:src/core/include/inferrt/core/ExecutionContract.hpp | A:InferenceEngine,RequestHandle,ExternalTensorInput,InferenceResult | S:外部缓冲区须有所有者；设备输入可携带生产者就绪事件。取消请求不会抢占已提交的设备工作
-Pipeline.hpp[AB8M]: F:公开流水线算子契约、张量和模型端口绑定、原始输出选择以及结果投影 | R:code:src/engine/Pipeline.cpp | A:PipelinePlan,PipelineBuilder,ModelOutputMode,IOperator | S:不可变计划用于创建执行方独占的算子实例；原始输出可独立选择保留
+EngineConfig.hpp[FC7S]: F:声明运行目标、图像规格、批次准入与设备及锁页内存预算 | R:code:src/engine/EngineConfig.cpp | A:EngineConfig,QueuePolicy,StaticBatchPolicy | S:空设备列表按 resolvedDeviceId 选单设备；显式列表按执行槽轮转
+InferenceEngine.hpp[EB9M]: F:公开异步图像及张量请求、执行计划注入、结果视图和资源指标 | R:code:src/engine/InferenceEngine.cpp,code:src/core/include/inferrt/core/ExecutionContract.hpp | A:InferenceEngine,ExternalTensorInput,InferenceResult,EngineMetricsSnapshot | S:外部输入必须有 owner；释放由 GPU 完成界定，取消 future 不抢占设备；会话内存指标为已上报的估算值
+Pipeline.hpp[AB8M]: F:定义算子生命周期、流水线张量依赖、模型端口绑定与结果交付策略 | R:code:src/engine/Pipeline.cpp | A:PipelineBuilder,PipelinePlan,IOperator,ModelOutputMode | S:未选模式时，既消费模型输出又绑定派生结果会自动改为按需输出；显式 All 保留原始输出
 
 ===/<repository>/src/engine/priv/===
 EngineCompletionOrder.cpp[MW7M]: F:登记和取消请求，按来源顺序或即时交付完成结果，并淘汰闲置来源状态 | R:code:src/engine/priv/EngineCompletionOrder.hpp | A:CompletionOrder | S:在途或仍有未交付序号的来源不可淘汰；淘汰后再次出现的来源重新编号
 EngineCompletionOrder.hpp[MW7T]: F:声明请求登记、同源顺序控制与闲置来源容量约束的状态所有者 | R:code:src/engine/priv/EngineCompletionOrder.cpp | A:CompletionOrder | S:活跃请求与可淘汰来源分开管理
-EngineExecution.cpp[RW8L]: F:执行每请求 CPU 阶段、设备或宿主模型批次，并按计划回传和组装有类型的结果 | R:code:src/engine/priv/EngineSlot.cpp,code:src/engine/priv/EngineTypes.hpp | A:dispatchGpuBatch,executeHostBatch,executeCpuPreprocessRequest,processPostprocessRequest | S:设备单请求可绑定对齐的外部输入；跨请求批次须聚集输入。仅回传 CPU 消费或结果投影需要的张量
+EngineExecution.cpp[RW8L]: F:执行分请求图像阶段、模型批次、设备传输和投影结果物化 | R:code:src/engine/priv/EngineSlot.cpp,code:src/engine/priv/EngineTypes.hpp | A:dispatchGpuBatch,executeHostBatch,processPostprocessRequest | S:纯外部批的锁页输入可在上传流汇入；混合批须等 CUDA 预处理释放别名块。单项对齐设备缓冲可直接绑定
 EngineExecution.hpp[RW6T]: F:向执行槽和 CPU 工作线程声明宿主与设备批次执行、逐请求前后处理接口 | R:code:src/engine/priv/EngineExecution.cpp | A:dispatchGpuBatch,executeHostBatch,executePipelineStage,processPostprocessRequest | S:-
 EngineMetricsFault.cpp[RO6S]: F:统计请求、批次及延迟，原子维护在飞批数，并记录有界故障历史 | R:code:src/engine/priv/EngineMetricsFault.hpp | A:EngineMetricsFault | S:批次收尾幂等；调度器查询在飞数不复制直方图
 EngineMetricsFault.hpp[RO6T]: F:定义单引擎的指标、原子批次配额与故障记录接口 | R:code:src/engine/priv/EngineMetricsFault.cpp | A:EngineMetricsFault,inflightBatches | S:读取在飞数不需要获取指标锁
-EngineRuntimePlan.hpp[IR6T]: F:声明从配置创建核心执行计划的私有工厂与测试替换入口 | R:code:src/engine/priv/ModelRuntimePlan.cpp | A:CreateEngineRuntimePlan,SetEngineRuntimePlanFactoryOverride | S:传入空测试工厂恢复使用模型适配器
-EngineScheduler.cpp[RW8L]: F:管理准入、背压、图像所有权、超时与按优先级和兼容性分组的批量派发 | R:code:src/engine/priv/EngineCompletionOrder.cpp,code:src/engine/priv/EngineStageQueue.hpp | A:EngineScheduler | S:先预留队列空间再在锁外克隆；已就绪的组无需等待未满的其他组，零等待直接派发
+EngineRuntimePlan.hpp[IR6T]: F:声明引擎的标准执行计划工厂、计划来源校验与测试覆盖入口 | R:code:src/engine/priv/ModelRuntimePlan.cpp | A:PlanSource,validateRuntimePlanContract,CreateEngineRuntimePlan,SetEngineRuntimePlanFactoryOverride | S:文件加载与注入的静态批次约束不同
+EngineScheduler.cpp[RW8L]: F:组织请求准入、背压、丢弃、截止时间和兼容组派发 | R:code:src/engine/priv/EngineCompletionOrder.cpp,code:src/engine/priv/EngineStageQueue.hpp | A:EngineScheduler | S:预留准入后在锁外克隆；丢弃最新请求时在锁内登记序号，解锁后释放缓冲并交付失败
 EngineScheduler.hpp[RW7T]: F:声明请求排队、准入预留和按兼容组调度的单线程所有者 | R:code:src/engine/priv/EngineScheduler.cpp | A:EngineScheduler | S:队列容量包含正在获取自有图像的预留请求
-EngineSlot.cpp[RP8L]: F:为执行计划校验输入绑定、规划输出回传和分类型缓冲区，并为设备流水线分配执行槽 | R:code:src/engine/priv/EngineTypes.hpp,code:src/engine/priv/EngineSlot.hpp | A:initializeEngineSlot | S:模型输出可在设备上供后处理消费；仅需回传的输出预留宿主容量。设备内存按张量存活区间复用
-EngineSlot.hpp[RP6T]: F:定义持有模型计划的执行槽初始化及设备预算核算接口 | R:code:src/engine/priv/EngineSlot.cpp | A:initializeEngineSlot | S:调用方传入已预留的会话激活字节，与每设备的缓冲区预算合并计算
-EngineSlotExecutor.cpp[RW8L]: F:派发设备批次、按槽等待 CUDA 事件并回收票据，也为宿主计划运行独立会话 | R:code:src/engine/priv/EngineExecution.cpp,code:src/engine/priv/EngineSlotExecutor.hpp | A:SlotExecutor | S:各设备槽独立阻塞等待上传与回传事件，上传完成即可归还输入票据；停止时先等待派发线程结束
-EngineSlotExecutor.hpp[RW7T]: F:声明宿主与设备执行槽的所有者、完成线程和停机接口 | R:code:src/engine/priv/EngineSlotExecutor.cpp | A:SlotExecutor | S:宿主执行不启动 CUDA 完成线程
+EngineSlot.cpp[RP8L]: F:校验模型与流水线端口，建立会话、输出传输绑定和设备内存布局 | R:code:src/engine/priv/EngineTypes.hpp,code:src/engine/priv/EngineSlot.hpp | A:initializeEngineSlot | S:按存活期复用设备块；分配前须把本设备的全部会话和已有 Arena 一并计入上限
+EngineSlot.hpp[RP6T]: F:统一设备工作区与 Arena 预算检查并声明槽初始化 | R:code:src/engine/priv/EngineSlot.cpp,code:src/engine/InferenceEngine.cpp | A:initializeEngineSlot,validateDeviceMemoryBudget | S:零预算表示不设上限；先判断会话是否超限才能计算剩余额度
+EngineSlotExecutor.cpp[RW8L]: F:组织宿主会话执行与设备三流派发，等待事件、归还票据和回收槽线程 | R:code:src/engine/priv/EngineExecution.cpp,code:src/engine/priv/EngineSlotExecutor.hpp | A:SlotExecutor | S:上传结束即可还输入票，外部 owner 要等设备完成才释放；部分创建失败唤醒并收回已建完成线程
+EngineSlotExecutor.hpp[RW7S]: F:定义槽所有者的派发、完成线程启动、停机、故障通知与资源快照 | R:code:src/engine/priv/EngineSlotExecutor.cpp | A:SlotExecutor,SlotExecutor::Snapshot | S:宿主槽使用会话工人，不创建 CUDA 完成线程；快照区分线程数量与可汇合数量
 EngineStageQueue.cpp[RW6T]: F:实现阶段间无界批次传递队列的入队、阻塞出队、关闭与水位快照 | R:code:src/engine/priv/EngineStageQueue.hpp | A:StageQueue | S:close() 仅拒绝后续 push()，waitPop() 仍会排空队列内已有批次
 EngineStageQueue.hpp[RW6T]: F:声明线程安全的阶段批次交接队列 StageQueue 及水位状态快照 | R:code:src/engine/priv/EngineTypes.hpp | A:StageQueue | S:设计上不限制队列容量，背压完全由调度器的 max_inflight_batches 与入队队列控制
-EngineStageWorkers.cpp[RW8L]: F:将 CPU 前后处理批次拆为逐请求任务，协调共享阶段工人、票据和批次最终交付 | R:code:src/engine/priv/EngineExecution.cpp,code:src/engine/priv/EngineTicketPool.cpp | A:EngineStageWorkers | S:线程独占算子实例，最后完成的任务推动批次进入下一阶段；异常也必须归还票据
+EngineStageWorkers.cpp[RW8L]: F:用共享线程池并行执行单批内的宿主前后处理，协调票据、错误交付和批次结束 | R:code:src/engine/priv/EngineExecution.cpp,code:src/engine/priv/EngineTicketPool.cpp | A:EngineStageWorkers | S:每个工人独占算子实例；最后一个切片才允许交接批次，提交设备前被丢弃的请求要及时释放外部输入
 EngineStageWorkers.hpp[RW7S]: F:声明阶段工作线程、批内请求分工和汇合批次的内部接口 | R:code:src/engine/priv/EngineStageWorkers.cpp | A:EngineStageWorkers | S:关闭阶段须能解除等待票据的线程
 EngineTestHooks.cpp[TQ5T]: F:维护进程级故障注入选项并在作用域退出时恢复旧值 | R:code:src/engine/priv/EngineTestHooks.hpp | A:GetEngineTestOptions,SetEngineTestOptions,EngineTestOptionsGuard | S:状态由互斥锁保护，选项在进程内共享
 EngineTestHooks.hpp[TQ5T]: F:定义引擎启动与完成故障的测试注入参数及作用域守卫 | R:code:src/engine/priv/EngineTestHooks.cpp | A:StartFaultPoint,EngineTestOptions,EngineTestOptionsGuard | S:-
 EngineTicketPool.cpp[RP7M]: F:按输入容量与回传计划预留主机票据，分别管理输入和输出缓冲区的获取与归还 | R:code:src/engine/priv/EngineTypes.hpp,code:src/engine/priv/EngineTicketPool.hpp | A:TicketPool | S:纯宿主执行采用普通内存；不回传的模型输出不占用宿主数据空间
 EngineTicketPool.hpp[RP7T]: F:定义分离的输入与输出缓冲票据池、容量统计及中断等待接口 | R:code:src/engine/priv/EngineTicketPool.cpp | A:TicketPool | S:输入与输出通过各自的锁和条件变量交接
-EngineTypes.hpp[CR8L]: F:定义引擎私有请求、批次、执行槽、内存所有者与模型输出搬运计划 | R:code:src/engine/include/inferrt/engine/InferenceEngine.hpp,code:src/engine/priv/EngineSlot.cpp | A:DeviceArena,Slot,Request,BatchState,InputTicket,OutputTicket | S:请求保活外部输入；设备缓冲按 256 字节对齐，异步设备工作结束前不得复用
-ModelRuntimePlan.cpp[IR8M]: F:从模型文件或原生权重建立目标后端的执行计划，并向引擎提供描述、能力与会话 | R:code:src/model/include/inferrt/model/ModelFactory.hpp,code:src/engine/priv/ModelRuntimePlan.hpp | A:ModelRuntimePlan,CreateEngineRuntimePlan | S:原生权重依注册模型构建；同目标可共享计划，但执行状态分属每个会话
+EngineTypes.hpp[CR8L]: F:定义引擎内部的请求来源、外部缓冲所有权、票据、批次状态、执行槽与设备内存 | R:code:src/engine/include/inferrt/engine/InferenceEngine.hpp,code:src/engine/priv/EngineSlot.cpp | A:Request,BatchState,Slot,DeviceArena,InputTicket,OutputTicket | S:释放外部输入表不改变请求来源；设备内存按 256 字节对齐，同一槽内的异步读写结束前不得复用
+ModelRuntimePlan.cpp[IR8M]: F:从序列化模型或原生权重取得指定后端的执行计划，校验端口与批次并创建独立会话 | R:code:src/engine/priv/EngineRuntimePlan.hpp,code:src/model/include/inferrt/model/IModel.h | A:CreateEngineRuntimePlan,validateRuntimePlanContract,ModelRuntimePlan | S:两种加载来源共用输出名和类型校验；严格匹配固定批大小仅限加载路径，注入计划可使用填充策略
 ModelRuntimePlan.hpp[IR7T]: F:声明连接模型后端与核心执行计划接口的引擎私有适配器 | R:code:src/engine/priv/ModelRuntimePlan.cpp | A:ModelRuntimePlan | S:缓存计划的张量描述和能力，不在同一会话上并发设置形状或地址
 
 ===/<repository>/src/features/===
@@ -725,7 +726,7 @@ custom.css[SU4L]: F:定制 Furo 手册的全宽贴边三栏与 2K 宽屏扩展�
 ===/<repository>/docs/manual/components/===
 core.md[SG5T]: F:说明 InferRT::core 张量契约、PreprocessSpec、ExecutionContract 与错误状态边界，并嵌入派生头清单 | R:code:src/core/include/inferrt/core/Tensor.hpp,code:src/core/include/inferrt/core/PreprocessSpec.hpp,code:src/core/include/inferrt/core/ExecutionContract.hpp | A:- | S:使用 AUTO_COMPONENT_SPEC 占位符在构建期注入公共头清单与依赖闭包
 cvcuda.md[SG5T]: F:说明 InferRT::cvcuda 八个 CUDA 算子的 C++/C 入口、像素类型支持与零分配约束 | R:code:src/cvcuda/include/inferrt/cvcuda/IOperator.hpp,code:src/cvcuda/include/inferrt/cvcuda/OpNMS.hpp,code:src/cvcuda/include/inferrt/cvcuda/OpLetterBox.hpp | A:- | S:使用 AUTO_COMPONENT_SPEC 派生闭环；自由函数 nms 不复用显存，热路径须长期持有 NMS 实例
-engine.md[SG6T]: F:说明引擎的执行计划接入、流水线与请求所有权、故障和预算边界 | R:code:src/engine/include/inferrt/engine/InferenceEngine.hpp,code:src/engine/include/inferrt/engine/Pipeline.hpp | A:- | S:显存预算不含模型权重、驱动和第三方算子内部分配
+engine.md[SG6T]: F:索引异步引擎的请求、流水线、模型接入与显存边界 | R:code:src/engine/include/inferrt/engine/InferenceEngine.hpp,code:src/engine/include/inferrt/engine/EngineConfig.hpp | A:- | S:设备预算不含权重、驱动或第三方算子的私有分配
 features.md[SG5T]: F:汇总 InferRT::features 无 Faiss 依赖的整图/ROI 编码、聚类、RoiPatchLibrary、SAM 与 DINO 检索入口 | R:code:src/features/include/inferrt/features/FeatureConfig.hpp,code:src/features/include/inferrt/features/RoiPatchLibrary.hpp,code:src/features/include/inferrt/features/DinoRegionSearch.hpp | A:- | S:使用 AUTO_COMPONENT_SPEC 派生头清单；ROI 编码已统一为 CropMaskedMean
 index.md[SG5T]: F:汇总九个 C++ 组件与 Python 绑定的 CMake 消费矩阵、安装头约定、打包与异常传播规则 | R:code:cmake/InferRTConfig.cmake.in | A:- | S:使用 AUTO_COMPONENT_OVERVIEW 占位符从组件闭包与头文件目录实时生成矩阵
 model.md[SG6T]: F:说明 InferRT::model 工厂元数据、IModelConfig 动态批次、多权重直载生命周期与 RAII 缓冲区 | R:code:src/model/include/inferrt/model/IModel.hpp,code:src/model/include/inferrt/model/IModelConfig.hpp,code:src/model/include/inferrt/model/ModelFactory.hpp | A:- | S:使用 AUTO_COMPONENT_SPEC 派生头清单；ONNX/OpenVINO 后端不支持构建后动态选取隐藏特征

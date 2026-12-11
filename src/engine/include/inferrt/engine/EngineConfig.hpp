@@ -46,7 +46,7 @@ struct INFERRT_ENGINE_API EngineConfig
     /** @brief 模型运行目标（后端与设备）；未显式设置时默认 TensorRT GPU 0。 */
     irt::model::ModelRuntime runtime{};
     int                      device_id{0};
-    /** 为空时仅使用 device_id；非空时 execution_slots 在这些 device 上轮转分配。 */
+    /** 为空时仅使用 resolvedDeviceId()；非空时 execution_slots 在这些 device 上轮转分配。 */
     std::vector<int>         device_ids;
     std::vector<std::string> output_tensor_names;
     std::vector<std::string> feature_tensor_names;
@@ -88,6 +88,9 @@ struct INFERRT_ENGINE_API EngineConfig
 
     /** @brief 从 JSON 文件读取配置；相对模型引擎路径以配置文件所在目录为准。 */
     static EngineConfig load(const std::filesystem::path &path);
+
+    /** 单设备目标：CPU 为 0；GPU 采用非零 device_id 或 runtime 设备号。两者非零时必须一致。 */
+    [[nodiscard]] int resolvedDeviceId() const noexcept;
 
     /** @brief 生成并校验唯一的图像预处理规格。 */
     [[nodiscard]] const irt::PreprocessSpec &preprocessSpec() const noexcept;

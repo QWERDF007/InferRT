@@ -42,6 +42,15 @@ TEST(EngineSchedulerTest, DropNewestCompletesTheRejectedFuture)
     EXPECT_EQ(metrics.snapshot().accepted_requests, 1U);
     EXPECT_EQ(metrics.snapshot().dropped_requests, 1U);
 
+    std::vector<std::future<void>> producers;
+    for (size_t i = 0; i < 8; ++i)
+        producers.push_back(std::async(std::launch::async, [&] {
+            auto rejected = scheduler.submit(image, {}, {});
+            EXPECT_EQ(rejected.future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+            EXPECT_THROW(rejected.future.get(), irt::Exception);
+        }));
+    for (auto &producer : producers) producer.get();
+    EXPECT_EQ(metrics.snapshot().dropped_requests, 9U);
     completions.shutdown();
     auto first_future = std::move(first.future);
     ASSERT_EQ(first_future.wait_for(std::chrono::seconds(1)), std::future_status::ready);

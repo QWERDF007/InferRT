@@ -172,6 +172,7 @@ private:
     std::unique_ptr<EngineScheduler>                                      scheduler_;
     std::unique_ptr<SlotExecutor>                                        slot_executor_;
     std::unique_ptr<EngineStageWorkers>                                  stage_workers_;
+    size_t                                                                 session_device_memory_bytes_{0};
     size_t                                                                 device_arena_bytes_{0};
     std::unordered_map<int, size_t>                                        device_arena_bytes_by_device_;
     size_t                                                                 pinned_memory_capacity_bytes_{0};
@@ -194,6 +195,7 @@ struct InferenceEngine::Impl::StartResources
     std::unique_ptr<EngineStageWorkers>                                 stage_workers;
     std::unique_ptr<SlotExecutor>                                      slot_executor;
     std::unique_ptr<EngineScheduler>                                    scheduler;
+    size_t                                                              session_device_memory_bytes{0};
     size_t                                                              device_arena_bytes{0};
     std::unordered_map<int, size_t>                                     device_arena_bytes_by_device;
     size_t                                                              pinned_memory_capacity_bytes{0};
@@ -227,6 +229,7 @@ struct InferenceEngine::Impl::StartResources
         impl.stage_workers_                = std::move(stage_workers);
         impl.scheduler_                    = std::move(scheduler);
         impl.slot_executor_                = std::move(slot_executor);
+        impl.session_device_memory_bytes_  = session_device_memory_bytes;
         impl.device_arena_bytes_           = device_arena_bytes;
         impl.device_arena_bytes_by_device_ = std::move(device_arena_bytes_by_device);
         impl.pinned_memory_capacity_bytes_ = pinned_memory_capacity_bytes;
@@ -251,6 +254,7 @@ void InferenceEngine::Impl::start()
         }
         state_ = EngineState::Starting;
 
+        session_device_memory_bytes_ = 0;
         device_arena_bytes_ = 0;
         device_arena_bytes_by_device_.clear();
         pinned_memory_capacity_bytes_ = 0;
@@ -263,6 +267,9 @@ void InferenceEngine::Impl::start()
         const bool has_injected = (injected_single_plan_ != nullptr) || !injected_plans_.empty();
         config_.validate(!has_injected);
 
+        if (injected_plans_.empty() && config_.runtime.isCpu() &&
+            std::any_of(config_.device_ids.begin(), config_.device_ids.end(), [](int id) { return id != 0; }))
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "CPU runtime uses device 0");
         std::vector<int> device_ids;
         if (injected_single_plan_)
         {
@@ -273,7 +280,7 @@ void InferenceEngine::Impl::start()
             }
             const int target_id = !config_.device_ids.empty()
                                     ? config_.device_ids.front()
-                                    : (config_.runtime.isCpu() ? 0 : config_.device_id);
+                                    : config_.resolvedDeviceId();
             device_ids.push_back(target_id);
             maybeInjectStartResourceFault(test_options_, priv::StartFaultPoint::RuntimePlan, 0);
             resources.runtime_plans.emplace(target_id, injected_single_plan_);
@@ -314,7 +321,7 @@ void InferenceEngine::Impl::start()
             device_ids = config_.device_ids;
             if (device_ids.empty())
             {
-                device_ids.push_back(config_.runtime.isCpu() ? 0 : config_.device_id);
+                device_ids.push_back(config_.resolvedDeviceId());
             }
 
             for (const int device_id : device_ids)
@@ -337,7 +344,9 @@ void InferenceEngine::Impl::start()
             = resources.runtime_plans.at(device_ids.front())->capabilities().fixed_batch_size;
         for (const int device_id : device_ids)
         {
-            if (resources.runtime_plans.at(device_id)->capabilities().fixed_batch_size != resources.fixed_batch_size)
+            const auto &plan = *resources.runtime_plans.at(device_id);
+            if (has_injected) validateRuntimePlanContract(plan, config_, PlanSource::Injected);
+            if (plan.capabilities().fixed_batch_size != resources.fixed_batch_size)
             {
                 throw irt::Exception(irt::Status::ERROR_INTERNAL,
                                      "Execution runtime plans disagree on fixed batch size");
@@ -364,9 +373,10 @@ void InferenceEngine::Impl::start()
             }
             auto &reserved = activation_by_device[id];
             reserved = irt::checkedSizeAdd(reserved, bytes.value_or(0), "Session activation memory");
-            if (config_.device_memory_limit_bytes && reserved > config_.device_memory_limit_bytes)
-                throw irt::Exception(irt::Status::ERROR_OUT_OF_MEMORY, "Session workspaces require %zu bytes on device %d (budget %zu)", reserved, id, config_.device_memory_limit_bytes);
+            validateDeviceMemoryBudget(config_.device_memory_limit_bytes, reserved, 0);
         }
+        for (const auto &[id, reserved] : activation_by_device)
+            resources.session_device_memory_bytes = irt::checkedSizeAdd(resources.session_device_memory_bytes, reserved, "Aggregate session memory");
         resources.slots.reserve(config_.execution_slots);
         for (size_t index = 0; index < config_.execution_slots; ++index)
         {
@@ -459,8 +469,8 @@ void InferenceEngine::Impl::start()
             throw irt::Exception(irt::Status::ERROR_INTERNAL, "Injected start failure at step 6 (gpu dispatcher)");
         }
 
-        maybeInjectStartResourceFault(test_options_, priv::StartFaultPoint::CompletionWorkers, 0);
-        resources.slot_executor->startCompletionWorkers();
+        resources.slot_executor->startCompletionWorkers([this](size_t index)
+            { maybeInjectStartResourceFault(test_options_, priv::StartFaultPoint::CompletionWorkers, index); });
         if (test_options_.start_fault_stage == 7)
         {
             throw irt::Exception(irt::Status::ERROR_INTERNAL, "Injected start failure at step 7 (completion worker)");
@@ -529,7 +539,7 @@ InferenceEngine::Impl::SubmittedRequest InferenceEngine::Impl::submit(ExternalIn
             (!device && view.desc.memory_kind != MemoryKind::PINNED_HOST) || (device && single_device != input.device_id) ||
             view.desc.data_type != expected.data_type || view.desc.shape != expected.shape ||
             view.desc.layout != expected.layout || view.capacity_batch != 1 ||
-            view.bytes_per_request != expected.byteSize() || view.capacity_bytes < view.bytes_per_request)
+            view.bytes_per_request != expected.byteSize() || (view.capacity_bytes != 0 && view.capacity_bytes < view.bytes_per_request))
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Invalid external input: %s", binding.tensor_name.c_str());
     }
     if (!pipeline_->acceptsPreparedInputs())
@@ -681,6 +691,7 @@ void InferenceEngine::Impl::shutdown()
         ticket_pool_.reset();
         runtime_plans_.clear();
         device_arena_bytes_by_device_.clear();
+        session_device_memory_bytes_ = 0;
         device_arena_bytes_ = 0;
         pinned_memory_capacity_bytes_ = 0;
 
@@ -719,7 +730,7 @@ EngineMetricsSnapshot InferenceEngine::Impl::metrics() const
     const size_t joinable_thread_count = stage_snapshot.joinable_prepare_workers
         + stage_snapshot.joinable_postprocess_workers
         + (slot_snapshot.dispatcher_joinable ? size_t{1} : size_t{0})
-        + slot_snapshot.completion_workers
+        + slot_snapshot.joinable_completion_workers
         + slot_snapshot.joinable_host_workers
         + (scheduler_snapshot.joinable ? size_t{1} : size_t{0});
 
@@ -734,6 +745,7 @@ EngineMetricsSnapshot InferenceEngine::Impl::metrics() const
     snapshot.pinned_output_high_watermark    = ticket_snapshot.output_high_watermark;
     snapshot.pinned_memory_capacity_bytes    = pinned_memory_capacity_bytes_;
     snapshot.device_arena_bytes              = device_arena_bytes_;
+    snapshot.session_device_memory_bytes     = session_device_memory_bytes_;
     snapshot.active_requests       = completion_order_.activeCount();
     snapshot.slot_count             = slot_snapshot.slot_count;
     snapshot.idle_slot_count        = slot_snapshot.idle_slot_count;
@@ -776,8 +788,25 @@ std::optional<irt::TensorView> InferenceResult::findTensorView(const std::string
         const size_t bytes = vec.size() * sizeof(float);
         auto desc = irt::TensorDesc{irt::TensorDataType::F32, irt::TensorLayout::Opaque, irt::MemoryKind::HOST,
                                     vec.empty() ? irt::Shape{} : irt::Shape{static_cast<int64_t>(vec.size())}};
-        if (const auto found = float_descriptors.find(name); found != float_descriptors.end() && found->second.byteSize() == bytes)
-            desc = found->second;
+        if (const auto found = float_descriptors.find(name); !vec.empty() && found != float_descriptors.end())
+        {
+            const auto &candidate = found->second;
+            if (candidate.data_type == irt::TensorDataType::F32 && candidate.memory_kind == irt::MemoryKind::HOST &&
+                !candidate.shape.empty() && (candidate.layout == irt::TensorLayout::Opaque || candidate.hasGeometry()))
+            {
+                size_t elements = 1;
+                for (const auto dim : candidate.shape.dims)
+                {
+                    if (dim <= 0 || static_cast<uint64_t>(dim) > vec.size() / elements)
+                    {
+                        elements = 0;
+                        break;
+                    }
+                    elements *= static_cast<size_t>(dim);
+                }
+                if (elements == vec.size()) desc = candidate;
+            }
+        }
         return irt::TensorView{
             vec.empty() ? nullptr : const_cast<float *>(vec.data()),
             std::move(desc),

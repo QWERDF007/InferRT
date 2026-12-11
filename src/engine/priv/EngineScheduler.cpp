@@ -63,6 +63,7 @@ EngineScheduler::SubmittedRequest EngineScheduler::submitInternal(cv::Mat &&imag
 
     const auto submitted = std::chrono::steady_clock::now();
     auto request                   = std::make_shared<Request>();
+    request->has_external_inputs   = !external.empty();
     request->external_inputs       = std::move(external);
     request->extra_inputs          = std::move(inputs);
     request->typed_inputs          = std::move(options.typed_inputs);
@@ -105,12 +106,14 @@ EngineScheduler::SubmittedRequest EngineScheduler::submitInternal(cv::Mat &&imag
         request->id = next_request_id_++;
         request->preserve_source_order = false;
         completions_.registerRequest(request);
+        lock.unlock();
+        request->external_inputs.clear();
         completions_.completeFailure(request, droppedError(), FailureKind::Dropped);
         return {request->id, std::move(future)};
     }
 
     const bool transfer = allow_steal && image.u && CV_XADD(&image.u->refcount, 0) == 1 && !image.isSubmatrix();
-    if (!transfer && request->external_inputs.empty())
+    if (!transfer && !request->has_external_inputs)
     {
         ++reservations_;
         lock.unlock();
@@ -153,7 +156,11 @@ EngineScheduler::SubmittedRequest EngineScheduler::submitInternal(cv::Mat &&imag
     metrics_.recordRequestAccepted(requests_.size());
     lock.unlock();
     request_condition_.notify_one();
-    if (dropped) completions_.completeFailure(dropped, droppedError(), FailureKind::Dropped);
+    if (dropped)
+    {
+        dropped->external_inputs.clear();
+        completions_.completeFailure(dropped, droppedError(), FailureKind::Dropped);
+    }
     return {request->id, std::move(future)};
 }
 
@@ -349,6 +356,7 @@ void EngineScheduler::failQueuedRequests(const std::vector<std::pair<RequestPtr,
             break;
         }
         metrics_.recordFault(FaultStage::Scheduler, -1, request, error, fatal);
+        request->external_inputs.clear();
         completions_.completeFailure(request, error, kind);
     }
 }

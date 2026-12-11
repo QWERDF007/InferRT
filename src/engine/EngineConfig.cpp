@@ -208,6 +208,11 @@ EngineConfig EngineConfig::load(const std::filesystem::path &path)
     return config;
 }
 
+int EngineConfig::resolvedDeviceId() const noexcept
+{
+    return runtime.isCpu() ? 0 : (device_id != 0 ? device_id : runtime.deviceId());
+}
+
 void EngineConfig::validate() const
 {
     validate(true);
@@ -257,10 +262,14 @@ void EngineConfig::validate(const bool require_engine_file) const
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "device_id must be non-negative");
     }
+    if (device_ids.empty() && !runtime.isCpu() && device_id != 0 && runtime.deviceId() != 0 && device_id != runtime.deviceId())
+    {
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "device_id conflicts with runtime GPU id");
+    }
     std::vector<int> configured_devices = device_ids;
     if (configured_devices.empty())
     {
-        configured_devices.push_back(device_id);
+        configured_devices.push_back(resolvedDeviceId());
     }
     for (const int id : configured_devices)
     {

@@ -54,6 +54,13 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-10 — Engine 审查整改与真实 GPU 回归
+
+1. **目标**：落实 [Engine 审查整改方案](docs/engine_review_remediation_plan.md) #1–#10，验证资源释放、启动回滚、输入输出契约和显存预算。
+2. **当前状态**：已实现并覆盖外部输入在 CPU 后处理前归还、分流传输、部分线程创建失败回滚、设备号解析、统一计划校验、裁剪和张量视图边界、并发丢弃与会话显存指标。未验证双 GPU。
+3. **验证证据**：Release 定向构建测试、样例和 benchmark 后，`ctest --test-dir build/engine-validation -C Release -R "core|engine" --output-on-failure`：Core 64 通过，Engine 159 通过、1 项双卡跳过；`python tools/quality_gates.py` 零发现，`git diff --check` 通过。用 `inferrt_sample_engine --mode engine` 从本地 RF-DETR Nano .pth 对 bus.jpg 推理，输出 dets 1200、labels 27300 个值。同模型 384²、CUDA、max_wait=0、warmup=8、repeat=50、inflight=8，`inferrt_benchmark_engine` 同步 P50/P95 为 6.613/8.008 ms，异步 170.15 图/秒，无失败或丢弃。
+4. **下一步**：在双卡机器复跑 `InferenceEngineGpuTest.UsesMultipleDevicesWhenAvailable`；上述 384² 单机结果不能替代原 1024² 基线或长稳验证。
+
 ### 2026-12-10 — Engine 调度、输出传输与运行时资源
 
 1. **目标**：消除完成轮询、无效传输及跨兼容组阻塞，支持有界来源状态、变分辨率和按设备预算的多后端推理。

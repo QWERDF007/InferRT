@@ -373,6 +373,7 @@ struct Request
     std::atomic_bool                      fulfilled{false};
     int                                   priority{0};
     std::string                           compatibility_key{"default"};
+    bool                                  has_external_inputs{false};
     ExternalInputs                        external_inputs;
     TensorInputMap                        extra_inputs;
     TypedTensorInputMap                   typed_inputs;
@@ -456,6 +457,11 @@ struct ModelOutputPlan
 
 struct BatchState
 {
+    void releaseExternalInputs() noexcept
+    {
+        for (const auto &request : requests) request->external_inputs.clear();
+    }
+
     std::vector<RequestPtr>                          requests;
     int                                              actual_batch{0};
     int                                              execution_batch{0};

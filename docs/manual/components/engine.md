@@ -19,7 +19,7 @@
 
 - `InferenceEngine::create` 接受已编译的流水线；可以从配置加载模型，也可以传入单个 `IExecutionPlan`（含 `IModel`）或按设备索引的计划。
 - 支持 `EngineConfig::load(path)` 从 JSON 加载模型路径（相对配置目录解析）、设备列表 `device_ids`、预处理规格 `PreprocessSpec`、动态 batch（`min/opt/max_batch_size`、`max_wait`、`preferred_batch_sizes`）、`queue_capacity`（默认 `64`）、`queue_policy`（`Reject`/`Block`/`DropOldest`/`DropNewest`）与 `static_batch_policy`（`Reject`/`Pad`）。
-- 设备预算按设备计算会话工作区与执行槽 Arena。预算不覆盖模型权重、驱动以及第三方算子的私有分配。
+- 单设备目标解析见 `EngineConfig::resolvedDeviceId()`。设备预算按设备计算；会话工作区与 Arena 的统计口径见 [EngineMetricsSnapshot](../../../src/engine/include/inferrt/engine/InferenceEngine.hpp)。预算不覆盖模型权重、驱动以及第三方算子的私有分配。
 
 ### 3. 请求提交、取消、保序与故障隔离
 

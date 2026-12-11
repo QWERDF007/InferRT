@@ -426,12 +426,7 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
     const size_t existing_device_bytes = device_arena_bytes_by_device[slot.device_id];
     const auto total_device_bytes = irt::checkedSizeAdd(existing_device_bytes, arena_bytes,
                                                         "Device memory pool capacity");
-    if (config.device_memory_limit_bytes != 0 && total_device_bytes > config.device_memory_limit_bytes - reserved_activation_bytes)
-    {
-        throw irt::Exception(irt::Status::ERROR_OUT_OF_MEMORY,
-                             "Configured device memory pool limit (%zu bytes) is insufficient for session workspaces and execution arenas",
-                             config.device_memory_limit_bytes);
-    }
+    validateDeviceMemoryBudget(config.device_memory_limit_bytes, reserved_activation_bytes, total_device_bytes);
     slot.device_arena.allocate(arena_bytes, slot.device_id, slot.compute_stream);
     slot.device_arena_bytes = arena_bytes;
     device_arena_bytes = irt::checkedSizeAdd(device_arena_bytes, arena_bytes,
