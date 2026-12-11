@@ -54,7 +54,9 @@ TEST(RoiPatchLibraryTest, BatchesPreserveIdentityAndClusterIdenticalCrops)
         EXPECT_EQ(result.labels[0], result.labels[2]);
         EXPECT_EQ(result.labels[3], result.labels[5]);
         EXPECT_NE(result.labels[0], result.labels[3]);
-        RoiPatchLibrary loaded(engine);
+        RoiPatchConfig cpu;
+        cpu.preprocess_backend = irt::PreprocessBackend::CPU;
+        RoiPatchLibrary loaded(engine, cpu);
         loaded.loadIndex(file);
         auto after = loaded.search(image, items, 50);
         for (size_t i = 0; i < ranks.size(); ++i)

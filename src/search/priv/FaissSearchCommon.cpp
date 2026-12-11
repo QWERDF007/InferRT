@@ -5,6 +5,8 @@
 
 #include "FaissSearchCommon.hpp"
 
+#include <faiss/impl/FaissException.h>
+
 #pragma warning(push)
 #pragma warning(disable : 4244)
 #include <faiss/gpu/GpuCloner.h>
@@ -361,9 +363,16 @@ FaissIndexBundle buildConfiguredFaissIndex(size_t vector_count, int feature_dim,
 
 FaissIndexBundle loadConfiguredFaissIndex(const std::filesystem::path &index_path, const FaissBuildSettings &config)
 {
-    auto cpu_index = useCpuDiskIndex(config)
-                       ? loadCpuOnDiskIvfFlatIndex(index_path)
-                       : std::unique_ptr<faiss::Index>(faiss::read_index(index_path.string().c_str()));
+    std::unique_ptr<faiss::Index> cpu_index;
+    try
+    {
+        cpu_index = useCpuDiskIndex(config) ? loadCpuOnDiskIvfFlatIndex(index_path)
+                                           : std::unique_ptr<faiss::Index>(faiss::read_index(index_path.string().c_str()));
+    }
+    catch (const faiss::FaissException &err)
+    {
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Cannot read FAISS index %s: %s", index_path.string().c_str(), err.what());
+    }
     if (!cpu_index)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to load Faiss index: %s",

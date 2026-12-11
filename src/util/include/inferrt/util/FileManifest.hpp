@@ -2,6 +2,7 @@
 
 #include <inferrt/util/Export.h>
 
+#include <cstdint>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -14,22 +15,29 @@ namespace irt::util {
 using ManifestEntries = std::vector<std::pair<std::string, std::string>>;
 using ManifestMap     = std::unordered_map<std::string, std::string>;
 
+struct FileStamp
+{
+    std::uintmax_t                  size;
+    std::filesystem::file_time_type modified;
+};
+
+INFERRT_UTIL_API FileStamp readFileStamp(const std::filesystem::path &path);
+
 INFERRT_UTIL_API std::string timestampFileStem();
 
 INFERRT_UTIL_API std::filesystem::path manifestPathForDataFile(const std::filesystem::path &data_path);
 
 INFERRT_UTIL_API std::filesystem::path ensureFileExtension(const std::filesystem::path &path,
-                                                           std::string_view expected_extension);
+                                                           std::string_view             expected_extension);
 
 INFERRT_UTIL_API std::filesystem::path resolveOutputFilePath(const std::filesystem::path &requested_path,
                                                              const std::filesystem::path &default_directory,
-                                                             std::string_view expected_extension);
+                                                             std::string_view             expected_extension);
 
 INFERRT_UTIL_API std::filesystem::path deriveOutputFilePathFromSource(const std::filesystem::path &source_path,
-                                                                      std::string_view expected_extension);
+                                                                      std::string_view             expected_extension);
 
-INFERRT_UTIL_API void writeJsonManifest(const std::filesystem::path &manifest_path,
-                                        const ManifestEntries       &entries);
+INFERRT_UTIL_API void writeJsonManifest(const std::filesystem::path &manifest_path, const ManifestEntries &entries);
 
 INFERRT_UTIL_API ManifestMap loadJsonManifest(const std::filesystem::path &manifest_path);
 

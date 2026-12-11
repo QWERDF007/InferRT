@@ -75,6 +75,7 @@ struct DinoBackboneCacheKey final
     std::filesystem::path             weights_path{};
     irt::model::ModelRuntime          model_runtime{};
     irt::model::ModelPrecision        model_precision{irt::model::ModelPrecision::FP32};
+    irt::PreprocessBackend            preprocess_backend{};
     int                               encoder_edge{0};
     size_t                            model_batch_size{0};
     uintmax_t                         weights_size{0};
@@ -82,16 +83,18 @@ struct DinoBackboneCacheKey final
 
     bool same(const DinoBackboneCacheKey &other) const
     {
-        return model_name == other.model_name && weights_path == other.weights_path
-            && model_runtime == other.model_runtime && model_precision == other.model_precision
-            && encoder_edge == other.encoder_edge && model_batch_size == other.model_batch_size
-            && weights_size == other.weights_size && weights_mtime == other.weights_mtime;
+        return preprocess_backend == other.preprocess_backend && model_name == other.model_name
+            && weights_path == other.weights_path && model_runtime == other.model_runtime
+            && model_precision == other.model_precision && encoder_edge == other.encoder_edge
+            && model_batch_size == other.model_batch_size && weights_size == other.weights_size
+            && weights_mtime == other.weights_mtime;
     }
 };
 
 DinoBackboneCacheKey makeBackboneCacheKey(const DinoRegionSearchConfig &config)
 {
     DinoBackboneCacheKey key;
+    key.preprocess_backend = config.runtime.preprocess_backend;
     key.model_name        = config.model.model_name;
     key.weights_path      = std::filesystem::absolute(config.model.weights_file).lexically_normal();
     key.model_runtime     = config.runtime.model_runtime;
@@ -205,7 +208,7 @@ DinoBackbone::DinoBackbone(const DinoRegionSearchConfig &config)
     model_->buildOrLoad(config_.model.weights_file.string());
 
     use_device_buffers_ = usesTensorRtRuntime(config_);
-    if (use_device_buffers_)
+    if (use_device_buffers_ || config_.runtime.preprocess_backend == irt::PreprocessBackend::CUDA)
     {
         irt::model::setCudaDevice(config_.runtime.model_runtime.deviceId());
     }
@@ -285,9 +288,10 @@ DinoBackbone::DinoBackbone(const DinoRegionSearchConfig &config)
     signature_.grid_height   = grid_height;
     signature_.grid_width    = grid_width;
 
+    if (config_.runtime.preprocess_backend == irt::PreprocessBackend::CUDA || use_device_buffers_)
+        device_input_.resize(max_batch_size_ * input_elements_per_sample_, irt::TensorDataType::F32);
     if (use_device_buffers_)
     {
-        device_input_.resize(max_batch_size_ * input_elements_per_sample_, irt::TensorDataType::F32);
         device_output_.resize(
             max_batch_size_ * token_count_ * static_cast<size_t>(signature_.channels), irt::TensorDataType::F32);
     }
@@ -298,6 +302,7 @@ DinoBackbone::DinoBackbone(const DinoRegionSearchConfig &config)
 DinoBackbone::~DinoBackbone()
 {
     // 先释放模型上下文，再释放 CUDA 缓冲区，避免后端仍持有执行资源。
+    image_preprocessor_.reset();
     model_.reset();
 }
 
@@ -315,9 +320,10 @@ std::vector<DinoFeatureGrid> DinoBackbone::extract(const std::vector<DinoViewRas
 {
     std::vector<DinoFeatureGrid> grids;
     grids.reserve(rasters.size());
+    cv::Mat uploaded_image;
     const auto append = [&](const size_t begin, const size_t count)
     {
-        auto chunk = extractChunk(rasters, begin, count);
+        auto chunk = extractChunk(rasters, begin, count, uploaded_image);
         grids.insert(grids.end(), std::make_move_iterator(chunk.begin()), std::make_move_iterator(chunk.end()));
     };
 
@@ -357,12 +363,12 @@ std::vector<DinoFeatureGrid> DinoBackbone::extract(const std::vector<DinoViewRas
 }
 
 std::vector<DinoFeatureGrid> DinoBackbone::extractChunk(const std::vector<DinoViewRaster> &rasters,
-                                                        const size_t begin, const size_t count)
+                                                        const size_t begin, const size_t count, cv::Mat &uploaded_image)
 {
     for (size_t index = 0; index < count; ++index)
     {
         const auto &raster = rasters[begin + index];
-        if (raster.chw.size() != input_elements_per_sample_)
+        if (raster.source.empty() && raster.chw.size() != input_elements_per_sample_)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                                  "View raster element count does not match backbone input");
@@ -389,9 +395,34 @@ std::vector<DinoFeatureGrid> DinoBackbone::extractChunk(const std::vector<DinoVi
     const auto channel_count = static_cast<size_t>(signature_.channels);
     const auto expected_elements = count * token_count_ * channel_count;
 
+    const bool gpu           = config_.runtime.preprocess_backend == irt::PreprocessBackend::CUDA;
+    const auto stream_handle = use_device_buffers_ ? model_->resolveExecutionStream() : 0;
+    const auto stream        = reinterpret_cast<cudaStream_t>(stream_handle);
+    if (gpu)
+        model::setCudaDevice(config_.runtime.model_runtime.deviceId());
+    auto spec = dinoViewPreprocessSpec(signature_.encoder_edge, signature_.patch_size);
     for (size_t index = 0; index < count; ++index)
     {
         const auto &raster = rasters[begin + index];
+        if (gpu)
+        {
+            auto *dst = static_cast<float *>(device_input_.data()) + index * input_elements_per_sample_;
+            if (raster.source.empty())
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected device view plan");
+            if (uploaded_image.data != raster.source.data || uploaded_image.size() != raster.source.size()
+                || uploaded_image.step != raster.source.step)
+            {
+                image_preprocessor_.upload(raster.source, stream);
+                uploaded_image = raster.source;
+            }
+            if (raster.roi.empty())
+                model::checkCuda(cudaMemsetAsync(dst, 0, input_elements_per_sample_ * sizeof(float), stream),
+                                 "Clear empty DINO view");
+            else
+                image_preprocessor_.renderView(raster.roi, raster.content, spec, nullptr, 1.f, dst,
+                                               input_elements_per_sample_);
+            continue;
+        }
         std::copy(raster.chw.begin(), raster.chw.end(),
                   host_input_.begin() + static_cast<std::ptrdiff_t>(index * input_elements_per_sample_));
     }
@@ -401,16 +432,15 @@ std::vector<DinoFeatureGrid> DinoBackbone::extractChunk(const std::vector<DinoVi
 
     if (use_device_buffers_)
     {
-        const auto stream_handle = model_->resolveExecutionStream();
-        const auto stream        = reinterpret_cast<cudaStream_t>(stream_handle);
         if (stream == nullptr)
         {
             throw irt::Exception(irt::Status::INVALID_OPERATION, "Backbone requires a valid CUDA stream");
         }
-        irt::model::checkCuda(cudaMemcpyAsync(device_input_.data(), host_input_.data(),
-                                              count * input_elements_per_sample_ * sizeof(float),
-                                              cudaMemcpyHostToDevice, stream),
-                              "cudaMemcpyAsync(backbone input)");
+        if (!gpu)
+            irt::model::checkCuda(
+                cudaMemcpyAsync(device_input_.data(), host_input_.data(),
+                                count * input_elements_per_sample_ * sizeof(float), cudaMemcpyHostToDevice, stream),
+                "cudaMemcpyAsync(backbone input)");
         std::vector<irt::BufferView> buffers{
             irt::BufferView::fromBytes(device_input_.data(), device_input_.sizeBytes(), irt::MemoryKind::DEVICE,
                                        input_names.front()),
@@ -424,6 +454,14 @@ std::vector<DinoFeatureGrid> DinoBackbone::extractChunk(const std::vector<DinoVi
     }
     else
     {
+        if (gpu)
+        {
+            model::checkCuda(
+                cudaMemcpyAsync(host_input_.data(), device_input_.data(),
+                                count * input_elements_per_sample_ * sizeof(float), cudaMemcpyDeviceToHost, stream),
+                "Download DINO views");
+            model::checkCuda(cudaStreamSynchronize(stream), "Wait for DINO views");
+        }
         std::vector<irt::BufferView> buffers{
             irt::BufferView::fromBytes(host_input_.data(), count * input_elements_per_sample_ * sizeof(float),
                                        irt::MemoryKind::HOST, input_names.front()),

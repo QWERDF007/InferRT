@@ -1,5 +1,6 @@
 #include "JsonHelpers.hpp"
 
+#include <SampleSupport.hpp>
 #include <faiss/gpu/GpuIndexFlat.h>
 #include <faiss/gpu/StandardGpuResources.h>
 #include <inferrt/features/RoiFeatureEncoder.hpp>
@@ -52,20 +53,30 @@ void fillFrame(std::vector<RoiFeatureItem> &q, const cv::Mat &im)
 int main(int argc, char **argv)
 try
 {
+    cxxopts::Options options(argv[0], "Evaluate ROI preprocessing and retrieval");
+    irt::samples::addPreprocessOption(options);
+    options.allow_unrecognised_options();
+    const auto parsed     = options.parse(argc, argv);
+    const auto positional = parsed.unmatched();
+    argc                  = int(positional.size()) + 1;
     if (argc < 4 || argc > 6)
     {
         std::cerr << "usage: roi_patch_eval patch16|crop112 ENGINE_OR_WEIGHTS NXNY_SPLIT.json [cluster_count|fixed:K] "
-                     "[index_output]\n";
+                     "[index_output] [--preprocess-backend cpu|cuda]\n";
         return 2;
     }
-    const bool        fixed = argc >= 5 && std::string_view(argv[4]).starts_with("fixed:");
-    int               top   = fixed ? std::stoi(argv[4] + 6) : 1;
-    const std::string mode  = argv[1];
+    const bool        fixed = argc >= 5 && std::string_view(positional[3]).starts_with("fixed:");
+    int               top   = fixed ? std::stoi(positional[3].substr(6)) : 1;
+    const std::string mode  = positional[0];
+    RoiPatchConfig    patchConfig;
+    patchConfig.preprocess_backend = irt::samples::preprocessBackend(
+        parsed, mode == "crop112" ? irt::PreprocessBackend::CPU : irt::PreprocessBackend::CUDA);
     if (mode != "crop112" && mode != "patch16")
         return 2;
     if (((fixed || argc == 6) && mode != "patch16") || top < 1 || top > 50)
         return 2;
-    auto                     doc = irt::internal::json::parseJsonFile(fs::u8path(argv[3]));
+    std::cerr << "Config: preprocess=" << irt::preprocessBackendName(patchConfig.preprocess_backend) << '\n';
+    auto                     doc = irt::internal::json::parseJsonFile(fs::u8path(positional[2]));
     std::vector<Frame>       frames;
     std::vector<std::string> labels;
     size_t                   held = 0;
@@ -96,10 +107,11 @@ try
     if (mode == "crop112")
     {
         RoiFeatureConfig c;
+        c.preprocess_backend     = patchConfig.preprocess_backend;
         c.model_batch_size       = 50;
         c.preprocess.input_width = c.preprocess.input_height = 112;
         c.model_precision                                    = irt::model::ModelPrecision::FP16;
-        encoder   = std::make_unique<RoiFeatureEncoder>(c, fs::u8path(argv[2]));
+        encoder   = std::make_unique<RoiFeatureEncoder>(c, fs::u8path(positional[1]));
         resources = std::make_unique<faiss::gpu::StandardGpuResources>();
         resources->setTempMemory(2u << 20);
         resources->setPinnedMemory(0);
@@ -107,9 +119,9 @@ try
     }
     else
     {
-        lib = std::make_unique<RoiPatchLibrary>(fs::u8path(argv[2]));
+        lib = std::make_unique<RoiPatchLibrary>(fs::u8path(positional[1]), patchConfig);
     }
-    const size_t limit = argc >= 5 && !fixed ? std::stoul(argv[4]) : labels.size();
+    const size_t limit = argc >= 5 && !fixed ? std::stoul(positional[3]) : labels.size();
     if (limit < 2 || limit > labels.size())
         return 2;
     size_t             added = 0;
@@ -135,9 +147,9 @@ try
     auto seconds = std::chrono::duration<double>(Clock::now() - begin).count();
     if (argc == 6 && fixed)
     {
-        lib->saveIndex(fs::u8path(argv[5]));
-        auto restored = std::make_unique<RoiPatchLibrary>(fs::u8path(argv[2]));
-        restored->loadIndex(fs::u8path(argv[5]));
+        lib->saveIndex(fs::u8path(positional[4]));
+        auto restored = std::make_unique<RoiPatchLibrary>(fs::u8path(positional[1]), patchConfig);
+        restored->loadIndex(fs::u8path(positional[4]));
         if (top == 1)
         {
             size_t count = 0, correct = 0;
@@ -171,9 +183,9 @@ try
         {
             if (!lib)
                 throw std::runtime_error("Index reload requires patch gallery");
-            lib->saveIndex(fs::u8path(argv[5]));
-            RoiPatchLibrary loaded(fs::u8path(argv[2]));
-            loaded.loadIndex(fs::u8path(argv[5]));
+            lib->saveIndex(fs::u8path(positional[4]));
+            RoiPatchLibrary loaded(fs::u8path(positional[1]), patchConfig);
+            loaded.loadIndex(fs::u8path(positional[4]));
             auto replay = loaded.cluster(config);
             if (result.labels != replay.labels || result.probabilities != replay.probabilities)
                 throw std::runtime_error("Cluster roundtrip mismatch");

@@ -79,6 +79,10 @@ void validateStageMemory(const PipelinePlan::Node &node, const std::unordered_ma
                                      "H2D operator must transfer host inputs to device outputs: %s", name.c_str());
             }
             break;
+        case PipelineStage::MODEL_INPUT_D2H:
+            if (memory != (input ? MemoryKind::DEVICE : MemoryKind::HOST))
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Model input download requires DEVICE to HOST");
+            break;
         case PipelineStage::CUDA_PREPROCESS:
         case PipelineStage::CUDA_POSTPROCESS:
             if (memory != MemoryKind::DEVICE)
@@ -128,6 +132,8 @@ void OperatorRegistry::validate(const std::string_view type, const NodeConfig &c
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unknown operator type: %s", std::string(type).c_str());
     }
     const auto &contract = found->second.contract;
+    if (config.device_scratch_bytes && contract.stage != PipelineStage::CUDA_PREPROCESS && contract.stage != PipelineStage::CUDA_POSTPROCESS)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Device scratch requires a CUDA compute stage");
     if (contract.input_count != config.inputs.size() || contract.output_count != config.outputs.size())
     {
         throw irt::Exception(
@@ -142,7 +148,8 @@ void OperatorRegistry::validate(const std::string_view type, const NodeConfig &c
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "CPU pipeline operator has an invalid execution stage");
     }
     if (contract.kind == ExecutionKind::CUDA && contract.stage != PipelineStage::H2D
-        && contract.stage != PipelineStage::CUDA_PREPROCESS && contract.stage != PipelineStage::CUDA_POSTPROCESS)
+        && contract.stage != PipelineStage::CUDA_PREPROCESS && contract.stage != PipelineStage::MODEL_INPUT_D2H
+        && contract.stage != PipelineStage::CUDA_POSTPROCESS)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "CUDA pipeline operator has an invalid execution stage");
     }

@@ -1,12 +1,14 @@
 #pragma once
 #include <inferrt/core/Exception.hpp>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <filesystem>
 #include <fstream>
 #include <random>
 #include <span>
+#include <type_traits>
 #include <vector>
 
 namespace irt::features::patch {
@@ -34,10 +36,19 @@ struct PatchIndex
         valid.resize(n * 16);
     }
 
-    uint64_t checksum() const
+    // Hash each block while it is hot from I/O; the on-disk checksum covers every payload byte.
+    template<class T, class Transfer>
+    static void transfer(T *data, size_t bytes, uint64_t &hash, Transfer io)
     {
-        auto h = fingerprint({reinterpret_cast<const char *>(ids.data()), ids.size() * 8});
-        return fingerprint(valid, fingerprint(patch, fingerprint(cls, h)));
+        auto *p = reinterpret_cast<std::conditional_t<std::is_const_v<T>, const char, char> *>(data);
+        while (bytes)
+        {
+            const auto n = std::min<size_t>(bytes, 64 * 1024);
+            io(p, n);
+            hash = fingerprint({p, n}, hash);
+            p += n;
+            bytes -= n;
+        }
     }
 
     void save(const std::filesystem::path &path) const
@@ -47,10 +58,17 @@ struct PatchIndex
         try
         {
             std::ofstream           f(tmp, std::ios::binary | std::ios::trunc);
-            std::array<uint64_t, 5> hdr{magic, engine, stride, ids.size(), checksum()};
+            std::array<uint64_t, 5> hdr{magic, engine, stride, ids.size(), 0};
             f.write(reinterpret_cast<const char *>(hdr.data()), sizeof(hdr));
-            f.write(reinterpret_cast<const char *>(ids.data()), ids.size() * 8);
-            for (auto p : {&cls, &patch, &valid}) f.write(p->data(), p->size());
+            uint64_t hash  = fingerprint({});
+            auto     write = [&](const char *p, size_t n)
+            {
+                f.write(p, n);
+            };
+            transfer(ids.data(), ids.size() * sizeof(int64_t), hash, write);
+            for (auto p : {&cls, &patch, &valid}) transfer(p->data(), p->size(), hash, write);
+            f.seekp(4 * sizeof(uint64_t));
+            f.write(reinterpret_cast<const char *>(&hash), sizeof(hash));
             f.close();
             if (!f)
                 throw Exception(Status::INVALID_OPERATION, "Cannot write ROI index");
@@ -74,11 +92,19 @@ struct PatchIndex
         if (!f || hdr[0] != magic || hdr[1] != engine || hdr[2] != stride || hdr[3] > INT32_MAX || !hdr[3]
             || uint64_t(length) != sizeof(hdr) + hdr[3] * (24 + 34 * stride))
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "Incompatible or truncated ROI index");
-        resize(hdr[3]);
-        f.read(reinterpret_cast<char *>(ids.data()), ids.size() * 8);
-        for (auto p : {&cls, &patch, &valid}) f.read(p->data(), p->size());
-        if (!f || checksum() != hdr[4])
+        PatchIndex next{engine, stride};
+        next.resize(hdr[3]);
+        uint64_t hash = fingerprint({});
+        auto     read = [&](char *p, size_t n)
+        {
+            if (!f.read(p, n))
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Incomplete ROI index");
+        };
+        transfer(next.ids.data(), next.ids.size() * sizeof(int64_t), hash, read);
+        for (auto p : {&next.cls, &next.patch, &next.valid}) transfer(p->data(), p->size(), hash, read);
+        if (hash != hdr[4])
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "Damaged ROI index");
+        *this = std::move(next);
     }
 };
 } // namespace irt::features::patch

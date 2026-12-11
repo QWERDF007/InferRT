@@ -13,7 +13,7 @@ inline constexpr const char *kDefaultFeatureModelName = "resnet18";
 inline constexpr const char *kDefaultFeatureLayerName = "layer4";
 inline constexpr size_t kDefaultFeatureModelBatchSize = 1;
 
-enum class PreprocessBackend { CPU, GPU };
+using irt::PreprocessBackend;
 enum class FeatureNorm { None, L1, L2 };
 
 struct FeatureExtractionConfig
@@ -28,7 +28,7 @@ struct FeatureExtractionConfig
     size_t model_batch_size{kDefaultFeatureModelBatchSize};
 };
 
-INFERRT_FEATURES_API const char *preprocessBackendName(PreprocessBackend backend) noexcept;
+using irt::preprocessBackendName;
 INFERRT_FEATURES_API const char *featureNormName(FeatureNorm norm) noexcept;
 INFERRT_FEATURES_API bool usesTensorRtModelBackend(const FeatureExtractionConfig &config) noexcept;
 INFERRT_FEATURES_API void validateFeatureExtractionConfig(FeatureExtractionConfig &config, const char *owner_name);

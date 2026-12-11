@@ -1,5 +1,6 @@
 add_inferrt_test(engine
     PRIVATE_LIBS
+        inferrt_vision
         GTest::gtest_main
         GTest::gmock
         inferrt_core

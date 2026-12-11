@@ -15,6 +15,7 @@ add_plugin_library(features
         ${CMAKE_CURRENT_SOURCE_DIR}/../internal
 
     PRIVATE_LIBS
+        inferrt_vision
         $<BUILD_INTERFACE:inferrt_json_internal>
         inferrt_cvcuda
         CUDA::cublas

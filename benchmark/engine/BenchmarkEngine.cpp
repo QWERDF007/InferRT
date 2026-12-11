@@ -1,3 +1,4 @@
+#include "../../samples/common/SampleSupport.hpp"
 #include "EngineExample.hpp"
 
 #include <cuda_runtime_api.h>
@@ -161,13 +162,14 @@ int main(int argc, char **argv)
         "warmup", "Warmup iterations", cxxopts::value<int>()->default_value("10"))(
         "repeat", "Measured iterations", cxxopts::value<int>()->default_value("100"))(
         "inflight", "Maximum asynchronous engine requests", cxxopts::value<int>()->default_value("8"))(
+        "preprocess-backend", "Image preprocessing backend (cpu, cuda)", cxxopts::value<std::string>())(
         "preprocess", "Engine preprocessing backend: cpu, cuda, or both",
         cxxopts::value<std::string>()->default_value("cpu"))("input-size", "Optional square input size override",
                                                              cxxopts::value<int>()->default_value("0"))(
         "batch-min", "Optional dynamic batch profile minimum", cxxopts::value<int>()->default_value("0"))(
         "batch-opt", "Optional dynamic batch profile optimum", cxxopts::value<int>()->default_value("0"))(
         "batch-max", "Optional dynamic batch profile maximum", cxxopts::value<int>()->default_value("0"))("help",
-                                                                                                         "Show help");
+                                                                                                          "Show help");
 
     options.add_options()("max-wait-us", "Maximum time to wait for batching (0 dispatches immediately)", cxxopts::value<int>());
     const auto args = options.parse(argc, argv);
@@ -200,7 +202,7 @@ int main(int argc, char **argv)
         const int  warmup     = args["warmup"].as<int>();
         const int  repeat     = args["repeat"].as<int>();
         const int  inflight   = args["inflight"].as<int>();
-        const auto preprocess = args["preprocess"].as<std::string>();
+        const auto preprocess = irt::samples::resolvePreprocessMode(args, true);
         auto       config     = irt::sample::engine::makeConfig(args["example"].as<std::string>(),
                                                                 args["engine"].as<std::string>(), args["device"].as<int>(),
                                                                 args["input-size"].as<int>(), args["batch-min"].as<int>(),
@@ -215,10 +217,6 @@ int main(int argc, char **argv)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                                  "warmup/repeat/inflight are invalid for the engine queue capacity");
-        }
-        if (preprocess != "cpu" && preprocess != "cuda" && preprocess != "both")
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "--preprocess must be cpu, cuda, or both");
         }
 
         std::cout << "Timed scope excludes image decode, model/engine loading, allocation, and warmup. "

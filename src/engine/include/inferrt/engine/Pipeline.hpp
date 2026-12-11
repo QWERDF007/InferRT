@@ -54,6 +54,7 @@ enum class PipelineStage
     CPU_PREPROCESS,
     H2D,
     CUDA_PREPROCESS,
+    MODEL_INPUT_D2H, ///< Transfer prepared inputs to a host model before inference.
     CUDA_POSTPROCESS,
     CPU_POSTPROCESS,
 };
@@ -105,6 +106,7 @@ struct INFERRT_ENGINE_API NodeConfig
     std::vector<std::string> inputs;
     std::vector<std::string> outputs;
     std::any                 parameters;
+    size_t device_scratch_bytes{}; ///< Temporary storage shared by serial requests at this CUDA compute node.
 };
 
 /**
@@ -135,6 +137,8 @@ struct INFERRT_ENGINE_API OperatorContext
     const TypedTensorInputMap *typed_inputs{nullptr};
     /// 当前请求在 CPU_POSTPROCESS 阶段写入的强类型输出张量表（对应 InferenceResult::tensors）。
     TypedResultMap            *typed_results{nullptr};
+    void *device_scratch{};
+    size_t device_scratch_bytes{};
 
     /**
      * @brief 解析指定张量在当前请求下的有效描述符（优先采用运行时动态形状）。

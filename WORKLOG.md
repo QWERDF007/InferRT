@@ -54,6 +54,27 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-11 — 预处理二轮整改：索引契约、上传失败与 SDK 边界
+
+1. **目标**：落实[二轮方案](docs/cuda_preprocess_second_review_plan.md)，按公开契约区分严格加载与自动重建，统一设备失败语义及样例摘要。
+2. **状态**：目录与显式 ID 图库共用一次扫描/校验，兼容即复用、失配重建、损坏报错；严格加载验证权重但延迟初始化模型。上传参数错误保留旧帧，传输失败清空状态；model 私有使用 vision，运行时仍需该 DLL。
+3. **验证证据**：`ctest --test-dir build/engine-validation -C Release -R "^inferrt_test_(cvcuda|model|engine)$"` 3/3；Release search CTest 使用真实 ResNet18、DINOv3，48 项通过，包含移库和按 ID 重建；设备错误与 portable 权重定向用例通过。`pytest tests/python/test_onnx_sample_input.py` 两个后端均通过；DINO CLI 的 stdout 两次解析为 completed JSON，各返回两项。安装后仅请求 model 的 CMake 消费者编译且运行；禁用 CUDA 的 vision 单测通过。`python tools/quality_gates.py` 零发现，`git diff --check` 通过。
+4. **下一步**：接入常规 Release 构建与 SDK 验收；生产负载性能沿用[上轮基准](benchmark/cvcuda/preprocess.md)，本轮未重测吞吐。已有 vtest 指针和本地启动脚本保留，不属于本次变更。
+
+### 2026-12-11 — CUDA 预处理审查整改与真实数据验收
+
+1. **目标**：按[审查方案](docs/cuda_preprocess_review_and_remediation_plan.md)统一 CPU/CUDA 像素和几何语义，消除跨帧复用风险，并使检索索引可迁移。
+2. **当前状态**：CPU 张量预处理可在禁用 CUDA 的 vision 组件中独立构建；Engine 每个 Slot 复用一份设备暂存区。DINO 同地址覆写、半像素边界、多掩膜上传及跨流重置已覆盖。图库清单按相对路径与特征语义验证，Patch 索引保留全载荷校验。
+3. **验证证据**：Release 的真实 DINO/ROI 定向测试 6/6，Engine GPU 与样例配置 8/8；单独禁用 CUDA 的 vision 张量测试通过。`ctest -C Release` 分批验证 core、cvcuda、model、engine、features、search 六个目标均通过（features 使用 DINOv3 S16 绝对路径）；`inferrt_sample_sam` 实跑 EdgeSAM 和 SAM2.1 Small，两组 CPU/CUDA 掩膜叠加图各自 SHA-256 相同。`python tools/quality_gates.py` 零发现，`git diff --check` 通过。ResNet18 CPU 建库后迁移目录，以 CUDA 和不同 batch 重载，Top‑2 仍为 0/1；改变图库时间戳明确拒绝加载。RTX 4060 上完成 48 种预处理配置各 3 次重复，预热后 staging 扩容均为 0；[基准报告](benchmark/cvcuda/preprocess.md)记录测量边界与复现命令。
+4. **下一步**：以生产分辨率、ROI 分布和实际的锁页输入比例复测尾延迟；本轮未做多卡或 7×24 小时长稳验证。
+
+### 2026-12-11 — CPU/CUDA 预处理对齐及业务接入
+
+1. **目标**：按[对齐方案](docs/cuda_preprocess_alignment_plan.md)，让 Engine、模型样例、特征提取和检索按同一图像语义切换预处理设备。
+2. **当前状态**：共享带步长的设备图像执行器、可复用上传工作区和 SAM 规范已接入；Host 模型显式回传，检索索引按数值语义匹配。真实 RTX 4060 验证覆盖整图、多 ROI、DINO 精匹配和 SAM；工作树未提交。
+3. **验证证据**：Release 下 `ctest --test-dir build/engine-validation -C Release -R "^inferrt_test_(engine|features|cvcuda)$"` 3/3；带 `ROI_DINO_WEIGHTS` 的 search CTest 及 `RoiSemanticTest.*` 均通过。ResNet18 六图索引 CPU 建库、CUDA 直接重载，Top-3 同为 0/1/5；DINO 两图索引完成 64/64 候选，前三框、排名相同、分差 <5e-6；EdgeSAM 与 SAM2.1 Small 各自两种后端的输出 PNG 哈希相同。`inferrt_benchmark_cuda_ops` 比较 20 个单图和 28 个批/ROI 配置，扩容为 0；[报告](benchmark/cvcuda/preprocess.md)含命令、分位数和 Engine 端到端结果。`python tools/quality_gates.py` 零发现，`git diff --check` 通过。
+4. **下一步**：用生产数据测目标设备的批大小、ROI 数和尾延迟；结果不覆盖多卡、长稳、完整精度数据集或方案中所有模型的端到端性能组合。
+
 ### 2026-12-10 — Engine 审查整改与真实 GPU 回归
 
 1. **目标**：落实 [Engine 审查整改方案](docs/engine_review_remediation_plan.md) #1–#10，验证资源释放、启动回滚、输入输出契约和显存预算。

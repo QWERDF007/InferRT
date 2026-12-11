@@ -527,38 +527,6 @@ TEST(BuiltinOperatorTest, CopiesNonContinuousImageByRows)
     EXPECT_EQ(output, expected);
 }
 
-TEST(ImagePipelineTest, MaterializesCenterCropStage)
-{
-    irt::engine::EngineConfig config = makeConfig();
-    config.preprocess.backend       = irt::PreprocessBackend::CUDA;
-    config.preprocess.source_width  = 4;
-    config.preprocess.source_height = 2;
-    config.preprocess.input_width   = 2;
-    config.preprocess.input_height  = 2;
-    config.preprocess.padding_mode  = irt::PaddingMode::CenterCrop;
-
-    const auto plan = irt::engine::makeImagePipeline(config.preprocessSpec());
-    ASSERT_NE(plan, nullptr);
-
-    const auto crop_node = std::find_if(plan->nodes().begin(), plan->nodes().end(),
-                                        [](const irt::engine::PipelinePlan::Node &node) {
-                                            return node.type == "cuda.center_crop";
-                                        });
-    ASSERT_NE(crop_node, plan->nodes().end());
-    ASSERT_EQ(crop_node->config.inputs.size(), 1U);
-    ASSERT_EQ(crop_node->config.outputs.size(), 1U);
-    EXPECT_EQ(crop_node->config.inputs.front(), "resized_source");
-    EXPECT_EQ(crop_node->config.outputs.front(), "cropped_source");
-
-    const auto &tensors = plan->tensors();
-    ASSERT_TRUE(tensors.contains("resized_source"));
-    ASSERT_TRUE(tensors.contains("cropped_source"));
-    EXPECT_EQ(tensors.at("resized_source").width(), 4);
-    EXPECT_EQ(tensors.at("resized_source").height(), 2);
-    EXPECT_EQ(tensors.at("cropped_source").width(), 2);
-    EXPECT_EQ(tensors.at("cropped_source").height(), 2);
-}
-
 TEST(BuiltinOperatorTest, CropToInputValidatesModeGeometryAndDestinationCapacity)
 {
     using namespace irt::engine;
@@ -604,19 +572,13 @@ TEST(BuiltinOperatorTest, CenterCropCopiesCenteredPixels)
     config.preprocess.input_height   = 2;
     config.preprocess.padding_mode   = irt::PaddingMode::CenterCrop;
 
-    const auto plan = irt::engine::makeImagePipeline(config.preprocessSpec());
-    ASSERT_NE(plan, nullptr);
-    const auto crop_node = std::find_if(plan->nodes().begin(), plan->nodes().end(),
-                                        [](const irt::engine::PipelinePlan::Node &node) {
-                                            return node.type == "cuda.center_crop";
-                                        });
-    ASSERT_NE(crop_node, plan->nodes().end());
-    const auto node_index = static_cast<size_t>(std::distance(plan->nodes().begin(), crop_node));
-    auto       operators  = plan->createOperators();
-    ASSERT_EQ(operators.size(), plan->nodes().size());
-
-    const auto &source_desc      = plan->tensors().at("resized_source");
-    const auto &destination_desc = plan->tensors().at("cropped_source");
+    using namespace irt::engine;
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+    auto                 op = registry->create("cuda.center_crop",
+                                               {{"resized_source"}, {"cropped_source"}, CenterCropOptions{config.preprocess}});
+    const TensorDesc     source_desc{TensorDataType::U8, TensorLayout::HWC, MemoryKind::DEVICE, 4, 2, 3};
+    const TensorDesc     destination_desc{TensorDataType::U8, TensorLayout::HWC, MemoryKind::DEVICE, 2, 2, 3};
     std::vector<uint8_t> source(source_desc.byteSize());
     for (size_t index = 0; index < source.size(); ++index)
     {
@@ -640,54 +602,13 @@ TEST(BuiltinOperatorTest, CenterCropCopiesCenteredPixels)
     irt::engine::TensorInputMap inputs;
     irt::engine::OperatorContext context{0, 1, 0, nullptr, nullptr, tensors, results, &inputs, nullptr, 0};
 
-    ASSERT_NO_THROW(operators[node_index]->executeWithContract(context, plan->nodes()[node_index].contract));
+    ASSERT_NO_THROW(op->execute(context));
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     ASSERT_EQ(cudaMemcpy(output.data(), d_output, output.size(), cudaMemcpyDeviceToHost), cudaSuccess);
     EXPECT_EQ(output, expected);
 
     cudaFree(d_source);
     cudaFree(d_output);
-}
-
-TEST(ImagePipelineTest, ConvertsChannelsBeforeLetterbox)
-{
-    irt::engine::EngineConfig config = makeConfig();
-    config.preprocess.backend        = irt::PreprocessBackend::CUDA;
-    config.preprocess.source_width   = 4;
-    config.preprocess.source_height  = 2;
-    config.preprocess.input_width    = 2;
-    config.preprocess.input_height   = 2;
-    config.preprocess.input_channels = 3;
-    config.preprocess.source_channels = 4;
-    config.preprocess.src_color       = irt::ColorFormat::BGRA;
-    config.preprocess.dst_color       = irt::ColorFormat::RGB;
-    config.preprocess.padding_mode    = irt::PaddingMode::Letterbox;
-
-    const auto plan = irt::engine::makeImagePipeline(config.preprocessSpec());
-    ASSERT_NE(plan, nullptr);
-
-    const auto color_node = std::find_if(plan->nodes().begin(), plan->nodes().end(),
-                                         [](const irt::engine::PipelinePlan::Node &node) {
-                                             return node.type == "cvcuda.cvt_color";
-                                         });
-    const auto letterbox_node = std::find_if(plan->nodes().begin(), plan->nodes().end(),
-                                             [](const irt::engine::PipelinePlan::Node &node) {
-                                                 return node.type == "cvcuda.letterbox";
-                                             });
-    ASSERT_NE(color_node, plan->nodes().end());
-    ASSERT_NE(letterbox_node, plan->nodes().end());
-    ASSERT_EQ(color_node->config.outputs.front(), "converted_source");
-    ASSERT_EQ(letterbox_node->config.inputs.front(), "converted_source");
-
-    const auto &tensors = plan->tensors();
-    ASSERT_TRUE(tensors.contains("converted_source"));
-    EXPECT_EQ(tensors.at("converted_source").width(), 4);
-    EXPECT_EQ(tensors.at("converted_source").height(), 2);
-    EXPECT_EQ(tensors.at("converted_source").channels(), 3);
-
-    const auto &letterbox_options = std::any_cast<const irt::engine::LetterBoxOptions &>(letterbox_node->config.parameters);
-    EXPECT_EQ(letterbox_options.preprocess.src_color, irt::ColorFormat::RGB);
-    EXPECT_EQ(letterbox_options.preprocess.source_channels, 3);
 }
 
 TEST(EngineConfigTest, LoadsMaxSourceBoundsFromJson)
@@ -818,10 +739,7 @@ TEST(ImagePipelineTest, BuildsDynamicCudaPipelinesFromMaxSourceBounds)
         EXPECT_EQ(tensors.at("host_image").height(), 12);
         EXPECT_EQ(tensors.at("device_image").width(), 16);
         EXPECT_EQ(tensors.at("device_image").height(), 12);
-        ASSERT_TRUE(tensors.contains("converted_source"));
-        EXPECT_EQ(tensors.at("converted_source").width(), 16);
-        EXPECT_EQ(tensors.at("converted_source").height(), 12);
-        EXPECT_EQ(tensors.at("converted_source").channels(), 3);
+        EXPECT_GE(plan->nodes().back().config.device_scratch_bytes, size_t(16 * 12 * 3));
     }
 
     // 2. Dynamic CUDA CenterCrop writes only the final crop window.
@@ -837,8 +755,8 @@ TEST(ImagePipelineTest, BuildsDynamicCudaPipelinesFromMaxSourceBounds)
         const auto plan = irt::engine::makeImagePipeline(config.preprocessSpec());
         ASSERT_NE(plan, nullptr);
         const auto &tensors = plan->tensors();
-        EXPECT_EQ(tensors.at("resized_source").width(), 4);
-        EXPECT_EQ(tensors.at("resized_source").height(), 10);
+        EXPECT_EQ(tensors.at("model_input").width(), 4);
+        EXPECT_EQ(tensors.at("model_input").height(), 10);
         EXPECT_FALSE(tensors.contains("cropped_source"));
     }
 }

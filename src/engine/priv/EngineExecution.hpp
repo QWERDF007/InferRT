@@ -16,7 +16,7 @@
 
 namespace irt::engine::priv {
 
-void executePipelineStage(const std::vector<std::unique_ptr<IOperator>> &operators,
+void executePipelineStage(const Slot &slot,
                           const std::vector<PipelinePlan::Node>         &nodes,
                           PipelineStage stage, BatchState &batch, int device_id,
                           cudaStream_t stream, TensorViewMap &tensors, ResultMap &results);

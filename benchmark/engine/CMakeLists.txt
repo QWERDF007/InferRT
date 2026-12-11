@@ -1,5 +1,6 @@
 add_inferrt_benchmark(engine
     PRIVATE_LIBS
+        inferrt_vision
         cxxopts::cxxopts
         inferrt_engine
         inferrt_model

@@ -24,18 +24,6 @@ namespace {
 using irt::cvcuda::test::AssertInferRTSuccess;
 
 /**
- * @brief 使用 BORDER_REPLICATE 规则裁剪一维坐标。
- *
- * @param p 原始坐标。
- * @param len 有效长度。
- * @return 裁剪后的合法坐标。
- */
-int borderReplicate(int p, int len)
-{
-    return std::min(std::max(p, 0), len - 1);
-}
-
-/**
  * @brief 生成二维 Gaussian 自适应阈值权重。
  *
  * 使用 OpenCV 的一维高斯核做外积，得到与 CUDA gaussian 分支输入一致的二维权重表。
@@ -62,8 +50,7 @@ std::vector<float> makeGaussianWeights(int block_size)
 /**
  * @brief 在 CPU 上生成 AdaptiveThreshold 参考结果。
  *
- * 参考实现显式复现 CUDA kernel 的边界处理、delta 取整策略和 percentage 判断规则，
- * 用于逐元素验证 GPU 输出。
+ * 标准模式逐通道调用项目链接的 OpenCV；percentage 使用独立的像素窗口参考。
  *
  * @param src HWC 布局的 uint8 输入图像。
  * @param maxval 阈值命中时写入的最大值。
@@ -71,20 +58,27 @@ std::vector<float> makeGaussianWeights(int block_size)
  * @param threshold_type 二值化类型。
  * @param block_size 自适应窗口尺寸。
  * @param param mean/gaussian 分支表示 C，percentage 分支表示比例。
- * @param weights gaussian 分支使用的二维权重表。
  * @return 与输入尺寸和通道数一致的 HWC uint8 参考输出。
  */
 std::vector<uint8_t> makeAdaptiveThresholdReference(const cv::Mat &src, double maxval, int adaptive_method,
-                                                    int threshold_type, int block_size, double param,
-                                                    const std::vector<float> &weights = {})
+                                                    int threshold_type, int block_size, double param)
 {
+    if (adaptive_method != irt::cvcuda::ADAPTIVE_THRESH_PERCENTAGE)
+    {
+        std::vector<cv::Mat> planes;
+        cv::split(src, planes);
+        for (auto &plane : planes)
+            cv::adaptiveThreshold(plane, plane, maxval, adaptive_method, threshold_type, block_size, param);
+        cv::Mat expected;
+        cv::merge(planes, expected);
+        return {expected.data, expected.data + expected.total() * expected.elemSize()};
+    }
     const int     width     = src.cols;
     const int     height    = src.rows;
     const int     channels  = src.channels();
     const int     radius    = block_size / 2;
     const uint8_t max_value = cv::saturate_cast<uint8_t>(maxval);
     const bool    inverse   = threshold_type == cv::THRESH_BINARY_INV;
-    const int     delta     = inverse ? static_cast<int>(std::floor(param)) : static_cast<int>(std::ceil(param));
 
     std::vector<uint8_t> ref(static_cast<size_t>(width) * height * channels);
 
@@ -98,8 +92,6 @@ std::vector<uint8_t> makeAdaptiveThresholdReference(const cv::Mat &src, double m
                 const int     base      = (y * width + x) * channels + c;
                 const uint8_t src_value = src_row[x * channels + c];
 
-                if (adaptive_method == irt::cvcuda::ADAPTIVE_THRESH_PERCENTAGE)
-                {
                     const int y1    = std::max(y - radius, 0);
                     const int y2    = std::min(y + radius, height - 1);
                     const int x1    = std::max(x - radius, 0);
@@ -118,35 +110,6 @@ std::vector<uint8_t> makeAdaptiveThresholdReference(const cv::Mat &src, double m
 
                     const bool below = static_cast<double>(src_value) * count < static_cast<double>(sum) * param;
                     ref[base]        = (below == inverse) ? max_value : 0;
-                    continue;
-                }
-
-                double sum = 0.0;
-                for (int ky = -radius; ky <= radius; ++ky)
-                {
-                    const int      yy  = borderReplicate(y + ky, height);
-                    const uint8_t *row = src.ptr<uint8_t>(yy);
-                    for (int kx = -radius; kx <= radius; ++kx)
-                    {
-                        const int     xx    = borderReplicate(x + kx, width);
-                        const uint8_t value = row[xx * channels + c];
-                        if (adaptive_method == cv::ADAPTIVE_THRESH_GAUSSIAN_C)
-                        {
-                            sum += weights[static_cast<size_t>(ky + radius) * block_size + (kx + radius)] * value;
-                        }
-                        else
-                        {
-                            sum += value;
-                        }
-                    }
-                }
-
-                const double  mean_value = adaptive_method == cv::ADAPTIVE_THRESH_GAUSSIAN_C
-                                             ? sum
-                                             : sum / static_cast<double>(block_size * block_size);
-                const uint8_t mean       = cv::saturate_cast<uint8_t>(mean_value);
-                const bool    foreground = static_cast<int>(src_value) > static_cast<int>(mean) - delta;
-                ref[base]                = (foreground != inverse) ? max_value : 0;
             }
         }
     }
@@ -170,7 +133,7 @@ void runAdaptiveThresholdTest(int width, int height, int channels, double maxval
     cv::randu(src, cv::Scalar::all(0), cv::Scalar::all(255));
 
     const std::vector<uint8_t> ref
-        = makeAdaptiveThresholdReference(src, maxval, adaptive_method, threshold_type, block_size, param, weights);
+        = makeAdaptiveThresholdReference(src, maxval, adaptive_method, threshold_type, block_size, param);
 
     const size_t bytes         = static_cast<size_t>(width) * height * channels * sizeof(uint8_t);
     const size_t weights_bytes = weights.size() * sizeof(float);
@@ -310,4 +273,47 @@ TEST(AdaptiveThresholdFunctionEdgeCaseTest, RejectsInvalidChannels)
 
     cudaFree(d_src);
     cudaFree(d_dst);
+}
+
+TEST(AdaptiveThresholdFunctionTest, SeparableGaussianMatchesOpenCvAcrossPitchedRows)
+{
+    cv::Mat parent(37, 83, CV_8U);
+    cv::RNG(9).fill(parent, cv::RNG::UNIFORM, 0, 256);
+    const cv::Mat roi    = parent(cv::Rect(7, 2, 65, 31));
+    cv::Mat       filter = cv::getGaussianKernel(11, 0, CV_32F);
+    uint8_t      *src = nullptr, *dst = nullptr;
+    float        *weights = nullptr, *scratch = nullptr;
+    ASSERT_EQ(cudaMalloc(&src, parent.total()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dst, parent.total()), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&scratch, roi.total() * 4), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&weights, 11 * 4), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(src, parent.data, parent.total(), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(weights, filter.ptr<float>(), 11 * 4, cudaMemcpyHostToDevice), cudaSuccess);
+    for (auto mode : {cv::THRESH_BINARY, cv::THRESH_BINARY_INV})
+    {
+        cv::Mat oracle, actual(roi.size(), CV_8U);
+        cv::adaptiveThreshold(roi.clone(), oracle, 123, cv::ADAPTIVE_THRESH_GAUSSIAN_C, mode, 11, -1.25);
+        EXPECT_TRUE(AssertInferRTSuccess(irt::cvcuda::adaptiveThresholdGaussian(
+            {src + (roi.data - parent.data), roi.cols, roi.rows, parent.step[0]}, dst, parent.step[0], 1, 123, mode, 11,
+            -1.25, weights, scratch, roi.total())));
+        ASSERT_EQ(cudaMemcpy2D(actual.data, actual.step, dst, parent.step, roi.cols, roi.rows, cudaMemcpyDeviceToHost),
+                  cudaSuccess);
+        EXPECT_EQ(cv::countNonZero(actual != oracle), 0);
+    }
+    cudaFree(src);
+    cudaFree(dst);
+    cudaFree(scratch);
+    cudaFree(weights);
+}
+
+TEST(AdaptiveThresholdStatus, MovedFromSetsLastError)
+{
+    irt::cvcuda::AdaptiveThreshold<uint8_t> source;
+    auto destination = std::move(source);
+    ASSERT_NE(destination.handle(), nullptr);
+    (void)irt::GetLastError();
+    EXPECT_EQ(source(nullptr, nullptr, {1, 1}, 1, 255., 0, 0, 3, 0.), IRT_ERROR_NOT_IMPLEMENTED);
+    char message[IRT_MAX_STATUS_MESSAGE_LENGTH]{};
+    EXPECT_EQ(irt::GetLastErrorMessage(message, sizeof(message)), IRT_ERROR_NOT_IMPLEMENTED);
+    EXPECT_NE(message[0], '\0');
 }

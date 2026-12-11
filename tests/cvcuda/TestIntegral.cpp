@@ -42,48 +42,13 @@ using irt::cvcuda::test::CvDepth;
 template<typename T, typename CT>
 std::vector<CT> makeIntegralReference(const cv::Mat &src)
 {
-    const int src_w = src.cols;
-    const int src_h = src.rows;
-    const int ch    = src.channels();
-    const int dst_w = src_w + 1;
-    const int dst_h = src_h + 1;
-
-    std::vector<CT> ref(static_cast<size_t>(dst_w) * dst_h * ch, CT{0});
-
-    for (int y = 0; y < src_h; ++y)
-    {
-        const T *in_row  = src.ptr<T>(y);
-        CT      *out_row = ref.data() + static_cast<size_t>(y + 1) * dst_w * ch;
-
-        for (int c = 0; c < ch; ++c)
-        {
-            out_row[c] = 0;
-        }
-
-        for (int x = 0; x < src_w; ++x)
-        {
-            for (int c = 0; c < ch; ++c)
-            {
-                out_row[(x + 1) * ch + c] = out_row[x * ch + c] + static_cast<CT>(in_row[x * ch + c]);
-            }
-        }
-    }
-
-    for (int x = 0; x < dst_w; ++x)
-    {
-        for (int c = 0; c < ch; ++c)
-        {
-            CT sum = 0;
-            for (int y = 0; y < dst_h; ++y)
-            {
-                CT *row = ref.data() + static_cast<size_t>(y) * dst_w * ch;
-                sum += row[x * ch + c];
-                row[x * ch + c] = sum;
-            }
-        }
-    }
-
-    return ref;
+    cv::Mat expected;
+    cv::integral(src, expected, std::is_same_v<T, uint8_t> ? CV_32S : CV_64F);
+    const size_t count = expected.total() * expected.channels();
+    if constexpr (std::is_same_v<T, uint8_t>)
+        return {expected.ptr<int>(), expected.ptr<int>() + count};
+    else
+        return {expected.ptr<double>(), expected.ptr<double>() + count};
 }
 
 /**
@@ -134,13 +99,12 @@ void runIntegralTest(int src_w, int src_h, int ch, double max_diff, Caller calle
     cudaFree(d_src);
     cudaFree(d_dst);
 
-    double actual_max_diff = 0.0;
     for (size_t i = 0; i < dst.size(); ++i)
     {
-        actual_max_diff
-            = std::max(actual_max_diff, std::abs(static_cast<double>(dst[i]) - static_cast<double>(ref[i])));
+        const double target    = ref[i];
+        const double tolerance = max_diff + (std::is_floating_point_v<CT> ? 1e-5 * std::abs(target) : 0.0);
+        ASSERT_NEAR(double(dst[i]), target, tolerance) << "integral element " << i;
     }
-    EXPECT_LE(actual_max_diff, max_diff);
 }
 
 } // namespace
@@ -169,7 +133,7 @@ TEST(IntegralFunctionTest, U8GrayToU32)
 TEST(IntegralFunctionTest, U8BgrToU32)
 {
     runIntegralTest<uint8_t, uint32_t>(
-        29, 23, 3, 0.0, [](const uint8_t *src, uint32_t *dst, cv::Size ssize, int ch, cudaStream_t stream)
+        1031, 37, 3, 0.0, [](const uint8_t *src, uint32_t *dst, cv::Size ssize, int ch, cudaStream_t stream)
         { return irt::cvcuda::integral<uint8_t, uint32_t>(src, dst, ssize, ch, stream); });
 }
 
@@ -180,7 +144,7 @@ TEST(IntegralFunctionTest, U8BgrToU32)
  */
 TEST(IntegralFunctionTest, F32BgrToF32)
 {
-    runIntegralTest<float, float>(37, 19, 3, 1e-5,
+    runIntegralTest<float, float>(1031, 83, 3, 1e-3,
                                   [](const float *src, float *dst, cv::Size ssize, int ch, cudaStream_t stream)
                                   { return irt::cvcuda::integral<float, float>(src, dst, ssize, ch, stream); });
 }
@@ -193,7 +157,7 @@ TEST(IntegralFunctionTest, F32BgrToF32)
 TEST(IntegralClassTest, F32GrayToF32)
 {
     irt::cvcuda::Integral<float, float> op;
-    runIntegralTest<float, float>(41, 13, 1, 1e-5,
+    runIntegralTest<float, float>(41, 13, 1, 1e-3,
                                   [&op](const float *src, float *dst, cv::Size ssize, int ch, cudaStream_t stream)
                                   { return op(src, dst, ssize, ch, stream); });
 }

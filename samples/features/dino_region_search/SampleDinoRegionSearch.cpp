@@ -1,3 +1,4 @@
+#include <SampleSupport.hpp>
 /**
  * @file SampleDinoRegionSearch.cpp
  * @brief DINO 区域检索 CLI：build / search。
@@ -27,6 +28,7 @@ namespace {
 
 struct Arguments
 {
+    std::string preprocess_backend;
     std::string command{};
     std::string gallery{};
     std::string index{};
@@ -53,11 +55,12 @@ void printUsage()
 {
     std::cout << "inferrt_sample_dino_region_search <build|search|search-batch> [options]\n"
                  "  build --gallery <dir> --index <dir> --profile <profile.json>\n"
-                 "  search --index <dir> --profile <profile.json>\n"
+                 "  search --gallery <dir> --index <dir> --profile <profile.json>\n"
                  "         (--request <query.json> | --query <img> (--roi x0,y0,x1,y1 | --polygon x,y;x,y;x,y))\n"
-                 "  search-batch --index <dir> --profile <profile.json> --requests <requests.json>\n"
+                 "  search-batch --gallery <dir> --index <dir> --profile <profile.json> --requests <requests.json>\n"
                  "  --weights <path> --backend <tensorrt|onnxruntime|openvino> --device <cpu|gpu:0|tensorrt:0>\n"
-                 "  --scan-backend <auto|cpu|cuda> --deadline-ms <n> --top-k <n> --include-self\n"
+                 "  --preprocess-backend <cpu|cuda> --scan-backend <auto|cpu|cuda> --deadline-ms <n> --top-k <n> "
+                 "--include-self\n"
                  "  --output <result.json> --help\n";
 }
 
@@ -178,6 +181,10 @@ irt::features::DinoRegionSearchConfig loadProfile(const Arguments &arguments)
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "This command requires --profile <profile.json>");
     }
     auto config = irt::features::dinoConfigFromJson(readTextFile(fs::u8path(arguments.profile)));
+
+    if (!arguments.preprocess_backend.empty())
+        config.runtime.preprocess_backend = irt::parsePreprocessBackend(arguments.preprocess_backend);
+    std::cerr << "Config: preprocess=" << irt::preprocessBackendName(config.runtime.preprocess_backend) << "\n";
 
     // 命令行覆盖只作用于显式给出的字段，避免“看起来生效但没有生效”的隐式行为。
     if (!arguments.weights.empty())
@@ -351,9 +358,12 @@ int main(int argc, char **argv)
                 cxxopts::value<bool>(arguments.include_self)->default_value("false")->implicit_value("true"))
             ("help", "print usage",
                 cxxopts::value<bool>(arguments.help)->default_value("false")->implicit_value("true"));
+        irt::samples::addPreprocessOption(options);
         options.parse_positional({"command"});
 
         const auto result = options.parse(argc, argv);
+        if (result.count("preprocess-backend"))
+            arguments.preprocess_backend = result["preprocess-backend"].as<std::string>();
         if (arguments.help || result.count("help") > 0U || argc < 2)
         {
             printUsage();

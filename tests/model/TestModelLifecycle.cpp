@@ -1413,3 +1413,16 @@ TEST(IModelTensorRTBindingTest, AcceptsOpaqueByteViewsWithValidDeviceCapacity)
 
     EXPECT_NO_THROW(model->infer(buffers));
 }
+
+TEST(PortableWeights, MissingWeightsAreReportedAsInvalidArgument)
+{
+#if INFERRT_BUILD_ONNX || INFERRT_BUILD_OPENVINO
+    auto config = std::make_unique<irt::model::IModelConfig>();
+    config->setRuntime(irt::model::ModelRuntime::parse(INFERRT_BUILD_ONNX ? "onnxruntime:cpu" : "openvino:cpu"));
+    auto model = irt::model::CreateModel("dinov3_vits16", std::move(config));
+    test::model::ExpectIrtExceptionCode([&] { model->buildOrLoad("missing-weights-directory/absent.wts"); },
+                                        irt::Status::ERROR_INVALID_ARGUMENT);
+#else
+    GTEST_SKIP();
+#endif
+}

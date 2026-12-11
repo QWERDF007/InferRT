@@ -10,10 +10,9 @@
 
 namespace irt::engine::priv {
 
-void executePipelineStage(const std::vector<std::unique_ptr<IOperator>> &operators,
-                          const std::vector<PipelinePlan::Node>         &nodes,
-                          const PipelineStage stage, BatchState &batch, const int device_id,
-                          const cudaStream_t stream, TensorViewMap &tensors, ResultMap &results)
+void executePipelineStage(const Slot &slot, const std::vector<PipelinePlan::Node> &nodes, const PipelineStage stage,
+                          BatchState &batch, const int device_id, const cudaStream_t stream, TensorViewMap &tensors,
+                          ResultMap &results)
 {
     for (size_t node_index = 0; node_index < nodes.size(); ++node_index)
     {
@@ -23,12 +22,13 @@ void executePipelineStage(const std::vector<std::unique_ptr<IOperator>> &operato
         }
         for (int request_index = 0; request_index < batch.actual_batch; ++request_index)
         {
-            const auto     &request = batch.requests[static_cast<size_t>(request_index)];
-            if (request->has_external_inputs && stage < PipelineStage::CUDA_POSTPROCESS) continue;
-            auto &operator_instance = operators[node_index];
-            auto *runtime_shapes    = static_cast<size_t>(request_index) < batch.request_tensor_shapes.size()
-                                        ? &batch.request_tensor_shapes[static_cast<size_t>(request_index)]
-                                        : nullptr;
+            const auto &request = batch.requests[static_cast<size_t>(request_index)];
+            if (request->has_external_inputs && stage < PipelineStage::CUDA_POSTPROCESS)
+                continue;
+            auto           &operator_instance = slot.operators[node_index];
+            auto           *runtime_shapes    = static_cast<size_t>(request_index) < batch.request_tensor_shapes.size()
+                                                  ? &batch.request_tensor_shapes[static_cast<size_t>(request_index)]
+                                                  : nullptr;
             OperatorContext context{device_id,
                                     batch.actual_batch,
                                     request_index,
@@ -42,6 +42,8 @@ void executePipelineStage(const std::vector<std::unique_ptr<IOperator>> &operato
                                     runtime_shapes,
                                     &request->typed_inputs,
                                     nullptr};
+            context.device_scratch       = slot.node_scratch[node_index];
+            context.device_scratch_bytes = nodes[node_index].config.device_scratch_bytes;
             operator_instance->executeWithContract(context, nodes[node_index].contract);
         }
     }
@@ -95,7 +97,7 @@ void dispatchGpuBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pip
     }
     ResultMap ignored;
     irt::model::setCudaDevice(slot.device_id);
-    executePipelineStage(slot.operators, pipeline.nodes(), PipelineStage::H2D, *batch, slot.device_id, slot.h2d_stream,
+    executePipelineStage(slot, pipeline.nodes(), PipelineStage::H2D, *batch, slot.device_id, slot.h2d_stream,
                          tensors, ignored);
 
     const bool all_external = std::all_of(batch->requests.begin(), batch->requests.end(),
@@ -132,7 +134,7 @@ void dispatchGpuBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pip
             gather(binding.tensor_name, tensors.at(binding.tensor_name), slot.h2d_stream, true);
     irt::model::checkCuda(cudaEventRecord(slot.h2d_done, slot.h2d_stream), "cudaEventRecord(H2D)");
     irt::model::checkCuda(cudaStreamWaitEvent(slot.compute_stream, slot.h2d_done, 0), "cudaStreamWaitEvent(H2D)");
-    executePipelineStage(slot.operators, pipeline.nodes(), PipelineStage::CUDA_PREPROCESS, *batch, slot.device_id,
+    executePipelineStage(slot, pipeline.nodes(), PipelineStage::CUDA_PREPROCESS, *batch, slot.device_id,
                          slot.compute_stream, tensors, ignored);
 
     std::vector<irt::BufferView> runtime_buffers;
@@ -206,7 +208,7 @@ void dispatchGpuBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pip
         batch->output_shapes_per_request.push_back(per_shape);
         batch->output_dtypes.push_back(dtype);
     }
-    executePipelineStage(slot.operators, pipeline.nodes(), PipelineStage::CUDA_POSTPROCESS, *batch, slot.device_id,
+    executePipelineStage(slot, pipeline.nodes(), PipelineStage::CUDA_POSTPROCESS, *batch, slot.device_id,
                          slot.compute_stream, tensors, ignored);
     irt::model::checkCuda(cudaEventRecord(slot.compute_done, slot.compute_stream), "cudaEventRecord(compute)");
     irt::model::checkCuda(cudaStreamWaitEvent(slot.d2h_stream, slot.compute_done, 0), "cudaStreamWaitEvent(compute)");
@@ -361,8 +363,7 @@ TensorViewMap buildPostprocessTensorViews(const BatchPtr &batch, const PipelineP
             {
                 continue;
             }
-            const auto   dtype     = index < batch->output_dtypes.size() ? batch->output_dtypes[index]
-                                                                         : TensorDataType::F32;
+            const auto   dtype     = batch->output_dtypes.at(index);
             const size_t elem_size = irt::dataTypeSize(dtype);
             const auto   shape     = index < batch->output_shapes_per_request.size()
                                        ? batch->output_shapes_per_request[index]
@@ -425,8 +426,7 @@ void processPostprocessRequest(
             {
                 continue;
             }
-            const auto   dtype     = output_index < batch->output_dtypes.size() ? batch->output_dtypes[output_index]
-                                                                                : TensorDataType::F32;
+            const auto   dtype     = batch->output_dtypes.at(output_index);
             const size_t elements  = batch->output_elements_per_request[output_index];
             const size_t elem_size = irt::dataTypeSize(dtype);
             const size_t per_bytes = irt::checkedSizeMul(elements, elem_size, "Postprocess model output bytes");

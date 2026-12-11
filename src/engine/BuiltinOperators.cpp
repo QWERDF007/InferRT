@@ -1,4 +1,6 @@
+#include <inferrt/vision/CpuImagePreprocessor.hpp>
 #include <inferrt/core/Exception.hpp>
+#include <inferrt/cvcuda/ImagePreprocess.hpp>
 #include <inferrt/cvcuda/OpCvtColor.h>
 #include <inferrt/cvcuda/OpLetterBox.h>
 #include <inferrt/cvcuda/OpNormalize.h>
@@ -46,84 +48,8 @@ void requireStatus(const IRTStatus status, const char *name)
     }
 }
 
-int preprocessInterpolation(const irt::Interpolation interpolation)
-{
-    switch (interpolation)
-    {
-    case irt::Interpolation::Nearest:
-        return cv::INTER_NEAREST;
-    case irt::Interpolation::Linear:
-        return cv::INTER_LINEAR;
-    case irt::Interpolation::Cubic:
-        return cv::INTER_CUBIC;
-    case irt::Interpolation::Area:
-        return cv::INTER_AREA;
-    }
-    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported preprocessing interpolation");
-}
-
-int preprocessColorConversion(const irt::ColorFormat source, const irt::ColorFormat destination)
-{
-    if (source == destination)
-    {
-        return -1;
-    }
-    using irt::ColorFormat;
-    switch (source)
-    {
-    case ColorFormat::BGR:
-        switch (destination)
-        {
-        case ColorFormat::RGB:  return cv::COLOR_BGR2RGB;
-        case ColorFormat::GRAY: return cv::COLOR_BGR2GRAY;
-        case ColorFormat::BGRA: return cv::COLOR_BGR2BGRA;
-        case ColorFormat::RGBA: return cv::COLOR_BGR2RGBA;
-        default:                break;
-        }
-        break;
-    case ColorFormat::RGB:
-        switch (destination)
-        {
-        case ColorFormat::BGR:  return cv::COLOR_RGB2BGR;
-        case ColorFormat::GRAY: return cv::COLOR_RGB2GRAY;
-        case ColorFormat::BGRA: return cv::COLOR_RGB2BGRA;
-        case ColorFormat::RGBA: return cv::COLOR_RGB2RGBA;
-        default:                break;
-        }
-        break;
-    case ColorFormat::GRAY:
-        switch (destination)
-        {
-        case ColorFormat::BGR:  return cv::COLOR_GRAY2BGR;
-        case ColorFormat::RGB:  return cv::COLOR_GRAY2RGB;
-        case ColorFormat::BGRA: return cv::COLOR_GRAY2BGRA;
-        case ColorFormat::RGBA: return cv::COLOR_GRAY2RGBA;
-        default:                break;
-        }
-        break;
-    case ColorFormat::BGRA:
-        switch (destination)
-        {
-        case ColorFormat::BGR:  return cv::COLOR_BGRA2BGR;
-        case ColorFormat::RGB:  return cv::COLOR_BGRA2RGB;
-        case ColorFormat::GRAY: return cv::COLOR_BGRA2GRAY;
-        case ColorFormat::RGBA: return cv::COLOR_BGRA2RGBA;
-        default:                break;
-        }
-        break;
-    case ColorFormat::RGBA:
-        switch (destination)
-        {
-        case ColorFormat::BGR:  return cv::COLOR_RGBA2BGR;
-        case ColorFormat::RGB:  return cv::COLOR_RGBA2RGB;
-        case ColorFormat::GRAY: return cv::COLOR_RGBA2GRAY;
-        case ColorFormat::BGRA: return cv::COLOR_RGBA2BGRA;
-        default:                break;
-        }
-        break;
-    }
-    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported preprocessing color conversion");
-}
+using vision::preprocessInterpolation;
+using vision::preprocessColorConversion;
 
 template<typename T>
 const T &parameters(const NodeConfig &config, const char *operator_type)
@@ -356,92 +282,27 @@ class CpuImageToTensorOperator final : public IOperator
 {
 public:
     explicit CpuImageToTensorOperator(const NodeConfig &config)
-        : options_(parameters<CpuImageToTensorOptions>(config, "cpu.image_to_tensor"))
+        : output_(config.outputs.at(0))
+        , writer_(parameters<CpuImageToTensorOptions>(config, "cpu.image_to_tensor").preprocess)
     {
-        if (!config.inputs.empty() || config.outputs.size() != 1)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "cpu.image_to_tensor requires 0 inputs and exactly 1 output");
-        }
-        options_.preprocess.validate();
-        if (options_.preprocess.output_layout != TensorLayout::NCHW
-            || options_.preprocess.output_dtype != TensorDataType::F32)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "cpu.image_to_tensor requires float32 NCHW output");
-        }
-        output_                  = config.outputs.front();
-        expected_source_channels_ = irt::colorChannels(options_.preprocess.src_color);
-        dst_channels_            = options_.preprocess.input_channels;
-        interpolation_           = preprocessInterpolation(options_.preprocess.interpolation);
-
-        const auto src_color = options_.preprocess.src_color;
-        const auto dst_color = options_.preprocess.dst_color;
-        if (src_color == dst_color)
-        {
-            needs_cvt_color_ = false;
-            channel_map_     = {0, 1, 2, 3};
-        }
-        else if ((src_color == irt::ColorFormat::BGR && dst_color == irt::ColorFormat::RGB)
-                 || (src_color == irt::ColorFormat::RGB && dst_color == irt::ColorFormat::BGR)
-                 || (src_color == irt::ColorFormat::BGRA && dst_color == irt::ColorFormat::RGBA)
-                 || (src_color == irt::ColorFormat::RGBA && dst_color == irt::ColorFormat::BGRA))
-        {
-            needs_cvt_color_ = false;
-            channel_map_     = {2, 1, 0, 3};
-        }
-        else
-        {
-            needs_cvt_color_ = true;
-            cvt_code_        = preprocessColorConversion(src_color, dst_color);
-            channel_map_     = {0, 1, 2, 3};
-        }
-
-        const auto pad_u8 = cv::saturate_cast<uint8_t>(options_.preprocess.pad_value);
-        for (int c = 0; c < dst_channels_; ++c)
-        {
-            const float mean   = options_.preprocess.mean[static_cast<size_t>(c)];
-            const float stddev = options_.preprocess.stddev[static_cast<size_t>(c)];
-            for (int v = 0; v < 256; ++v)
-            {
-                lut_[static_cast<size_t>(c)][static_cast<size_t>(v)]
-                    = (static_cast<float>(v) * options_.preprocess.scale - mean) / stddev;
-            }
-            pad_fill_[static_cast<size_t>(c)]
-                = options_.preprocess.pad_after_normalize ? 0.0F : lut_[static_cast<size_t>(c)][pad_u8];
-        }
+        if (writer_.spec().output_layout != TensorLayout::NCHW)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "cpu.image_to_tensor requires NCHW output");
     }
 
     OperatorContract contract() const override
     {
-        return {ExecutionKind::CPU, PipelineStage::CPU_PREPROCESS, 0, 1, false, false, 0};
+        return {ExecutionKind::CPU, PipelineStage::CPU_PREPROCESS, 0, 1};
     }
 
     void execute(OperatorContext &context) override
     {
-        if (context.image == nullptr || context.image->empty())
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Input image is empty");
-        }
-        if (context.image->depth() != CV_8U)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Preprocessing expects an 8-bit image, got depth=%d", context.image->depth());
-        }
-        if (context.image->channels() != expected_source_channels_
-            || (options_.preprocess.source_channels != 0
-                && context.image->channels() != options_.preprocess.source_channels))
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Preprocessing source expects %d channels, got %d", expected_source_channels_,
-                                 context.image->channels());
-        }
-        auto &destination = output(context, output_);
+        if (!context.image)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Missing image");
+        const auto &spec        = writer_.spec();
+        auto       &destination = output(context, output_);
         if (destination.desc.memory_kind != MemoryKind::HOST || destination.desc.data_type != TensorDataType::F32
-            || destination.desc.layout != options_.preprocess.output_layout
-            || destination.desc.width() != options_.preprocess.input_width
-            || destination.desc.height() != options_.preprocess.input_height
-            || destination.desc.channels() != dst_channels_)
+            || destination.desc.layout != spec.output_layout || destination.desc.width() != spec.input_width
+            || destination.desc.height() != spec.input_height || destination.desc.channels() != spec.input_channels)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                                  "cpu.image_to_tensor output does not match PreprocessSpec");
@@ -452,213 +313,13 @@ public:
                                  "cpu.image_to_tensor destination size is not float-aligned");
         }
 
-        const int    dst_w = options_.preprocess.input_width;
-        const int    dst_h = options_.preprocess.input_height;
-        const size_t plane_elements = irt::checkedSizeMul(
-            static_cast<size_t>(dst_h), static_cast<size_t>(dst_w), "cpu.image_to_tensor plane elements");
-        const size_t produced_elements = irt::checkedSizeMul(
-            static_cast<size_t>(dst_channels_), plane_elements, "cpu.image_to_tensor elements");
-        const size_t expected_elements = destination.bytes_per_request / sizeof(float);
-        if (produced_elements != expected_elements)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "PreprocessSpec produced %zu elements, destination expects %zu", produced_elements,
-                                 expected_elements);
-        }
-        auto *destination_data = static_cast<float *>(destination.dataForRequest(context.request_index));
-        if (destination_data == nullptr && produced_elements != 0)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "cpu.image_to_tensor destination buffer is unavailable");
-        }
-        if (produced_elements == 0)
-        {
-            return;
-        }
-
-        const auto geometry
-            = irt::resolvePreprocessGeometry(options_.preprocess, context.image->cols, context.image->rows);
-
-        const cv::Mat *stage_img = context.image;
-        if (needs_cvt_color_)
-        {
-            cv::cvtColor(*stage_img, cvt_buf_, cvt_code_);
-            stage_img = &cvt_buf_;
-        }
-
-        const cv::Size resize_target(geometry.resized_width, geometry.resized_height);
-        if (stage_img->cols != resize_target.width || stage_img->rows != resize_target.height)
-        {
-            cv::resize(*stage_img, resize_buf_, resize_target, 0.0, 0.0, interpolation_);
-            stage_img = &resize_buf_;
-        }
-
-        cv::Mat roi_view;
-        if (options_.preprocess.padding_mode == irt::PaddingMode::CenterCrop)
-        {
-            roi_view  = (*stage_img)(cv::Rect(geometry.crop_left, geometry.crop_top, dst_w, dst_h));
-            stage_img = &roi_view;
-        }
-
-        const int pad_l  = options_.preprocess.padding_mode == irt::PaddingMode::Letterbox ? geometry.pad_left : 0;
-        const int pad_t  = options_.preprocess.padding_mode == irt::PaddingMode::Letterbox ? geometry.pad_top : 0;
-        const int copy_w = stage_img->cols;
-        const int copy_h = stage_img->rows;
-        const int pad_r  = dst_w - pad_l - copy_w;
-        const int pad_b  = dst_h - pad_t - copy_h;
-
-        std::array<float *, 4> planes{};
-        for (int c = 0; c < dst_channels_; ++c)
-        {
-            const size_t offset = irt::checkedSizeMul(static_cast<size_t>(c), plane_elements,
-                                                      "cpu.image_to_tensor channel offset");
-            planes[static_cast<size_t>(c)] = destination_data + offset;
-        }
-
-        // Fill top and bottom letterbox borders once per channel plane.
-        if (pad_t > 0)
-        {
-            const size_t top_count = static_cast<size_t>(pad_t) * static_cast<size_t>(dst_w);
-            for (int c = 0; c < dst_channels_; ++c)
-            {
-                std::fill_n(planes[static_cast<size_t>(c)], top_count, pad_fill_[static_cast<size_t>(c)]);
-            }
-        }
-        if (pad_b > 0)
-        {
-            const size_t bottom_offset = static_cast<size_t>(pad_t + copy_h) * static_cast<size_t>(dst_w);
-            const size_t bottom_count  = static_cast<size_t>(pad_b) * static_cast<size_t>(dst_w);
-            for (int c = 0; c < dst_channels_; ++c)
-            {
-                std::fill_n(planes[static_cast<size_t>(c)] + bottom_offset, bottom_count,
-                            pad_fill_[static_cast<size_t>(c)]);
-            }
-        }
-
-        // Single-pass fused channel-swap + LUT normalize + HWC->CHW write.
-        if (dst_channels_ == 3)
-        {
-            const float *lut0 = lut_[0].data();
-            const float *lut1 = lut_[1].data();
-            const float *lut2 = lut_[2].data();
-            const int    m0   = channel_map_[0];
-            const int    m1   = channel_map_[1];
-            const int    m2   = channel_map_[2];
-            for (int y = 0; y < copy_h; ++y)
-            {
-                const size_t   row_base = static_cast<size_t>(pad_t + y) * static_cast<size_t>(dst_w);
-                float         *dst0     = planes[0] + row_base;
-                float         *dst1     = planes[1] + row_base;
-                float         *dst2     = planes[2] + row_base;
-                if (pad_l > 0)
-                {
-                    std::fill_n(dst0, static_cast<size_t>(pad_l), pad_fill_[0]);
-                    std::fill_n(dst1, static_cast<size_t>(pad_l), pad_fill_[1]);
-                    std::fill_n(dst2, static_cast<size_t>(pad_l), pad_fill_[2]);
-                }
-                const uint8_t *src = stage_img->ptr<uint8_t>(y);
-                float         *o0  = dst0 + pad_l;
-                float         *o1  = dst1 + pad_l;
-                float         *o2  = dst2 + pad_l;
-                for (int x = 0; x < copy_w; ++x)
-                {
-                    const uint8_t *px = src + x * 3;
-                    o0[x]             = lut0[px[m0]];
-                    o1[x]             = lut1[px[m1]];
-                    o2[x]             = lut2[px[m2]];
-                }
-                if (pad_r > 0)
-                {
-                    std::fill_n(o0 + copy_w, static_cast<size_t>(pad_r), pad_fill_[0]);
-                    std::fill_n(o1 + copy_w, static_cast<size_t>(pad_r), pad_fill_[1]);
-                    std::fill_n(o2 + copy_w, static_cast<size_t>(pad_r), pad_fill_[2]);
-                }
-            }
-        }
-        else if (dst_channels_ == 1)
-        {
-            const float *lut0 = lut_[0].data();
-            for (int y = 0; y < copy_h; ++y)
-            {
-                const size_t   row_base = static_cast<size_t>(pad_t + y) * static_cast<size_t>(dst_w);
-                float         *dst0     = planes[0] + row_base;
-                if (pad_l > 0)
-                {
-                    std::fill_n(dst0, static_cast<size_t>(pad_l), pad_fill_[0]);
-                }
-                const uint8_t *src = stage_img->ptr<uint8_t>(y);
-                float         *o0  = dst0 + pad_l;
-                for (int x = 0; x < copy_w; ++x)
-                {
-                    o0[x] = lut0[src[x]];
-                }
-                if (pad_r > 0)
-                {
-                    std::fill_n(o0 + copy_w, static_cast<size_t>(pad_r), pad_fill_[0]);
-                }
-            }
-        }
-        else
-        {
-            const float *lut0 = lut_[0].data();
-            const float *lut1 = lut_[1].data();
-            const float *lut2 = lut_[2].data();
-            const float *lut3 = lut_[3].data();
-            const int    m0   = channel_map_[0];
-            const int    m1   = channel_map_[1];
-            const int    m2   = channel_map_[2];
-            const int    m3   = channel_map_[3];
-            for (int y = 0; y < copy_h; ++y)
-            {
-                const size_t   row_base = static_cast<size_t>(pad_t + y) * static_cast<size_t>(dst_w);
-                float         *dst0     = planes[0] + row_base;
-                float         *dst1     = planes[1] + row_base;
-                float         *dst2     = planes[2] + row_base;
-                float         *dst3     = planes[3] + row_base;
-                if (pad_l > 0)
-                {
-                    std::fill_n(dst0, static_cast<size_t>(pad_l), pad_fill_[0]);
-                    std::fill_n(dst1, static_cast<size_t>(pad_l), pad_fill_[1]);
-                    std::fill_n(dst2, static_cast<size_t>(pad_l), pad_fill_[2]);
-                    std::fill_n(dst3, static_cast<size_t>(pad_l), pad_fill_[3]);
-                }
-                const uint8_t *src = stage_img->ptr<uint8_t>(y);
-                float         *o0  = dst0 + pad_l;
-                float         *o1  = dst1 + pad_l;
-                float         *o2  = dst2 + pad_l;
-                float         *o3  = dst3 + pad_l;
-                for (int x = 0; x < copy_w; ++x)
-                {
-                    const uint8_t *px = src + x * 4;
-                    o0[x]             = lut0[px[m0]];
-                    o1[x]             = lut1[px[m1]];
-                    o2[x]             = lut2[px[m2]];
-                    o3[x]             = lut3[px[m3]];
-                }
-                if (pad_r > 0)
-                {
-                    std::fill_n(o0 + copy_w, static_cast<size_t>(pad_r), pad_fill_[0]);
-                    std::fill_n(o1 + copy_w, static_cast<size_t>(pad_r), pad_fill_[1]);
-                    std::fill_n(o2 + copy_w, static_cast<size_t>(pad_r), pad_fill_[2]);
-                    std::fill_n(o3 + copy_w, static_cast<size_t>(pad_r), pad_fill_[3]);
-                }
-            }
-        }
+        writer_.write(*context.image, static_cast<float *>(destination.dataForRequest(context.request_index)),
+                      destination.bytes_per_request / sizeof(float));
     }
 
 private:
-    std::string                          output_;
-    CpuImageToTensorOptions              options_;
-    int                                  expected_source_channels_{3};
-    int                                  dst_channels_{3};
-    int                                  interpolation_{cv::INTER_LINEAR};
-    bool                                 needs_cvt_color_{false};
-    int                                  cvt_code_{-1};
-    std::array<int, 4>                   channel_map_{0, 1, 2, 3};
-    std::array<std::array<float, 256>, 4> lut_{};
-    std::array<float, 4>                 pad_fill_{};
-    cv::Mat                              cvt_buf_;
-    cv::Mat                              resize_buf_;
+    std::string                  output_;
+    vision::CpuImagePreprocessor writer_;
 };
 
 class UploadOperator final : public IOperator
@@ -1048,6 +709,77 @@ private:
     NormalizeOptions options_;
 };
 
+class ImagePreprocessOperator final : public IOperator
+{
+public:
+    explicit ImagePreprocessOperator(const NodeConfig &cfg)
+        : config_(cfg)
+        , spec_(parameters<PreprocessSpec>(cfg, "cvcuda.image_preprocess"))
+    {
+    }
+
+    OperatorContract contract() const override
+    {
+        return {ExecutionKind::CUDA, PipelineStage::CUDA_PREPROCESS, 1, 1};
+    }
+
+    void execute(OperatorContext &ctx) override
+    {
+        const auto &src  = input(ctx, config_.inputs[0]);
+        auto        desc = ctx.effectiveDesc(config_.inputs[0], src);
+        auto       &dst  = output(ctx, config_.outputs[0]);
+        if (desc.layout != TensorLayout::HWC || desc.data_type != TensorDataType::U8
+            || desc.channels() != colorChannels(spec_.src_color) || desc.byteSize() > src.bytes_per_request
+            || dst.desc.data_type != TensorDataType::F32 || dst.desc.width() != spec_.input_width
+            || dst.desc.height() != spec_.input_height || dst.desc.channels() != spec_.input_channels)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid image preprocessing binding");
+        cvcuda::preprocessImage(
+            {static_cast<const uint8_t *>(src.dataForRequest(ctx.request_index)), desc.width(), desc.height(),
+             size_t(desc.width()) * desc.channels()},
+            spec_, static_cast<float *>(dst.dataForRequest(ctx.request_index)), dst.bytes_per_request / sizeof(float),
+            ctx.device_scratch, ctx.device_scratch_bytes, ctx.stream);
+    }
+
+private:
+    NodeConfig     config_;
+    PreprocessSpec spec_;
+};
+
+class DownloadInputOperator final : public IOperator
+{
+public:
+    explicit DownloadInputOperator(const NodeConfig &cfg)
+        : src_(cfg.inputs.at(0))
+        , dst_(cfg.outputs.at(0))
+    {
+    }
+
+    OperatorContract contract() const override
+    {
+        return {ExecutionKind::CUDA, PipelineStage::MODEL_INPUT_D2H, 1, 1};
+    }
+
+    void execute(OperatorContext &ctx) override
+    {
+        if (ctx.request_index != 0)
+            return;
+        const auto &src = input(ctx, src_);
+        auto       &dst = output(ctx, dst_);
+        if (src.desc.shape != dst.desc.shape || src.desc.data_type != dst.desc.data_type
+            || src.bytes_per_request != dst.bytes_per_request || src.capacity_batch < ctx.actual_batch
+            || dst.capacity_batch < ctx.actual_batch)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Incompatible download bindings");
+        model::checkCuda(
+            cudaMemcpyAsync(dst.data, src.data,
+                            checkedSizeMul(src.bytes_per_request, size_t(ctx.actual_batch), "Prepared input bytes"),
+                            cudaMemcpyDeviceToHost, ctx.stream),
+            "Download prepared inputs");
+    }
+
+private:
+    std::string src_, dst_;
+};
+
 class LetterBoxOperator final : public IOperator
 {
 public:
@@ -1191,6 +923,12 @@ void registerBuiltinOperators(OperatorRegistry &registry)
             }
         });
 
+    registerOrThrow(registry, "cvcuda.image_preprocess", {ExecutionKind::CUDA, PipelineStage::CUDA_PREPROCESS, 1, 1},
+        [](const NodeConfig &cfg) { return std::make_unique<ImagePreprocessOperator>(cfg); },
+        [](const NodeConfig &cfg) { parameters<PreprocessSpec>(cfg, "cvcuda.image_preprocess").validate(); });
+    registerOrThrow(
+        registry, "cuda.download_input", {ExecutionKind::CUDA, PipelineStage::MODEL_INPUT_D2H, 1, 1},
+        [](const NodeConfig &cfg) { return std::make_unique<DownloadInputOperator>(cfg); }, [](const NodeConfig &) {});
     registerOrThrow(
         registry, "cuda.upload",
         OperatorContract{ExecutionKind::CUDA, PipelineStage::H2D, 1, 1, false, false, 0},

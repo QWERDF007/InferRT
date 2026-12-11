@@ -8,6 +8,13 @@
 
 namespace {
 
+TEST(EngineSampleConfigTest, BackendNamesAcceptAsciiCase)
+{
+    EXPECT_EQ(irt::parsePreprocessBackend("GpU"), irt::PreprocessBackend::CUDA);
+    EXPECT_EQ(irt::parsePreprocessBackend("CPU"), irt::PreprocessBackend::CPU);
+    EXPECT_THROW((void)irt::parsePreprocessBackend("both"), irt::Exception);
+}
+
 TEST(EngineSampleConfigTest, DefaultsToPortableSingleBatch)
 {
     const auto config = irt::sample::engine::makeConfig("resnet18", std::filesystem::path("resnet18.engine"), 0);
@@ -53,78 +60,26 @@ TEST(EngineSampleConfigTest, MakePipelineBuildsDynamicCudaLetterboxAndHandlesCha
         EXPECT_EQ(plan->tensors().at("device_image").width(), 1920);
         EXPECT_EQ(plan->tensors().at("device_image").height(), 1080);
 
-        const auto letterbox_it = std::find_if(plan->nodes().begin(), plan->nodes().end(),
-                                               [](const irt::engine::PipelinePlan::Node &node)
-                                               { return node.type == "cvcuda.letterbox"; });
-        ASSERT_NE(letterbox_it, plan->nodes().end());
-        const auto &options = std::any_cast<const irt::engine::LetterBoxOptions &>(letterbox_it->config.parameters);
-        EXPECT_EQ(options.preprocess.source_width, 0);
-        EXPECT_EQ(options.preprocess.source_height, 0);
-        EXPECT_EQ(options.preprocess.max_source_width, 1920);
-        EXPECT_EQ(options.preprocess.max_source_height, 1080);
+        const auto &options = std::any_cast<const irt::PreprocessSpec &>(plan->nodes().back().config.parameters);
+        EXPECT_EQ(options.source_width, 0);
+        EXPECT_EQ(options.max_source_width, 1920);
+        EXPECT_FALSE(plan->tensors().contains("image_workspace"));
     }
-
-    // Channel count mismatch (BGRA -> RGB) inserts cvcuda.cvt_color before cvcuda.letterbox.
     config.preprocess.src_color       = irt::ColorFormat::BGRA;
-    config.preprocess.dst_color       = irt::ColorFormat::RGB;
     config.preprocess.source_channels = 4;
-    config.preprocess.input_channels  = 3;
-    {
-        const auto plan = irt::sample::engine::makePipeline(config, cv::Size(1280, 720), true);
-        ASSERT_NE(plan, nullptr);
-        ASSERT_TRUE(plan->tensors().contains("converted_source"));
-        EXPECT_EQ(plan->tensors().at("converted_source").width(), 1280);
-        EXPECT_EQ(plan->tensors().at("converted_source").height(), 720);
-        EXPECT_EQ(plan->tensors().at("converted_source").channels(), 3);
-
-        const auto cvt_it = std::find_if(plan->nodes().begin(), plan->nodes().end(),
-                                         [](const irt::engine::PipelinePlan::Node &node)
-                                         { return node.type == "cvcuda.cvt_color"; });
-        ASSERT_NE(cvt_it, plan->nodes().end());
-    }
+    const auto plan                   = irt::sample::engine::makePipeline(config, cv::Size(1280, 720), true);
+    EXPECT_GE(plan->nodes().back().config.device_scratch_bytes, size_t(1280 * 720 * 3));
 }
 
 TEST(EngineSampleConfigTest, MakePipelineBuildsDynamicCudaDirectResizeAndCenterCrop)
 {
-    // 1. DirectResize with distinct src/dst color formats (BGR -> RGB).
+    auto config = irt::sample::engine::makeConfig("resnet18", std::filesystem::path("resnet18.engine"), 0);
+    for (auto mode : {irt::PaddingMode::DirectResize, irt::PaddingMode::CenterCrop})
     {
-        const auto config = irt::sample::engine::makeConfig("resnet18", std::filesystem::path("resnet18.engine"), 0);
-        const auto plan   = irt::sample::engine::makePipeline(config, cv::Size(1280, 720), true);
-        ASSERT_NE(plan, nullptr);
-        EXPECT_EQ(plan->tensors().at("device_image").width(), 1280);
-        EXPECT_EQ(plan->tensors().at("device_image").height(), 720);
-        EXPECT_EQ(plan->tensors().at("resized_source").width(), 224);
-        EXPECT_EQ(plan->tensors().at("resized_source").height(), 224);
-        ASSERT_TRUE(plan->tensors().contains("converted"));
-
-        const auto resize_it = std::find_if(plan->nodes().begin(), plan->nodes().end(),
-                                            [](const irt::engine::PipelinePlan::Node &node)
-                                            { return node.type == "cvcuda.resize"; });
-        ASSERT_NE(resize_it, plan->nodes().end());
-        const auto &options = std::any_cast<const irt::engine::ResizeOptions &>(resize_it->config.parameters);
-        EXPECT_EQ(options.preprocess.source_width, 0);
-        EXPECT_EQ(options.preprocess.max_source_width, 1280);
-        EXPECT_EQ(options.preprocess.max_source_height, 720);
-    }
-
-    // 2. CenterCrop with matching src/dst color omits cvcuda.cvt_color and writes only the requested crop.
-    {
-        auto config                        = irt::sample::engine::makeConfig("resnet18", std::filesystem::path("resnet18.engine"), 0);
-        config.preprocess.padding_mode     = irt::PaddingMode::CenterCrop;
-        config.preprocess.src_color        = irt::ColorFormat::RGB;
-        config.preprocess.dst_color        = irt::ColorFormat::RGB;
-        config.preprocess.max_source_width  = 640;
-        config.preprocess.max_source_height = 180;
-
-        // Passing {0, 0} falls back to config.preprocess.max_source_*.
-        const auto plan = irt::sample::engine::makePipeline(config, cv::Size(0, 0), true);
-        ASSERT_NE(plan, nullptr);
-        EXPECT_EQ(plan->tensors().at("device_image").width(), 640);
-        EXPECT_EQ(plan->tensors().at("device_image").height(), 180);
-        EXPECT_EQ(plan->tensors().at("resized_source").width(), 224);
-        EXPECT_EQ(plan->tensors().at("resized_source").height(), 224);
-        EXPECT_FALSE(plan->tensors().contains("cropped_source"));
-        EXPECT_FALSE(plan->tensors().contains("converted"));
+        config.preprocess.padding_mode = mode;
+        const auto plan                = irt::sample::engine::makePipeline(config, cv::Size(1280, 720), true);
+        EXPECT_EQ(plan->tensors().at("model_input").width(), 224);
+        EXPECT_EQ(plan->nodes().back().config.device_scratch_bytes, size_t(224 * 224 * 3));
     }
 }
 

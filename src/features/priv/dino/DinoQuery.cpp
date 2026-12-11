@@ -24,7 +24,8 @@ DinoQuery dinoBuildQuery(const DinoCanonicalImage &image, const DinoRoi &roi, Di
     query.cells = config.query_features.query_local_cells;
 
     const auto plans = planner.planQueryViews(roi, image.record.width, image.record.height);
-    const auto spec  = dinoViewPreprocessSpec(planner.encoderEdge(), planner.patchSize());
+    auto       spec  = dinoViewPreprocessSpec(planner.encoderEdge(), planner.patchSize());
+    spec.backend     = config.runtime.preprocess_backend;
 
     std::vector<DinoViewRaster> rasters;
     rasters.reserve(plans.size());

@@ -1,10 +1,11 @@
+#include <PreparedImages.hpp>
 #include <SampleSupport.hpp>
-
 #include <cuda_runtime_api.h>
 #include <cxxopts.hpp>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/model/Buffers.hpp>
 #include <inferrt/model/IModel.h>
+#include <inferrt/model/SAMPreprocess.hpp>
 #include <inferrt/model/Utils.hpp>
 #include <inferrt/util/Path.hpp>
 #include <opencv2/opencv.hpp>
@@ -47,6 +48,7 @@ const fs::path kDefaultImagePath{"assets/pics/dog.jpg"};
  */
 struct Arguments
 {
+    irt::PreprocessBackend   preprocess_backend{irt::PreprocessBackend::CPU};
     std::string              model_name;
     fs::path                 weights_file;
     fs::path                 image_path;
@@ -64,13 +66,6 @@ struct Arguments
 /**
  * @brief SAM 官方最长边缩放后的图像信息。
  */
-struct PreprocessedSAMImage
-{
-    std::vector<float> tensor;    ///< `1x3x1024x1024` 输入张量。
-    int                resized_h; ///< padding 前的缩放高度。
-    int                resized_w; ///< padding 前的缩放宽度。
-};
-
 struct IterationTiming
 {
     double h2d_ms{0.0};
@@ -138,6 +133,7 @@ cxxopts::Options makeOptions(const char *program_name)
          cxxopts::value<std::string>()->default_value("tensorrt:0"));
     irt::samples::addTimingOptions(options, "Timed inference iterations");
     options.add_options()("h,help", "Show help");
+    irt::samples::addPreprocessOption(options);
     return options;
 }
 
@@ -170,6 +166,7 @@ Arguments parseArguments(int argc, char *argv[])
     }
 
     Arguments args;
+    args.preprocess_backend = irt::samples::preprocessBackend(result);
     args.model_name   = result["model"].as<std::string>();
     args.weights_file = result["weights-file"].as<std::string>();
     args.image_path   = result["image-path"].as<std::string>();
@@ -197,49 +194,6 @@ float scalePointCoordinate(float value, int original_size, int resized_size)
 {
     const float original_coord = value <= 1.0F ? value * static_cast<float>(original_size) : value;
     return original_coord * static_cast<float>(resized_size) / static_cast<float>(std::max(1, original_size));
-}
-
-/**
- * @brief 使用 SAM 官方均值方差与最长边缩放/padding 预处理图像。
- */
-PreprocessedSAMImage preprocessSAMImage(const cv::Mat &image, int input_h, int input_w, bool use_sam2_preprocess)
-{
-    if (input_h != input_w)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "SAM input must be square, got %dx%d", input_h,
-                             input_w);
-    }
-
-    irt::PreprocessSpec spec;
-    spec.input_width       = input_w;
-    spec.input_height      = input_h;
-    spec.input_channels    = 3;
-    spec.source_channels   = 3;
-    spec.src_color         = irt::ColorFormat::BGR;
-    spec.dst_color         = irt::ColorFormat::RGB;
-    spec.interpolation     = irt::Interpolation::Linear;
-    spec.output_layout     = irt::TensorLayout::CHW;
-    spec.padding_alignment = irt::PaddingAlignment::TopLeft;
-
-    if (use_sam2_preprocess)
-    {
-        spec.padding_mode = irt::PaddingMode::DirectResize;
-        spec.mean         = {0.485F, 0.456F, 0.406F};
-        spec.stddev       = {0.229F, 0.224F, 0.225F};
-        spec.scale        = 1.0F / 255.0F;
-    }
-    else
-    {
-        spec.padding_mode        = irt::PaddingMode::Letterbox;
-        spec.pad_after_normalize = true;
-        spec.mean                = {123.675F, 116.28F, 103.53F};
-        spec.stddev              = {58.395F, 57.12F, 57.375F};
-        spec.scale               = 1.0F;
-    }
-
-    const auto processed = irt::model::ImageNetUtil::preprocessWithGeometry(image, spec);
-    return {irt::model::ImageNetUtil::imageToTensorCHW(processed.image), processed.geometry.resized_height,
-            processed.geometry.resized_width};
 }
 
 /**
@@ -288,6 +242,7 @@ int main(int argc, char *argv[])
     try
     {
         const Arguments args = parseArguments(argc, argv);
+        std::cout << "Config: runtime=" << args.runtime.toString() << ", preprocess=" << irt::preprocessBackendName(args.preprocess_backend) << '\n';
         if (!irt::model::isSupportedModel(args.model_name))
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported model: %s", args.model_name.c_str());
@@ -347,20 +302,27 @@ int main(int argc, char *argv[])
         const int output_mask_w = static_cast<int>(output_mask_dims[3]);
 
         const auto         preprocess_start = Clock::now();
-        auto               preprocessed     = preprocessSAMImage(image, input_h, input_w, isSAM2Model(args.model_name));
-        auto               image_tensor     = std::move(preprocessed.tensor);
+        const cudaStream_t stream           = reinterpret_cast<cudaStream_t>(model->resolveExecutionStream());
+        const bool         uses_tensorrt    = args.runtime.backend() == irt::model::ModelRuntime::Backend::TensorRT;
+        if (input_h != input_w)
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Expected square SAM input");
+        const auto resize_mode = isSAM2Model(args.model_name) ? irt::model::SAMImageResizeMode::StretchSquare
+                                                              : irt::model::SAMImageResizeMode::ResizeLongestSide;
+        const auto spec        = irt::model::samImagePreprocessSpec(input_w, input_h, resize_mode);
+        const auto geometry    = irt::resolvePreprocessGeometry(spec, image.cols, image.rows);
+        irt::samples::PreparedImages input({image}, spec, args.preprocess_backend, uses_tensorrt, stream);
         std::vector<float> point_coords(static_cast<size_t>(kSamMaxPoints) * 2, 0.0F);
         std::vector<float> point_labels(kSamMaxPoints, -1.0F);
-        point_coords[0] = scalePointCoordinate(args.point_x, image.cols, preprocessed.resized_w);
-        point_coords[1] = scalePointCoordinate(args.point_y, image.rows, preprocessed.resized_h);
+        point_coords[0] = scalePointCoordinate(args.point_x, image.cols, geometry.resized_width);
+        point_coords[1] = scalePointCoordinate(args.point_y, image.rows, geometry.resized_height);
         point_labels[0] = 1.0F;
         if (args.has_box)
         {
-            point_coords[2] = scalePointCoordinate(args.box[0], image.cols, preprocessed.resized_w);
-            point_coords[3] = scalePointCoordinate(args.box[1], image.rows, preprocessed.resized_h);
+            point_coords[2] = scalePointCoordinate(args.box[0], image.cols, geometry.resized_width);
+            point_coords[3] = scalePointCoordinate(args.box[1], image.rows, geometry.resized_height);
             point_labels[1] = 2.0F;
-            point_coords[4] = scalePointCoordinate(args.box[2], image.cols, preprocessed.resized_w);
-            point_coords[5] = scalePointCoordinate(args.box[3], image.rows, preprocessed.resized_h);
+            point_coords[4] = scalePointCoordinate(args.box[2], image.cols, geometry.resized_width);
+            point_coords[5] = scalePointCoordinate(args.box[3], image.rows, geometry.resized_height);
             point_labels[2] = 3.0F;
         }
         std::vector<float> mask_input(static_cast<size_t>(prompt_mask_h) * prompt_mask_w, 0.0F);
@@ -368,12 +330,12 @@ int main(int argc, char *argv[])
         const auto         preprocess_end = Clock::now();
 
         const std::vector<std::vector<float> *> input_vectors{
-            &image_tensor, &point_coords, &point_labels, &mask_input, &has_mask_input,
+            &point_coords,
+            &point_labels,
+            &mask_input,
+            &has_mask_input,
         };
 
-        const cudaStream_t        stream        = reinterpret_cast<cudaStream_t>(model->resolveExecutionStream());
-        const bool                uses_tensorrt
-            = args.runtime.backend() == irt::model::ModelRuntime::Backend::TensorRT;
         std::vector<DeviceBuffer> device_inputs;
         std::vector<DeviceBuffer> device_outputs;
         std::vector<HostBuffer>   host_outputs;
@@ -381,7 +343,8 @@ int main(int argc, char *argv[])
         device_inputs.reserve(input_vectors.size());
         device_outputs.reserve(output_names.size());
         host_outputs.reserve(output_names.size());
-        buffers.reserve(input_vectors.size() + output_names.size());
+        buffers.reserve(1 + input_vectors.size() + output_names.size());
+        buffers.push_back(input.binding(input_names.front()));
 
         for (size_t index = 0; index < input_vectors.size(); ++index)
         {
@@ -389,14 +352,15 @@ int main(int argc, char *argv[])
             if (uses_tensorrt)
             {
                 device_inputs.emplace_back(values->size(), irt::TensorDataType::F32);
-                buffers.push_back(irt::BufferView::fromBytes(device_inputs.back().data(), device_inputs.back().sizeBytes(),
-                                                             irt::MemoryKind::DEVICE, input_names[index]));
+                buffers.push_back(irt::BufferView::fromBytes(device_inputs.back().data(),
+                                                             device_inputs.back().sizeBytes(), irt::MemoryKind::DEVICE,
+                                                             input_names[index + 1]));
             }
             else
             {
                 buffers.push_back(irt::BufferView::fromBytes(const_cast<float *>(values->data()),
                                                              values->size() * sizeof(float), irt::MemoryKind::HOST,
-                                                             input_names[index]));
+                                                             input_names[index + 1]));
             }
         }
 
@@ -425,6 +389,7 @@ int main(int argc, char *argv[])
             const auto h2d_start = Clock::now();
             if (uses_tensorrt)
             {
+                input.transfer();
                 for (size_t i = 0; i < input_vectors.size(); ++i)
                 {
                     const auto *values = input_vectors[i];
@@ -489,12 +454,11 @@ int main(int argc, char *argv[])
 
         const auto  post_start  = Clock::now();
         const auto *mask_values = static_cast<const float *>(host_outputs.front().data());
-        saveMaskOverlay(image, mask_values, output_mask_h, output_mask_w, input_h, input_w, preprocessed.resized_h,
-                        preprocessed.resized_w, args.threshold, output_path);
+        saveMaskOverlay(image, mask_values, output_mask_h, output_mask_w, input_h, input_w, geometry.resized_height,
+                        geometry.resized_width, args.threshold, output_path);
         const auto post_end = Clock::now();
 
         std::cout << "Saved mask overlay to: " << fs::absolute(output_path).string() << std::endl;
-        std::cout << "Runtime: " << args.runtime.toString() << std::endl;
         const auto h2d_stats        = summarizeTimings(h2d_times_ms);
         const auto inference_stats  = summarizeTimings(inference_times_ms);
         const auto d2h_stats        = summarizeTimings(d2h_times_ms);

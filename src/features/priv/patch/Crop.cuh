@@ -12,10 +12,8 @@ struct Meta
 } // namespace irt::features::patch
 
 namespace irt::features::patch {
-cudaError_t convertHalf(void *half, float *fp, size_t count, bool toHalf, cudaStream_t stream);
-}
-
-namespace irt::features::patch {
+void cropHost(const uint8_t *src, int w, int h, size_t step, int channels, const Meta *metas, const uint8_t *mask,
+              int n, int dw, int dh, void *out, int kind, bool packed, int grid, float *weights);
 void cropDirect(const uint8_t *, int, int, int, int, const Meta *, const uint8_t *, int, int, int, void *, int, bool,
                 int, float *, cudaStream_t, const uint8_t *lut = nullptr);
 }

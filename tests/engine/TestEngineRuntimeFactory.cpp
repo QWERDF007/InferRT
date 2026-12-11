@@ -779,13 +779,19 @@ TEST(ModelRuntimePlanTest, ExecutesSampleOnnxThroughAvailableCpuBackends)
     const auto graph = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path()
                        / "samples/model/onnx/resnet50.onnx";
     if (!std::filesystem::exists(graph)) GTEST_SKIP() << "Missing sample graph: " << graph.string();
-    auto run = [&](const char *runtime) {
+    auto run = [&](const char *runtime, bool gpu = false)
+    {
         EngineConfig config;
         config.model_name = "onnx";
         config.engine_file = graph;
         config.preprocess.input_width = config.preprocess.input_height = 224;
         config.runtime = irt::model::ModelRuntime::parse(runtime);
         config.execution_slots = 2;
+        if (gpu)
+        {
+            config.preprocess.backend          = irt::PreprocessBackend::CUDA;
+            config.preprocess.max_source_width = config.preprocess.max_source_height = 224;
+        }
         auto engine = InferenceEngine::create(config, makeImagePipeline(config.preprocessSpec(), MemoryKind::HOST));
         engine->start();
         cv::Mat image(config.preprocess.input_height, config.preprocess.input_width, CV_8UC3, cv::Scalar::all(42));
@@ -794,16 +800,28 @@ TEST(ModelRuntimePlanTest, ExecutesSampleOnnxThroughAvailableCpuBackends)
         auto values = first.get().outputs.at("output");
         EXPECT_EQ(values.size(), 1000u);
         EXPECT_EQ(values, second.get().outputs.at("output"));
-        EXPECT_EQ(engine->metrics().device_arena_bytes, 0u);
+        if (gpu)
+        {
+            EXPECT_GT(engine->metrics().device_arena_bytes, 0u);
+            EXPECT_EQ(engine->metrics().d2h_bytes, 2u * 224 * 224 * 3 * sizeof(float));
+        }
+        else
+            EXPECT_EQ(engine->metrics().device_arena_bytes, 0u);
         return values;
     };
-#if INFERRT_BUILD_ONNX
+#    if INFERRT_BUILD_ONNX
     const auto ort = run("onnxruntime:cpu");
-#endif
-#if INFERRT_BUILD_OPENVINO
+    const auto cuda_ort = run("onnxruntime:cpu", true);
+    ASSERT_EQ(ort.size(), cuda_ort.size());
+    for (size_t i = 0; i < ort.size(); ++i) EXPECT_NEAR(ort[i], cuda_ort[i], 1e-4f);
+#    endif
+#    if INFERRT_BUILD_OPENVINO
     const auto ov = run("openvino:cpu");
-#endif
-#if INFERRT_BUILD_ONNX && INFERRT_BUILD_OPENVINO
+    const auto cuda_ov = run("openvino:cpu", true);
+    ASSERT_EQ(ov.size(), cuda_ov.size());
+    for (size_t i = 0; i < ov.size(); ++i) EXPECT_NEAR(ov[i], cuda_ov[i], 1e-4f);
+#    endif
+#    if INFERRT_BUILD_ONNX && INFERRT_BUILD_OPENVINO
     ASSERT_EQ(ort.size(), ov.size());
     for (size_t i = 0; i < ort.size(); ++i) EXPECT_NEAR(ort[i], ov[i], 0.02f);
 #endif

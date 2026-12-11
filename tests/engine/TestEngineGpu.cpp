@@ -926,6 +926,46 @@ TEST(InferenceEngineGpuTest, DeviceArenaReusesPreModelAndNoD2HModelOutputBlocks)
     engine_explicit->shutdown();
 }
 
+TEST(InferenceEngineGpuTest, EightBgraFramesShareOneSlotWorkspace)
+{
+    if (!hasCudaGpu())
+        GTEST_SKIP();
+    auto config            = makeGpuConfig(buildIdentityEngine(false, 8));
+    config.execution_slots = 1;
+    config.opt_batch_size = config.max_batch_size = 8;
+    config.max_wait                               = std::chrono::milliseconds(100);
+    auto &s                                       = config.preprocess;
+    s.backend                                     = irt::PreprocessBackend::CUDA;
+    s.max_source_width                            = 1280;
+    s.max_source_height                           = 720;
+    s.src_color                                   = irt::ColorFormat::BGRA;
+    s.source_channels                             = 4;
+    s.padding_mode                                = irt::PaddingMode::Letterbox;
+    auto plan                                     = irt::engine::makeImagePipeline(config.preprocessSpec());
+    auto engine                                   = irt::engine::InferenceEngine::create(config, plan);
+    engine->start();
+    const auto workspace = plan->nodes().back().config.device_scratch_bytes;
+    EXPECT_GE(workspace, size_t(1280 * 720 * 3));
+    EXPECT_LE(engine->metrics().device_arena_bytes, size_t(8 * 1280 * 720 * 4) + workspace + 2048);
+    std::vector<std::future<irt::engine::InferenceResult>> pending;
+    std::vector<std::vector<float>>                        expected;
+    for (int i = 0; i < 8; ++i)
+    {
+        cv::Mat image(17 + i, 35 + i, CV_8UC4, cv::Scalar(i * 20, 100 + i, 200 - i * 10, 255));
+        expected.push_back(irt::model::ImageNetUtil::imageToTensorCHW(
+            irt::model::ImageNetUtil::preprocess(image, config.preprocessSpec())));
+        pending.push_back(engine->submit(image));
+    }
+    for (int i = 0; i < 8; ++i)
+    {
+        auto out = pending[i].get().outputs.at("output");
+        ASSERT_EQ(out.size(), expected[i].size());
+        for (size_t k = 0; k < out.size(); ++k) EXPECT_NEAR(out[k], expected[i][k], 1e-5f);
+    }
+    engine->shutdown();
+    EXPECT_EQ(engine->metrics().completed_batches, 1U);
+}
+
 TEST(InferenceEngineGpuTest, DynamicCudaLetterboxProcessesMixedResolutionsInSameBatch)
 {
     if (!hasCudaGpu())
@@ -1212,3 +1252,42 @@ TEST(InferenceEngineGpuTest, MaterializesNonFloat32CudaResultIntoTypedTensors)
 }
 
 } // namespace
+
+TEST(InferenceEngineGpuTest, BothImagePipelinesMatchOpenCvForPitchedBgra)
+{
+    if (!hasCudaGpu())
+        GTEST_SKIP();
+    const auto file = buildIdentityEngine(false);
+    cv::Mat    backing(7, 13, CV_8UC4);
+    cv::RNG(42).fill(backing, cv::RNG::UNIFORM, 0, 256);
+    const auto image = backing(cv::Rect(2, 1, 9, 5));
+    for (auto mode : {irt::PaddingMode::DirectResize, irt::PaddingMode::CenterCrop, irt::PaddingMode::Letterbox})
+    {
+        auto config           = makeGpuConfig(file);
+        config.max_batch_size = config.opt_batch_size = 1;
+        auto &spec                                    = config.preprocess;
+        spec.input_height = spec.input_width = 2;
+        spec.max_source_width                = 13;
+        spec.max_source_height               = 7;
+        spec.source_channels                 = 4;
+        spec.src_color                       = irt::ColorFormat::BGRA;
+        spec.dst_color                       = irt::ColorFormat::RGB;
+        spec.padding_mode                    = mode;
+        spec.pad_value                       = 113.75f;
+        const auto expected                  = irt::model::ImageNetUtil::imageToTensorCHW(
+            irt::model::ImageNetUtil::preprocess(image, config.preprocessSpec()));
+        for (auto backend : {irt::PreprocessBackend::CPU, irt::PreprocessBackend::CUDA})
+        {
+            spec.backend = backend;
+            auto engine
+                = irt::engine::InferenceEngine::create(config, irt::engine::makeImagePipeline(config.preprocessSpec()));
+            engine->start();
+            const auto actual = engine->submit(image).get().outputs.at("output");
+            engine->shutdown();
+            ASSERT_EQ(actual.size(), expected.size());
+            for (size_t i = 0; i < expected.size(); ++i)
+                EXPECT_NEAR(actual[i], expected[i], std::abs(spec.scale / spec.stddev[i / 4]) + 1e-5f)
+                    << "CHW element " << i;
+        }
+    }
+}

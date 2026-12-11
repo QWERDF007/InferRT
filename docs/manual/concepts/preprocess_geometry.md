@@ -16,7 +16,7 @@
 | `interpolation` | `Interpolation::Linear` | 支持 `Nearest`、`Linear`、`Cubic`、`Area`。 |
 | `padding_mode` | `PaddingMode::DirectResize` | 支持 `DirectResize`、`Letterbox`、`CenterCrop`。 |
 | `padding_alignment` | `PaddingAlignment::Center` | 支持 `Center`、`TopLeft`。 |
-| `backend` | `PreprocessBackend::CPU` | 支持 `CPU`、`CUDA`；CUDA 预处理时 Engine 会校验 `source_width`/`source_height` 为正数。 |
+| `backend` | `PreprocessBackend::CPU` | 支持 `CPU`、`CUDA`；固定分辨率使用 `source_width`/`source_height`；动态输入使用 `max_source_width`/`max_source_height` 为 ticket 和设备缓冲定容。 |
 | `pad_value` | `114.0f` | Letterbox 像素填充值（未归一化前空间）。 |
 | `pad_after_normalize` | `false` | 仅允许配合 `PaddingMode::Letterbox`；为 `true` 时先归一化再将填充区填 `0.0f`（例如 SAM v1）。 |
 | `mean` / `stddev` | ImageNet 默认均值/标准差 | 长度必须等于 `input_channels`，`abs(stddev[i]) >= 1e-7f` 且有限。 |
@@ -43,3 +43,5 @@
 ```{important}
 对于需要做目标框反算或掩码还原的模型（如 RF-DETR、YOLO、SAM），后处理解码必须使用同一份 `PreprocessGeometry` 的 `scale`、`pad_left`/`pad_top` 或 `resized_width`/`resized_height`，不要在业务侧重复假设固定缩放比例。
 ```
+
+模型样例、特征提取与检索可用 `--preprocess-backend cpu|cuda` 切换；推理后端与预处理独立。对 Host 推理后端，CUDA 路径包含模型输入回传。源代码入口与实测见[CPU 写入器](../../../src/vision/include/inferrt/vision/CpuImagePreprocessor.hpp)、[CUDA 上传与渲染](../../../src/model/include/inferrt/model/ImagePreprocessor.hpp)和[预处理基准](../../../benchmark/cvcuda/preprocess.md)。

@@ -132,19 +132,21 @@ irt::util::ManifestEntries roiSearchManifestEntries(const fs::path &index_path, 
                                                     const std::vector<int64_t> &roi_ids)
 {
     irt::util::ManifestEntries entries{
-        {           "version",                                                    "1"},
-        {              "kind",                                           "roi_search"},
-        {        "index_file",                  absolutePathManifestValue(index_path)},
-        {             "model",                                      config.model_name},
-        {           "feature",                                    config.feature_name},
-        {     "model_runtime",       config.model_runtime.toString()},
-        {   "model_precision",  irt::model::modelPrecisionName(config.model_precision)},
-        {"preprocess_backend", features::preprocessBackendName(config.preprocess_backend)},
-        {              "norm",                     features::featureNormName(config.norm)},
-        {     "faiss_backend",           priv::faissBackendName(config.faiss_backend)},
-        {     "index_storage",           priv::indexStorageName(config.index_storage)},
-        {  "model_batch_size",                std::to_string(config.model_batch_size)},
-        {        "index_kind",                            (config.exact_search ? "flat_ip" : priv::indexKindName(config))},
+        {                    "version",                                                             "1"},
+        {                       "kind",                                                    "roi_search"},
+        {                 "index_file",                           absolutePathManifestValue(index_path)},
+        {                      "model",                                               config.model_name},
+        {                    "feature",                                             config.feature_name},
+        {              "model_runtime",                                 config.model_runtime.toString()},
+        {            "model_precision",          irt::model::modelPrecisionName(config.model_precision)},
+        {         "preprocess_backend",      features::preprocessBackendName(config.preprocess_backend)},
+        {"preprocess_contract_version",                                 irt::kPreprocessContractVersion},
+        {            "preprocess_spec",           irt::preprocessSemanticFingerprint(config.preprocess)},
+        {                       "norm",                          features::featureNormName(config.norm)},
+        {              "faiss_backend",                    priv::faissBackendName(config.faiss_backend)},
+        {              "index_storage",                    priv::indexStorageName(config.index_storage)},
+        {           "model_batch_size",                         std::to_string(config.model_batch_size)},
+        {                 "index_kind", (config.exact_search ? "flat_ip" : priv::indexKindName(config))},
     };
     entries.emplace_back("roi_patch_size", std::to_string(config.patch_size));
     entries.emplace_back("roi_crop_margin", std::to_string(config.crop_margin));
@@ -155,7 +157,7 @@ irt::util::ManifestEntries roiSearchManifestEntries(const fs::path &index_path, 
     entries.emplace_back("roi_exact_search", boolName(config.exact_search));
     if (priv::useCpuDiskIndex(config))
     {
-        entries.emplace_back("ivf_data_file", absolutePathManifestValue(priv::cpuOnDiskIvfDataPath(index_path)));
+        entries.emplace_back("ivf_data_file", priv::cpuOnDiskIvfDataPath(index_path).filename().generic_string());
     }
 
     entries.emplace_back("roi_count", std::to_string(roi_ids.size()));
@@ -251,7 +253,9 @@ bool existingRoiIndexMatchesConfig(const fs::path &index_path, const RoiSearchCo
     auto eq = [&](const char *key, const std::string &value) {
         return irt::util::manifestValueEquals(manifest, key, value);
     };
-    if (!eq("kind", "roi_search") || !eq("model", config.model_name) || !eq("feature", config.feature_name)
+    if (!eq("preprocess_contract_version", irt::kPreprocessContractVersion)
+        || !eq("preprocess_spec", irt::preprocessSemanticFingerprint(config.preprocess)) || !eq("kind", "roi_search")
+        || !eq("model", config.model_name) || !eq("feature", config.feature_name)
         || !eq("norm", features::featureNormName(config.norm))
         || !eq("roi_exact_search", boolName(config.exact_search)))
         return false;

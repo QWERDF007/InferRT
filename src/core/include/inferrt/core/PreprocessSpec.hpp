@@ -11,6 +11,7 @@
  */
 
 #include <inferrt/core/Exception.hpp>
+#include <inferrt/core/Export.h>
 #include <inferrt/core/Status.hpp>
 #include <inferrt/core/Tensor.hpp>
 
@@ -20,6 +21,7 @@
 #include <cstddef>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace irt {
@@ -96,6 +98,30 @@ enum class PreprocessBackend
     CUDA, ///< 在 GPU 侧执行预处理（基于 ``cvcuda`` CUDA 核函数）。
 };
 
+[[nodiscard]] inline constexpr const char *preprocessBackendName(PreprocessBackend backend) noexcept
+{
+    switch (backend)
+    {
+    case PreprocessBackend::CPU:
+        return "cpu";
+    case PreprocessBackend::CUDA:
+        return "cuda";
+    }
+    return "unknown";
+}
+
+[[nodiscard]] inline PreprocessBackend parsePreprocessBackend(std::string_view value)
+{
+    std::string name(value);
+    for (char &c : name)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+    if (name == "cpu")
+        return PreprocessBackend::CPU;
+    if (name == "cuda" || name == "gpu")
+        return PreprocessBackend::CUDA;
+    throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected preprocessing backend cpu or cuda");
+}
+
 /**
  * @brief 跨 CPU 与 CUDA 后端共享的图像预处理规范（单一真相源）。
  *
@@ -125,6 +151,8 @@ struct PreprocessSpec
     float             scale{1.0f / 255.0f};                   ///< 像素值缩放系数（归一化前与像素相乘）。
     TensorLayout      output_layout{TensorLayout::NCHW};      ///< 输出张量内存布局（仅支持 ``NCHW`` 或 ``CHW``）。
     TensorDataType    output_dtype{TensorDataType::F32};      ///< 输出张量数据类型（当前固定要求 ``TensorDataType::F32``）。
+
+    INFERRT_CORE_API bool operator==(const PreprocessSpec &) const;
 
     /**
      * @brief 校验当前预处理规范各字段的合法性与自洽性。
@@ -346,5 +374,9 @@ namespace detail {
     }
     return geometry;
 }
+
+inline constexpr char          kPreprocessContractVersion[] = "1";
+/** Stable numeric descriptor for persisted feature indexes; source bounds and execution policy are excluded. */
+[[nodiscard]] INFERRT_CORE_API std::string preprocessSemanticFingerprint(const PreprocessSpec &spec);
 
 } // namespace irt

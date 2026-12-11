@@ -787,3 +787,35 @@ TEST(ResizeClassEdgeCaseTest, ExtremeUpscaleFloat)
     cv::minMaxLoc(diff, nullptr, &max_val);
     EXPECT_LE(max_val, 1e-3);
 }
+
+TEST(ResizeFunctionTest, PitchedSubimagesPreserveDestinationGuardPixels)
+{
+    cv::Mat source(35, 71, CV_8UC3), canvas(38, 63, CV_8UC3, cv::Scalar::all(207));
+    cv::RNG(73).fill(source, cv::RNG::UNIFORM, 0, 256);
+    const cv::Mat  input = source(cv::Rect(3, 2, 60, 30));
+    const cv::Rect rect(7, 4, 39, 31);
+    uint8_t       *src = nullptr, *dst = nullptr;
+    ASSERT_EQ(cudaMalloc(&src, source.total() * 3), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&dst, canvas.total() * 3), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(src, source.data, source.total() * 3, cudaMemcpyHostToDevice), cudaSuccess);
+    for (int mode : {cv::INTER_NEAREST, cv::INTER_LINEAR, cv::INTER_CUBIC, cv::INTER_AREA, cv::INTER_LANCZOS4,
+                     cv::INTER_NEAREST_EXACT, cv::INTER_LINEAR_EXACT})
+    {
+        SCOPED_TRACE(mode);
+        ASSERT_EQ(cudaMemset(dst, 207, canvas.total() * 3), cudaSuccess);
+        auto output = canvas(rect);
+        ASSERT_TRUE(AssertInferRTSuccess(irt::cvcuda::resize(src + (input.data - source.data),
+                                                             dst + (output.data - canvas.data), input.size(),
+                                                             rect.size(), 3, mode, source.step, canvas.step, nullptr)));
+        ASSERT_EQ(cudaMemcpy(canvas.data, dst, canvas.total() * 3, cudaMemcpyDeviceToHost), cudaSuccess);
+        cv::Mat reference;
+        cv::resize(input, reference, rect.size(), 0, 0, mode);
+        EXPECT_LE(
+            cv::norm(output, reference, cv::NORM_INF),
+            mode == cv::INTER_NEAREST || mode == cv::INTER_NEAREST_EXACT || mode == cv::INTER_LINEAR_EXACT ? 0 : 1);
+        output.setTo(cv::Scalar::all(207));
+        EXPECT_EQ(cv::countNonZero(canvas.reshape(1) != 207), 0);
+    }
+    cudaFree(src);
+    cudaFree(dst);
+}

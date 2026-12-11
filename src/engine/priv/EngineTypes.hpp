@@ -496,7 +496,7 @@ struct Slot
 
     ~Slot()
     {
-        if (execution_domain == ExecutionDomain::Host)
+        if (!uses_cuda)
         {
             context.reset();
             return;
@@ -534,6 +534,7 @@ struct Slot
     }
 
     int                                              device_id;
+    bool                                             uses_cuda{false};
     ExecutionDomain                                  execution_domain{ExecutionDomain::Device};
     std::shared_ptr<irt::IExecutionPlan>             runtime_plan;
     std::unique_ptr<irt::ITensorRuntimeSession>      context;
@@ -554,6 +555,7 @@ struct Slot
     DeviceArena                                      device_arena;
     size_t                                           device_arena_bytes{0};
     int                                              capacity_batch{0};
+    std::vector<void *> node_scratch;
     std::unordered_map<std::string, TensorView>         device_tensors;
     std::vector<irt::BufferView>                        device_outputs;
     std::vector<size_t>                                 output_capacity_bytes;

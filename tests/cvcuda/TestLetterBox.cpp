@@ -13,6 +13,7 @@
 
 #include <gtest/gtest.h>
 #include <inferrt/core/Status.h>
+#include <inferrt/cvcuda/ImagePreprocess.hpp>
 #include <inferrt/cvcuda/OpLetterBox.h>
 #include <inferrt/cvcuda/OpLetterBox.hpp>
 #include <opencv2/imgproc.hpp>
@@ -213,21 +214,7 @@ void runPreprocessSpecParity(const cv::Mat &source, const irt::PreprocessSpec &s
     ASSERT_EQ(cudaFree(d_source), cudaSuccess);
     ASSERT_EQ(cudaFree(d_destination), cudaSuccess);
 
-    float  max_diff = 0.0F;
-    size_t max_index = 0;
-    for (size_t index = 0; index < actual.size(); ++index)
-    {
-        const float diff = std::abs(actual[index] - reference[index]);
-        if (diff > max_diff)
-        {
-            max_diff  = diff;
-            max_index = index;
-        }
-    }
-    const float minimum_stddev = *std::min_element(spec.stddev.begin(), spec.stddev.end());
-    EXPECT_LE(max_diff, 3.0F / 255.0F / minimum_stddev + 1e-6F)
-        << "max_index=" << max_index << " actual=" << actual[max_index]
-        << " reference=" << reference[max_index];
+    EXPECT_TRUE(irt::cvcuda::test::tensorNear(actual, reference, spec, 1.f));
 }
 
 irt::PreprocessSpec makeSpec(const int width, const int height, const int channels,
@@ -471,6 +458,7 @@ TEST(LetterBoxSpecTest, RespectsTopLeftPaddingAlignment)
     spec.dst_color         = irt::ColorFormat::RGB;
     spec.padding_mode      = irt::PaddingMode::Letterbox;
     spec.padding_alignment = irt::PaddingAlignment::TopLeft;
+    spec.pad_value         = 113.75F; // OpenCV first rounds the U8 canvas to 114.
     spec.mean              = {0.0F, 0.0F, 0.0F};
     spec.stddev            = {1.0F, 1.0F, 1.0F};
 
@@ -493,4 +481,44 @@ TEST(LetterBoxSpecTest, RespectsTopLeftPaddingAlignment)
     EXPECT_FLOAT_EQ(target[target_width * 2], 114.0F / 255.0F);
     EXPECT_FLOAT_EQ(target[plane_size + target_width * 2], 114.0F / 255.0F);
     EXPECT_FLOAT_EQ(target[2 * plane_size + target_width * 2], 114.0F / 255.0F);
+}
+
+TEST(PreprocessSpecParityTest, SharedExecutorHandlesPitchedSourceAndAllGeometries)
+{
+    cv::Mat parent(23, 47, CV_8UC4);
+    cv::RNG(42).fill(parent, cv::RNG::UNIFORM, 0, 256);
+    const cv::Mat roi = parent(cv::Rect(3, 1, 37, 19));
+    for (auto padding : {irt::PaddingMode::DirectResize, irt::PaddingMode::CenterCrop, irt::PaddingMode::Letterbox})
+        for (auto interpolation : {irt::Interpolation::Nearest, irt::Interpolation::Linear, irt::Interpolation::Cubic,
+                                   irt::Interpolation::Area})
+        {
+            auto spec            = makeSpec(17, 13, 1, irt::ColorFormat::BGRA, irt::ColorFormat::GRAY);
+            spec.source_channels = 4;
+            spec.padding_mode    = padding;
+            spec.interpolation   = interpolation;
+            spec.pad_value       = 113.75f;
+            const auto reference = makePreprocessSpecReference(roi, spec);
+            uint8_t   *source = nullptr, *work = nullptr;
+            float     *output  = nullptr;
+            const auto scratch = irt::cvcuda::imagePreprocessWorkspaceBytes(spec, roi.cols, roi.rows);
+            ASSERT_EQ(cudaMalloc(&source, parent.total() * 4), cudaSuccess);
+            ASSERT_EQ(cudaMalloc(&work, scratch), cudaSuccess);
+            ASSERT_EQ(cudaMalloc(&output, reference.size() * sizeof(float)), cudaSuccess);
+            ASSERT_EQ(cudaMemcpy(source, parent.data, parent.total() * 4, cudaMemcpyHostToDevice), cudaSuccess);
+            irt::cvcuda::preprocessImage({source + parent.step[0] + 12, roi.cols, roi.rows, parent.step[0]}, spec,
+                                         output, reference.size(), work, scratch, nullptr);
+            std::vector<float> actual(reference.size());
+            ASSERT_EQ(cudaMemcpy(actual.data(), output, actual.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                      cudaSuccess);
+            ASSERT_TRUE(irt::cvcuda::test::tensorNear(actual, reference, spec, interpolation == irt::Interpolation::Nearest ? 0.f : 1.f));
+            ASSERT_EQ(cudaMemcpy2D(source, roi.cols * 4, roi.data, roi.step, roi.cols * 4, roi.rows, cudaMemcpyHostToDevice), cudaSuccess);
+            irt::cvcuda::preprocessImage({source, roi.cols, roi.rows, 0}, spec, output, reference.size(), work, scratch, nullptr);
+            ASSERT_EQ(cudaMemcpy(actual.data(), output, actual.size() * sizeof(float), cudaMemcpyDeviceToHost), cudaSuccess);
+            cudaFree(source);
+            cudaFree(work);
+            cudaFree(output);
+            ASSERT_TRUE(irt::cvcuda::test::tensorNear(actual, reference, spec,
+                                                      interpolation == irt::Interpolation::Nearest ? 0.f : 1.f))
+                << "mode=" << int(padding) << " interpolation=" << int(interpolation);
+        }
 }

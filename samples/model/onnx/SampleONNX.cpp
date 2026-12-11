@@ -1,8 +1,8 @@
+#include <PreparedImages.hpp>
 #include <SampleSupport.hpp>
-
-#include <cxxopts.hpp>
-#include <cuda_runtime_api.h>
 #include <cuda_fp16.h>
+#include <cuda_runtime_api.h>
+#include <cxxopts.hpp>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/model/IModel.h>
 #include <inferrt/model/Utils.hpp>
@@ -10,8 +10,8 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -36,6 +36,7 @@ using irt::util::elapsedMs;
  */
 struct Arguments
 {
+    irt::PreprocessBackend preprocess_backend{irt::PreprocessBackend::CPU};
     fs::path onnx_file;
     fs::path image_path;
     fs::path label_file;
@@ -76,6 +77,7 @@ cxxopts::Options makeOptions(const char *program_name)
         "image-path,i", "Input image path (required)", cxxopts::value<std::string>())(
         "label-file,l", "ImageNet label file", cxxopts::value<std::string>()->default_value(""))("h,help",
                                                                                                  "Show help");
+    irt::samples::addPreprocessOption(options);
     return options;
 }
 
@@ -101,6 +103,7 @@ Arguments parseArguments(int argc, char *argv[])
     }
 
     Arguments args;
+    args.preprocess_backend = irt::samples::preprocessBackend(result);
     args.onnx_file  = result["onnx-file"].as<std::string>();
     args.image_path = result["image-path"].as<std::string>();
     args.label_file = result["label-file"].as<std::string>();
@@ -167,7 +170,7 @@ irt::Shape resolveInputDims(const irt::Shape &engine_dims, size_t requested_batc
  * @param shape 目标张量形状。
  * @return 单张图片的预处理结果。
  */
-std::vector<float> preprocessOne(const cv::Mat &img, const ImageTensorShape &shape)
+irt::PreprocessSpec inputSpec(const ImageTensorShape &shape)
 {
     if (shape.channels != 1 && shape.channels != 3)
     {
@@ -190,65 +193,10 @@ std::vector<float> preprocessOne(const cv::Mat &img, const ImageTensorShape &sha
         spec.mean   = {0.0F};
         spec.stddev = {1.0F};
     }
-    return irt::model::ImageNetUtil::imageToTensorCHW(irt::model::ImageNetUtil::preprocess(img, spec));
+    return spec;
 }
 
-/**
- * @brief 批量加载并预处理输入图片。
- * @param image_paths 图片路径列表。
- * @param shape 目标张量形状。
- * @return 连续存储的 batch 输入数据。
- */
-std::vector<float> preprocessBatch(const std::vector<fs::path> &image_paths, const ImageTensorShape &shape)
-{
-    const size_t image_elements = static_cast<size_t>(shape.channels) * shape.height * shape.width;
-    std::vector<float> batch_data(image_paths.size() * image_elements);
 
-    for (size_t i = 0; i < image_paths.size(); ++i)
-    {
-        cv::Mat image = cv::imread(fs::absolute(image_paths[i]).generic_string());
-        if (image.empty())
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to load image: %s",
-                                 image_paths[i].string().c_str());
-        }
-
-        const auto single = preprocessOne(image, shape);
-        std::memcpy(batch_data.data() + i * image_elements, single.data(), image_elements * sizeof(float));
-    }
-
-    return batch_data;
-}
-
-/**
- * @brief 按输入数据类型将 float 输入编码为字节缓冲。
- * @param input_data 预处理后的 float 数据。
- * @param data_type 模型输入数据类型。
- * @return 可直接拷贝到设备端的字节数组。
- */
-std::vector<char> encodeInputBuffer(const std::vector<float> &input_data, irt::TensorDataType data_type)
-{
-    std::vector<char> bytes(input_data.size() * elementSize(data_type));
-
-    switch (data_type)
-    {
-    case irt::TensorDataType::F32:
-        std::memcpy(bytes.data(), input_data.data(), bytes.size());
-        return bytes;
-    case irt::TensorDataType::F16:
-    {
-        auto *dst = reinterpret_cast<__half *>(bytes.data());
-        for (size_t i = 0; i < input_data.size(); ++i)
-        {
-            dst[i] = __float2half(input_data[i]);
-        }
-        return bytes;
-    }
-    default:
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "This sample currently supports float32/float16 image input only");
-    }
-}
 
 /**
  * @brief 将原始字节缓冲按目标类型转换为 double 数组，便于统一展示。
@@ -397,6 +345,7 @@ int main(int argc, char *argv[])
     {
         const Arguments args = parseArguments(argc, argv);
 
+        std::cout << "Config: runtime=tensorrt:0, preprocess=" << irt::preprocessBackendName(args.preprocess_backend) << '\n';
         auto model = irt::model::CreateModel("onnx");
         if (!model)
         {
@@ -431,7 +380,8 @@ int main(int argc, char *argv[])
         if (!supports_image_input)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "This sample currently supports float32/float16 image input only");
+                                 "This sample currently supports float32/float16 image input only, got %s",
+                                 irt::model::dataTypeToString(input_type).c_str());
         }
 
         const auto resolved_input_dims = resolveInputDims(input_engine_dims, 1);
@@ -450,21 +400,25 @@ int main(int argc, char *argv[])
         }
 
         const auto preprocess_start = Clock::now();
-        const std::vector<fs::path> image_paths = {args.image_path};
-        const std::vector<float> input_data = preprocessBatch(image_paths, image_shape);
-        const std::vector<char> input_host_bytes = encodeInputBuffer(input_data, input_type);
-        const auto preprocess_end = Clock::now();
-
-        std::vector<irt::BufferView> device_buffers;
-        device_buffers.reserve(input_names.size() + output_names.size());
-
-        void *d_input      = nullptr;
-        size_t input_bytes = input_host_bytes.size();
-        const auto stream = reinterpret_cast<cudaStream_t>(model->resolveExecutionStream());
-        cudaMalloc(&d_input, input_bytes);
-        cudaMemcpyAsync(d_input, input_host_bytes.data(), input_bytes, cudaMemcpyHostToDevice, stream);
-        device_buffers.push_back(
-            irt::BufferView::fromBytes(d_input, input_bytes, irt::MemoryKind::DEVICE, input_name));
+        const auto image            = cv::imread(args.image_path.string());
+        if (image.empty())
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Cannot decode ONNX sample input");
+        const auto                   stream = reinterpret_cast<cudaStream_t>(model->resolveExecutionStream());
+        irt::samples::PreparedImages input({image}, inputSpec(image_shape), args.preprocess_backend, true, stream);
+        input.transfer();
+        auto                     binding = input.binding(input_name);
+        irt::model::DeviceBuffer half_input;
+        if (input_type == irt::TensorDataType::F16)
+        {
+            half_input.resize(input.sizeBytes() / sizeof(float), input_type);
+            irt::model::checkCuda(irt::model::convertHalf(half_input.data(), static_cast<float *>(binding.data),
+                                                          half_input.size(), true, stream),
+                                  "Convert image to FP16");
+            binding = irt::BufferView::fromBytes(half_input.data(), half_input.sizeBytes(), irt::MemoryKind::DEVICE,
+                                                 input_name);
+        }
+        const auto                   preprocess_end = Clock::now();
+        std::vector<irt::BufferView> device_buffers{binding};
 
         std::vector<OutputBuffer> outputs;
         outputs.reserve(output_names.size());
@@ -520,7 +474,6 @@ int main(int argc, char *argv[])
         {
             cudaFree(output.device_ptr);
         }
-        cudaFree(d_input);
 
         return 0;
     }

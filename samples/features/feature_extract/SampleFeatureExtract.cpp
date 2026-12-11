@@ -1,5 +1,5 @@
+#include <PreparedImages.hpp>
 #include <SampleSupport.hpp>
-
 #include <cuda_runtime_api.h>
 #include <cxxopts.hpp>
 #include <inferrt/core/Exception.hpp>
@@ -47,6 +47,7 @@ using irt::util::writeBinaryFile;
  */
 struct Arguments
 {
+    irt::PreprocessBackend   preprocess_backend{irt::PreprocessBackend::CPU};
     std::string              model_name;
     fs::path                 weights_file;
     std::vector<std::string> feature_names;
@@ -83,30 +84,6 @@ struct TensorDump
 
 const fs::path kDefaultOutputDir = "feature_dump_cpp";
 
-std::vector<float> preprocessBatch(const std::vector<cv::Mat> &images, const irt::Shape &input_dims)
-{
-    if (input_dims.rank() != 4 || input_dims[1] != 3 || input_dims[2] <= 0 || input_dims[3] <= 0)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Feature sample expects input shape Nx3xHxW, got %s",
-                             dimsToCsv(input_dims).c_str());
-    }
-
-    const size_t image_elements = static_cast<size_t>(input_dims[1]) * static_cast<size_t>(input_dims[2])
-                                * static_cast<size_t>(input_dims[3]);
-    std::vector<float> batch_data(images.size() * image_elements);
-    for (size_t i = 0; i < images.size(); ++i)
-    {
-        const auto preprocessed = irt::model::ImageNetUtil::preprocess(
-            images[i], cv::Size(static_cast<int>(input_dims[3]), static_cast<int>(input_dims[2])));
-        const auto single = irt::model::ImageNetUtil::imageToTensorCHW(preprocessed);
-        if (single.size() != image_elements)
-        {
-            throw irt::Exception(irt::Status::ERROR_INTERNAL, "Unexpected preprocessed image tensor size");
-        }
-        std::memcpy(batch_data.data() + i * image_elements, single.data(), image_elements * sizeof(float));
-    }
-    return batch_data;
-}
 
 /**
  * @brief 构造命令行选项定义。
@@ -126,6 +103,7 @@ cxxopts::Options makeOptions(const char *program_name)
          cxxopts::value<std::string>()->default_value("tensorrt:0"));
     irt::samples::addTimingOptions(options, "Timed feature forward iterations");
     options.add_options()("h,help", "Show help");
+    irt::samples::addPreprocessOption(options);
     return options;
 }
 
@@ -162,6 +140,7 @@ Arguments parseArguments(int argc, char *argv[])
     }
 
     Arguments args;
+    args.preprocess_backend = irt::samples::preprocessBackend(result);
     args.model_name    = result["model"].as<std::string>();
     args.weights_file  = result["weights-file"].as<std::string>();
     args.feature_names = irt::util::split(result["features"].as<std::string>());
@@ -213,6 +192,7 @@ int main(int argc, char *argv[])
     try
     {
         const Arguments cli = parseArguments(argc, argv);
+        std::cout << "Config: runtime=" << cli.runtime.toString() << ", preprocess=" << irt::preprocessBackendName(cli.preprocess_backend) << '\n';
         if (!irt::model::isSupportedModel(cli.model_name))
         {
             std::cerr << "Unsupported model: " << cli.model_name << std::endl;
@@ -296,18 +276,12 @@ int main(int argc, char *argv[])
             model->setTensorShape(input_tensor_names.front(), input_dims);
         }
 
-        const auto preprocess_start = Clock::now();
-        const auto input_data       = preprocessBatch(images, input_dims);
-        const auto preprocess_end   = Clock::now();
-
         const bool uses_tensorrt = cli.runtime.backend() == irt::model::ModelRuntime::Backend::TensorRT;
         const cudaStream_t stream = uses_tensorrt ? reinterpret_cast<cudaStream_t>(model->resolveExecutionStream()) : nullptr;
-
-        DeviceBuffer d_input;
-        if (uses_tensorrt)
-        {
-            d_input = DeviceBuffer(input_data.size(), irt::TensorDataType::F32);
-        }
+        const auto         preprocess_start = Clock::now();
+        irt::samples::PreparedImages input(images, irt::samples::imageNetSpec(input_dims), cli.preprocess_backend,
+                                           uses_tensorrt, stream);
+        const auto                   preprocess_end = Clock::now();
 
         const auto              output_names = model->ioTensorNames(irt::TensorIOMode::Output);
         std::vector<TensorDump> dumps;
@@ -320,12 +294,7 @@ int main(int argc, char *argv[])
 
         std::vector<irt::BufferView> buffers;
         buffers.reserve(1 + output_names.size());
-        buffers.push_back(uses_tensorrt
-                              ? irt::BufferView::fromBytes(d_input.data(), d_input.sizeBytes(), irt::MemoryKind::DEVICE,
-                                                           input_tensor_names.front())
-                              : irt::BufferView::fromBytes(const_cast<float *>(input_data.data()),
-                                                           input_data.size() * sizeof(float), irt::MemoryKind::HOST,
-                                                           input_tensor_names.front()));
+        buffers.push_back(input.binding(input_tensor_names.front()));
 
         for (const auto &output_name : output_names)
         {
@@ -361,13 +330,7 @@ int main(int argc, char *argv[])
             IterationTiming timing;
 
             const auto h2d_start = Clock::now();
-            if (uses_tensorrt)
-            {
-                checkCuda(cudaMemcpyAsync(d_input.data(), input_data.data(), input_data.size() * sizeof(float),
-                                          cudaMemcpyHostToDevice, stream),
-                          "cudaMemcpyAsync(H2D input)");
-                checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(H2D input)");
-            }
+            input.transfer();
             const auto h2d_end = Clock::now();
             timing.h2d_ms      = elapsedMs(h2d_start, h2d_end);
 
@@ -431,7 +394,7 @@ int main(int argc, char *argv[])
 
         const auto postprocess_start = Clock::now();
         fs::create_directories(output_dir);
-        writeBinaryFile(output_dir / "input.bin", input_data.data(), input_data.size() * sizeof(float));
+        writeBinaryFile(output_dir / "input.bin", input.hostSnapshot(), input.sizeBytes());
 
         std::ofstream manifest(output_dir / "manifest.txt");
         if (!manifest)
@@ -473,7 +436,6 @@ int main(int argc, char *argv[])
         const auto postprocess_end = Clock::now();
 
         std::cout << "Saved feature dump to: " << fs::absolute(output_dir).string() << std::endl;
-        std::cout << "Runtime: " << cli.runtime.toString() << std::endl;
         const auto h2d_stats        = summarizeTimings(h2d_times_ms);
         const auto inference_stats  = summarizeTimings(inference_times_ms);
         const auto d2h_stats        = summarizeTimings(d2h_times_ms);

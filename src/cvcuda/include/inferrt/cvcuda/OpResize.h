@@ -16,4 +16,13 @@ template<typename T>
 [[nodiscard]] INFERRT_CVCUDA_API IRTStatus resizeRegion(const uint8_t *src, uint8_t *dst, cv::Size source_size,
     cv::Size resized_size, cv::Rect window, int channels, int interpolation, cudaStream_t stream);
 
+template<typename T>
+[[nodiscard]] INFERRT_CVCUDA_API IRTStatus resize(const T *src, T *dst, cv::Size ssize, cv::Size dsize, int channels,
+                                                  int interpolation, size_t src_step_bytes, size_t dst_step_bytes,
+                                                  cudaStream_t stream);
+[[nodiscard]] INFERRT_CVCUDA_API IRTStatus resizeRegion(const uint8_t *src, uint8_t *dst, cv::Size source_size,
+                                                        cv::Size resized_size, cv::Rect window, int channels,
+                                                        int interpolation, size_t src_step_bytes, size_t dst_step_bytes,
+                                                        cudaStream_t stream);
+
 } // namespace irt::cvcuda

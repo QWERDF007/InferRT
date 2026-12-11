@@ -13,6 +13,8 @@ set(_INFERRT_MODEL_PUBLIC_LIBS
     inferrt_util
 )
 set(_INFERRT_MODEL_PRIVATE_LIBS
+    inferrt_vision
+    inferrt_cvcuda
     TensorRT::TensorRT
     inferrt_miniz_internal
     inferrt_json_internal

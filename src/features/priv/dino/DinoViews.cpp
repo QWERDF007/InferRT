@@ -297,7 +297,10 @@ DinoViewRaster dinoRenderView(const cv::Mat &canonical_bgr, const DinoViewPlan &
     raster.plan = plan;
 
     const auto element_count = static_cast<size_t>(plan.input_width) * static_cast<size_t>(plan.input_height) * 3U;
-    raster.chw.assign(element_count, 0.0F);
+    if (spec.backend == irt::PreprocessBackend::CUDA)
+        raster.source = canonical_bgr;
+    else
+        raster.chw.assign(element_count, 0.f);
 
     const DinoRect valid_source{plan.valid_input_rect.empty()
                                     ? DinoRect{}
@@ -317,11 +320,17 @@ DinoViewRaster dinoRenderView(const cv::Mat &canonical_bgr, const DinoViewPlan &
     const int source_y0 = static_cast<int>(integer_source.y0);
     const int source_w  = static_cast<int>(integer_source.width());
     const int source_h  = static_cast<int>(integer_source.height());
-    const int target_w  = std::max(1, static_cast<int>(std::lround(plan.valid_input_rect.width())));
-    const int target_h  = std::max(1, static_cast<int>(std::lround(plan.valid_input_rect.height())));
-    const int offset_x  = std::max(0, static_cast<int>(std::lround(plan.valid_input_rect.x0)));
-    const int offset_y  = std::max(0, static_cast<int>(std::lround(plan.valid_input_rect.y0)));
+    const int offset_x = std::clamp(static_cast<int>(std::lround(plan.valid_input_rect.x0)), 0, plan.input_width - 1);
+    const int offset_y = std::clamp(static_cast<int>(std::lround(plan.valid_input_rect.y0)), 0, plan.input_height - 1);
+    const int target_w = std::clamp(static_cast<int>(std::lround(plan.valid_input_rect.width())), 1, plan.input_width - offset_x);
+    const int target_h = std::clamp(static_cast<int>(std::lround(plan.valid_input_rect.height())), 1, plan.input_height - offset_y);
 
+    if (!raster.source.empty())
+    {
+        raster.roi     = {source_x0, source_y0, source_w, source_h};
+        raster.content = {offset_x, offset_y, target_w, target_h};
+        return raster;
+    }
     const cv::Mat crop = canonical_bgr(cv::Rect(source_x0, source_y0, source_w, source_h));
     cv::Mat       resized;
     cv::resize(crop, resized, cv::Size(target_w, target_h), 0.0, 0.0, cv::INTER_LINEAR);
@@ -337,18 +346,10 @@ DinoViewRaster dinoRenderView(const cv::Mat &canonical_bgr, const DinoViewPlan &
     for (int row = 0; row < target_h; ++row)
     {
         const int canvas_row = offset_y + row;
-        if (canvas_row >= height)
-        {
-            break;
-        }
         const auto *source_row = rgb.ptr<cv::Vec3b>(row);
         for (int col = 0; col < target_w; ++col)
         {
             const int canvas_col = offset_x + col;
-            if (canvas_col >= width)
-            {
-                break;
-            }
             const auto       index  = static_cast<size_t>(canvas_row) * static_cast<size_t>(width)
                                     + static_cast<size_t>(canvas_col);
             const cv::Vec3b &pixel = source_row[col];

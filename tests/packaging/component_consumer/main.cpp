@@ -13,6 +13,7 @@
 #    include <inferrt/cvcuda/OpNMS.hpp>
 #elif defined(INFERRT_COMPONENT_model)
 #    include <inferrt/model/ModelFactory.hpp>
+#    include <inferrt/model/ImagePreprocessor.hpp>
 #elif defined(INFERRT_COMPONENT_engine)
 #    include <inferrt/engine/EngineConfig.hpp>
 #elif defined(INFERRT_COMPONENT_features)
@@ -45,8 +46,9 @@ int main()
     irt::cvcuda::NMS op;
     return op.handle() == nullptr ? 1 : 0;
 #elif defined(INFERRT_COMPONENT_model)
+    irt::model::ImagePreprocessor preprocessor;
     auto model = irt::model::CreateModel("resnet18");
-    return model && model->isValid() ? 0 : 1;
+    return model && model->isValid() && preprocessor.storageAllocations() == 0 ? 0 : 1;
 #elif defined(INFERRT_COMPONENT_engine)
     irt::engine::EngineConfig config;
     config.validate();

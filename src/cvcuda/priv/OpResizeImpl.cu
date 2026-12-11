@@ -1604,8 +1604,8 @@ void ResizeImpl<T>::RunResize(const T *d_src, T *d_dst, const int2 ssize, const 
     }
     }
 
-    // IRT_CHECK_THROW(cudaPeekAtLastError(), "Resize kernel launch failed: interpolation=%d ch=%d src=%dx%d dst=%dx%d",
-    //                 interpolation, CH, ssize.x, ssize.y, dsize.full_width, dsize.full_height);
+    IRT_CHECK_THROW(cudaPeekAtLastError(), "Resize kernel launch failed: interpolation=%d ch=%d src=%dx%d dst=%dx%d",
+                    interpolation, CH, ssize.x, ssize.y, dsize.full_width, dsize.full_height);
 }
 
 // 显式模板实例化: uint8_t 和 float 两种图像数据类型

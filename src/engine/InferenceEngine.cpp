@@ -403,7 +403,7 @@ void InferenceEngine::Impl::start()
         }
 
         maybeInjectStartResourceFault(test_options_, priv::StartFaultPoint::TicketPool, 0);
-        const bool use_pinned_memory    = (domain == ExecutionDomain::Device);
+        const bool use_pinned_memory    = resources.slots.front()->uses_cuda;
         const int  input_batch_capacity = (domain == ExecutionDomain::Host)
                                             ? resources.slots.front()->capacity_batch
                                             : config_.max_batch_size;

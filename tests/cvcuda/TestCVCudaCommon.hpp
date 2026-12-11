@@ -9,6 +9,7 @@
 #pragma once
 
 #include <gtest/gtest.h>
+#include <inferrt/core/PreprocessSpec.hpp>
 #include <inferrt/core/Status.h>
 #include <opencv2/core.hpp>
 
@@ -36,6 +37,39 @@ inline ::testing::AssertionResult AssertInferRTSuccess(int ret)
     irt::PeekAtLastErrorMessage(msg, sizeof(msg));
     return ::testing::AssertionFailure() << "ret=" << ret << " (" << irt::StatusGetName(static_cast<IRTStatus>(ret))
                                          << "), last_error=" << msg;
+}
+
+inline ::testing::AssertionResult tensorNear(const std::vector<float> &actual, const std::vector<float> &reference,
+                                             const PreprocessSpec &spec, float pixel_error)
+{
+    const size_t plane = size_t(spec.input_width) * spec.input_height;
+    if (actual.size() != reference.size() || reference.size() != plane * spec.input_channels)
+        return ::testing::AssertionFailure() << "unexpected reference or tensor extent";
+    size_t first = 0, exceeded = 0;
+    float  max_abs = 0, max_rel = 0, first_tol = 0;
+    for (size_t i = 0; i < actual.size(); ++i)
+    {
+        float       diff = std::abs(actual[i] - reference[i]);
+        const float tol  = std::abs(spec.scale / spec.stddev[i / plane]) * pixel_error + 1e-5F;
+        max_abs          = std::max(max_abs, diff);
+        max_rel          = std::max(max_rel, diff / std::max(std::abs(reference[i]), 1e-8F));
+        if (!(diff <= tol))
+        {
+            if (!exceeded)
+            {
+                first     = i;
+                first_tol = tol;
+            }
+            ++exceeded;
+        }
+    }
+    if (!exceeded)
+        return ::testing::AssertionSuccess();
+    return ::testing::AssertionFailure() << "first (n,c,y,x)=(0," << first / plane << ","
+                                         << first % plane / spec.input_width << "," << first % spec.input_width
+                                         << ") expected=" << reference[first] << " actual=" << actual[first]
+                                         << " atol=" << first_tol << " max_abs=" << max_abs << " max_rel=" << max_rel
+                                         << " exceeded=" << exceeded << "/" << actual.size();
 }
 
 /**

@@ -56,20 +56,6 @@ irt::features::FeatureNorm parseNorm(std::string value)
     throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported norm mode: %s", value.c_str());
 }
 
-irt::features::PreprocessBackend parsePreprocessBackend(std::string value)
-{
-    value = toLower(std::move(value));
-    if (value == "cpu")
-    {
-        return irt::features::PreprocessBackend::CPU;
-    }
-    if (value == "gpu")
-    {
-        return irt::features::PreprocessBackend::GPU;
-    }
-
-    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported preprocess backend: %s", value.c_str());
-}
 
 irt::search::FaissBackend parseFaissBackend(std::string value)
 {
@@ -147,13 +133,13 @@ cxxopts::Options makeOptions(const char *program_name)
         "norm", "Feature norm mode: none, l1, l2", cxxopts::value<std::string>()->default_value("l2"))(
         "runtime", "Feature model runtime: cpu, gpu:0, cuda:0, or backend:gpu-id (e.g. tensorrt:0)",
         cxxopts::value<std::string>()->default_value("tensorrt:0"))(
-        "preprocess-backend", "Preprocess backend: cpu, gpu", cxxopts::value<std::string>()->default_value("cpu"))(
         "faiss-backend", "Faiss backend: cpu, gpu", cxxopts::value<std::string>()->default_value("cpu"))(
         "index-storage", "Index storage for CPU Faiss search: ram, disk",
         cxxopts::value<std::string>()->default_value("ram"))(
         "model-batch-size", "Feature extraction model inference batch size",
         cxxopts::value<size_t>()->default_value(std::to_string(irt::features::kDefaultFeatureModelBatchSize)))(
         "rebuild-index", "Force rebuild of the Faiss index")("h,help", "Show help");
+    irt::samples::addPreprocessOption(options);
     return options;
 }
 
@@ -203,7 +189,7 @@ Arguments parseArguments(int argc, char *argv[])
     args.config.feature_name          = result["feature"].as<std::string>();
     args.config.norm                  = parseNorm(result["norm"].as<std::string>());
     args.config.model_runtime         = irt::model::ModelRuntime::parse(result["runtime"].as<std::string>());
-    args.config.preprocess_backend    = parsePreprocessBackend(result["preprocess-backend"].as<std::string>());
+    args.config.preprocess_backend    = irt::samples::preprocessBackend(result);
     args.config.faiss_backend         = parseFaissBackend(result["faiss-backend"].as<std::string>());
     args.config.index_storage         = parseIndexStorage(result["index-storage"].as<std::string>());
     args.config.model_batch_size      = result["model-batch-size"].as<size_t>();

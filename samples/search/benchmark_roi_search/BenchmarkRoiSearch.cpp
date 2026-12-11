@@ -180,6 +180,7 @@ int main(int argc, char *argv[])
             ("device", "GPU device ID", cxxopts::value<int>()->default_value("0"))
             ("h,help", "Print usage");
 
+        irt::samples::addPreprocessOption(options);
         const auto parsed = options.parse(argc, argv);
         if (parsed.count("help"))
         {
@@ -230,11 +231,13 @@ int main(int argc, char *argv[])
         // 2. Extract Real Features with DINOv3 ViT-S/16 (CropMaskedMean)
         std::cout << "\n[Stage 2] Building ROI Index & Extracting Features (DINOv3 ViT-S/16)..." << std::endl;
         irt::search::RoiSearchConfig config;
+        config.preprocess_backend = irt::samples::preprocessBackend(parsed);
         config.exact_search = true;
         config.faiss_backend = irt::search::FaissBackend::CPU;
         config.model_name = "dinov3_vits16";
         config.feature_name = "x_norm_patchtokens";
         config.model_runtime = irt::model::ModelRuntime::parse("tensorrt:" + std::to_string(device_id));
+        std::cout << "Config: runtime=" << config.model_runtime.toString() << ", preprocess=" << irt::preprocessBackendName(config.preprocess_backend) << '\n';
         config.model_precision = irt::model::ModelPrecision::FP32;
         config.model_batch_size = static_cast<size_t>(batch_size);
         config.norm = irt::features::FeatureNorm::L2;

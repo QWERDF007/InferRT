@@ -3,14 +3,16 @@
  * @brief SAMImagePredictor implementation.
  */
 
-#include <cuda_runtime_api.h>
+#include "priv/ModelShapeAdapter.hpp"
+
 #include <NvInfer.h>
+#include <cuda_runtime_api.h>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/Tensor.hpp>
 #include <inferrt/features/SAMImagePredictor.hpp>
-#include "priv/ModelShapeAdapter.hpp"
 #include <inferrt/model/Buffers.hpp>
 #include <inferrt/model/IModel.h>
+#include <inferrt/model/ImagePreprocessor.hpp>
 #include <inferrt/model/ModelFactory.h>
 #include <inferrt/model/Utils.hpp>
 #include <opencv2/imgcodecs.hpp>
@@ -159,48 +161,28 @@ void validatePromptInputShape(const nvinfer1::Dims &dims, const char *name)
  * @param mode 图像缩放模式。
  * @return 预处理后的输入张量和几何信息。
  */
-PreprocessedSAMImage preprocessImage(const cv::Mat &image, int input_height, int input_width, SAMImageResizeMode mode)
+PreprocessedSAMImage preprocessImage(const cv::Mat &image, int input_height, int input_width, SAMImageResizeMode mode,
+                                     irt::PreprocessBackend backend, irt::model::ImagePreprocessor &preparer,
+                                     DeviceBuffer &device_input, bool device_model, int device, cudaStream_t stream)
 {
     PreprocessedSAMImage output;
     output.original_width  = image.cols;
     output.original_height = image.rows;
 
-    irt::PreprocessSpec spec;
-    spec.input_width       = input_width;
-    spec.input_height      = input_height;
-    spec.input_channels    = 3;
-    spec.source_channels   = 3;
-    spec.src_color         = irt::ColorFormat::BGR;
-    spec.dst_color         = irt::ColorFormat::RGB;
-    spec.interpolation     = irt::Interpolation::Linear;
-    spec.output_layout     = irt::TensorLayout::CHW;
-    spec.output_dtype      = irt::TensorDataType::F32;
-    spec.padding_alignment = irt::PaddingAlignment::TopLeft;
-
-    if (mode == SAMImageResizeMode::StretchSquare)
+    auto spec             = irt::model::samImagePreprocessSpec(input_width, input_height, mode);
+    spec.backend          = backend;
+    const auto geometry   = irt::resolvePreprocessGeometry(spec, image.cols, image.rows);
+    output.resized_width  = geometry.resized_width;
+    output.resized_height = geometry.resized_height;
+    if (device_model && backend == irt::PreprocessBackend::CUDA)
     {
-        spec.padding_mode = irt::PaddingMode::DirectResize;
-        spec.mean         = {0.485F, 0.456F, 0.406F};
-        spec.stddev       = {0.229F, 0.224F, 0.225F};
-        spec.scale        = 1.0F / 255.0F;
-    }
-    else if (mode == SAMImageResizeMode::ResizeLongestSide)
-    {
-        spec.padding_mode       = irt::PaddingMode::Letterbox;
-        spec.pad_after_normalize = true;
-        spec.mean               = {123.675F, 116.28F, 103.53F};
-        spec.stddev             = {58.395F, 57.12F, 57.375F};
-        spec.scale              = 1.0F;
+        irt::model::setCudaDevice(device);
+        preparer.upload(image, stream);
+        device_input.resize(size_t(input_height) * input_width * 3, irt::TensorDataType::F32);
+        preparer.render(spec, static_cast<float *>(device_input.data()), device_input.size());
     }
     else
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported SAMImagePredictor resize mode");
-    }
-
-    const auto processed = irt::model::ImageNetUtil::preprocessWithGeometry(image, spec);
-    output.resized_width  = processed.geometry.resized_width;
-    output.resized_height = processed.geometry.resized_height;
-    output.tensor         = irt::model::ImageNetUtil::imageToTensorCHW(processed.image);
+        output.tensor = preparer.toHost(image, spec, device);
     return output;
 }
 
@@ -617,6 +599,8 @@ public:
         : config_(std::move(config))
     {
         validateConfig(config_);
+        if (config_.preprocess_backend == irt::PreprocessBackend::CUDA)
+            irt::model::setCudaDevice(config_.model_runtime.deviceId());
         resize_mode_ = config_.resize_mode;
     }
 
@@ -625,6 +609,7 @@ public:
      */
     ~Impl()
     {
+        preparer_.reset();
         model_.reset();
     }
 
@@ -639,6 +624,7 @@ public:
         model_config->setPrecision(config_.model_precision);
 
         const std::string runtime_model_name = usesTensorRt(config_.model_runtime) ? config_.model_name : "onnx";
+        preparer_.reset();
         model_                               = irt::model::CreateModel(runtime_model_name, std::move(model_config));
         if (!model_)
         {
@@ -725,7 +711,11 @@ public:
 
         const int input_height = static_cast<int>(image_dims_.d[2]);
         const int input_width  = static_cast<int>(image_dims_.d[3]);
-        auto      preprocessed = preprocessImage(image, input_height, input_width, resize_mode_);
+        auto      preprocessed = preprocessImage(
+            image, input_height, input_width, resize_mode_, config_.preprocess_backend, preparer_, device_image_,
+            usesTensorRt(config_.model_runtime), config_.model_runtime.deviceId(),
+            usesTensorRt(config_.model_runtime) ? reinterpret_cast<cudaStream_t>(model_->resolveExecutionStream())
+                                                     : nullptr);
 
         const int max_points   = static_cast<int>(prompt_coords_dims_.d[1]);
         auto      point_coords = makePointCoords(prompt, preprocessed, max_points);
@@ -861,6 +851,13 @@ private:
         for (size_t index = 0; index < input_vectors.size(); ++index)
         {
             const auto *input = input_vectors[index];
+            if (index == 0 && config_.preprocess_backend == irt::PreprocessBackend::CUDA)
+            {
+                device_inputs.emplace_back();
+                buffers.push_back(irt::BufferView::fromBytes(device_image_.data(), device_image_.sizeBytes(),
+                                                             irt::MemoryKind::DEVICE, input_names[index]));
+                continue;
+            }
             device_inputs.emplace_back(input->size(), irt::TensorDataType::F32);
             buffers.push_back(irt::BufferView::fromBytes(device_inputs.back().data(), device_inputs.back().sizeBytes(),
                                                          irt::MemoryKind::DEVICE, input_names[index]));
@@ -877,6 +874,8 @@ private:
         for (size_t i = 0; i < input_vectors.size(); ++i)
         {
             const auto *input = input_vectors[i];
+            if (i == 0 && config_.preprocess_backend == irt::PreprocessBackend::CUDA)
+                continue;
             checkCuda(cudaMemcpyAsync(device_inputs[i].data(), input->data(),
                                       irt::checkedSizeMul(input->size(), sizeof(float), "SAM H2D bytes"),
                                       cudaMemcpyHostToDevice, stream),
@@ -896,6 +895,8 @@ private:
         checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(SAM predictor)");
     }
 
+    irt::model::ImagePreprocessor preparer_;
+    DeviceBuffer                  device_image_;
     SAMImagePredictorConfig config_{};                                       ///< 预测器配置。
     SAMImageResizeMode      resize_mode_{SAMImageResizeMode::StretchSquare}; ///< 预处理和后处理几何模式。
     bool                    ready_{false};                                   ///< 模型是否已经加载完成。

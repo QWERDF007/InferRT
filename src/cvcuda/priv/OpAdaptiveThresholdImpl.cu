@@ -1,3 +1,4 @@
+#include "ImageStride.hpp"
 #include "OpAdaptiveThresholdImpl.hpp"
 
 #include "saturate.cuh"
@@ -67,6 +68,32 @@ __global__ void adaptive_threshold_mean_kernel(const T *src, T *dst, const doubl
         const T mean      = saturate_cast<T>(sum / count);
         dst[dst_base + c] = binary_threshold_value(src[src_base + c], mean, max_value, delta, INVERSE);
     }
+}
+
+// Each lane contributes a vertical sum. Neighbouring pixels reuse those sums in shared memory.
+template<int CH, bool Inverse>
+__global__ void adaptiveMeanTile(const uint8_t *src, uint8_t *dst, int2 size, int src_stride, int dst_stride,
+                                 int window, uint8_t high, int delta)
+{
+    extern __shared__ unsigned sums[];
+    const int                  x0 = int(blockIdx.x) * blockDim.x, y = blockIdx.y, ch = blockIdx.z, r = window / 2;
+    for (int i = threadIdx.x; i < int(blockDim.x) + 2 * r; i += blockDim.x)
+    {
+        const int x   = max(0, min(size.x - 1, x0 + i - r));
+        unsigned  sum = 0;
+        for (int dy = -r; dy <= r; ++dy) sum += src[size_t(max(0, min(size.y - 1, y + dy))) * src_stride + x * CH + ch];
+        sums[i] = sum;
+    }
+    __syncthreads();
+    const int x = x0 + threadIdx.x;
+    if (x >= size.x)
+        return;
+    unsigned sum = 0;
+    for (int k = 0; k < window; ++k) sum += sums[threadIdx.x + k];
+    const int     area = window * window;
+    const uint8_t mean = uint8_t((sum + area / 2) / area);
+    dst[size_t(y) * dst_stride + x * CH + ch]
+        = binary_threshold_value(src[size_t(y) * src_stride + x * CH + ch], mean, high, delta, Inverse);
 }
 
 template<typename T, typename CT, typename WT, int CH, bool INVERSE>
@@ -156,6 +183,20 @@ void launch_mean_kernel(const T *d_src, T *d_dst, const double maxval, const int
                         const int2 &size, const int sstride, const int dstride, const int N, const int grid_size,
                         const int cuda_block_size, const bool inverse, cudaStream_t stream)
 {
+    if (block_size <= 255 && size.y <= 65535)
+    {
+        constexpr int lanes = 128;
+        dim3          tiles((size.x + lanes - 1) / lanes, size.y, CH);
+        size_t        smem = (lanes + block_size - 1) * sizeof(unsigned);
+        const auto    high = cv::saturate_cast<uint8_t>(maxval);
+        if (inverse)
+            adaptiveMeanTile<CH, true>
+                <<<tiles, lanes, smem, stream>>>(d_src, d_dst, size, sstride, dstride, block_size, high, delta);
+        else
+            adaptiveMeanTile<CH, false>
+                <<<tiles, lanes, smem, stream>>>(d_src, d_dst, size, sstride, dstride, block_size, high, delta);
+        return;
+    }
     if (inverse)
     {
         adaptive_threshold_mean_kernel<T, CT, CH, true><<<grid_size, cuda_block_size, 0, stream>>>(
@@ -282,3 +323,64 @@ template void AdaptiveThresholdImpl<uint8_t>::RunAdaptiveThreshold(const uint8_t
                                                                    cudaStream_t);
 
 } // namespace irt::cvcuda::priv
+
+namespace irt::cvcuda {
+namespace {
+template<bool Vertical>
+__global__ void gaussianPass(const uint8_t *src, size_t src_step, uint8_t *dst, size_t dst_step, float *scratch, int w,
+                             int h, int channels, const float *filter, int n, int delta, uint8_t high, bool inverse)
+{
+    const int x = int(blockIdx.x) * blockDim.x + threadIdx.x, y = int(blockIdx.y) * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h)
+        return;
+    for (int c = 0; c < channels; ++c)
+    {
+        float sum = 0;
+        for (int i = 0; i < n; ++i)
+        {
+            const int  k   = i - n / 2;
+            const auto val = Vertical
+                               ? scratch[(size_t(max(0, min(h - 1, y + k))) * w + x) * channels + c]
+                               : float(src[size_t(y) * src_step + size_t(max(0, min(w - 1, x + k))) * channels + c]);
+            sum            = fmaf(filter[i], val, sum);
+        }
+        if constexpr (Vertical)
+        {
+            auto mean                                    = uint8_t(max(0, min(255, __float2int_rn(sum))));
+            dst[size_t(y) * dst_step + x * channels + c] = priv::binary_threshold_value(
+                src[size_t(y) * src_step + x * channels + c], mean, high, delta, inverse);
+        }
+        else
+            scratch[(size_t(y) * w + x) * channels + c] = sum;
+    }
+}
+} // namespace
+
+IRTStatus adaptiveThresholdGaussian(DeviceImageView src, uint8_t *dst, size_t dst_step, int channels, double high,
+                                    int type, int window, double delta, const float *weights, float *scratch,
+                                    size_t elements, cudaStream_t stream)
+{
+    return ProtectCall(
+        [&]
+        {
+            const int pitch = priv::imageStride<uint8_t>(src.width, src.height, channels, src.step_bytes);
+            const int out   = priv::imageStride<uint8_t>(src.width, src.height, channels, dst_step);
+            if (!src.data || !dst || !scratch || !weights || (channels != 1 && channels != 3) || window <= 1
+                || !(window % 2) || (type != cv::THRESH_BINARY && type != cv::THRESH_BINARY_INV)
+                || elements < size_t(src.width) * src.height * channels)
+                throw Exception(Status::ERROR_INVALID_ARGUMENT,
+                                "Invalid separable Gaussian threshold buffers or options");
+            const bool inv = type == cv::THRESH_BINARY_INV;
+            const int  d   = int(inv ? std::floor(delta) : std::ceil(delta));
+            dim3       block(32, 8), grid(1 + (src.width - 1) / 32, 1 + (src.height - 1) / 8);
+            gaussianPass<false><<<grid, block, 0, stream>>>(src.data, pitch, dst, out, scratch, src.width, src.height,
+                                                            channels, weights, window, d,
+                                                            cv::saturate_cast<uint8_t>(high), inv);
+            IRT_CHECK_THROW(cudaPeekAtLastError(), "Gaussian horizontal pass");
+            gaussianPass<true><<<grid, block, 0, stream>>>(src.data, pitch, dst, out, scratch, src.width, src.height,
+                                                           channels, weights, window, d,
+                                                           cv::saturate_cast<uint8_t>(high), inv);
+            IRT_CHECK_THROW(cudaPeekAtLastError(), "Gaussian vertical pass");
+        });
+}
+} // namespace irt::cvcuda

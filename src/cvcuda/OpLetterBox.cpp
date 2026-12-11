@@ -54,7 +54,7 @@ priv::LetterBoxImpl::Parameters makeParameters(const irt::PreprocessSpec &spec, 
     }
 
     priv::LetterBoxImpl::Parameters parameters;
-    parameters.pad_value           = spec.pad_value;
+    parameters.pad_value           = cv::saturate_cast<uint8_t>(spec.pad_value);
     parameters.scale               = spec.scale;
     parameters.pad_after_normalize = spec.pad_after_normalize;
     parameters.padding_alignment   = spec.padding_alignment;
@@ -81,22 +81,48 @@ priv::LetterBoxImpl::Parameters makeParameters(const irt::PreprocessSpec &spec, 
 IRTStatus letterBox(const uint8_t *d_src, float *d_dst, cv::Size ssize, cv::Size dsize, const int CH,
                     cudaStream_t stream)
 {
-    LetterBox letter_box_op;
-    return letter_box_op(d_src, d_dst, ssize, dsize, CH, defaultSpec(dsize, CH), stream);
+    return letterBox(d_src, d_dst, ssize, dsize, CH, defaultSpec(dsize, CH), 0, stream);
 }
 
 IRTStatus letterBox(const uint8_t *d_src, float *d_dst, cv::Size ssize, cv::Size dsize, const int CH,
                     const irt::PreprocessSpec &spec, cudaStream_t stream)
 {
-    LetterBox letter_box_op;
-    return letter_box_op(d_src, d_dst, ssize, dsize, CH, spec, 0, stream);
+    return letterBox(d_src, d_dst, ssize, dsize, CH, spec, 0, stream);
 }
 
 IRTStatus letterBox(const uint8_t *d_src, float *d_dst, cv::Size ssize, cv::Size dsize, const int CH,
                     const irt::PreprocessSpec &spec, const std::size_t source_stride_bytes, cudaStream_t stream)
 {
-    LetterBox letter_box_op;
-    return letter_box_op(d_src, d_dst, ssize, dsize, CH, spec, source_stride_bytes, stream);
+    IRTStatus status = ProtectCall(
+        [&]
+        {
+            if (d_src == nullptr || d_dst == nullptr || ssize.width <= 0 || ssize.height <= 0 || dsize.width <= 0
+                || dsize.height <= 0)
+            {
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "LetterBox source/destination is invalid");
+            }
+            const size_t packed_stride = irt::checkedSizeMul(static_cast<size_t>(ssize.width), static_cast<size_t>(CH),
+                                                             "LetterBox source stride");
+            const size_t stride        = source_stride_bytes == 0 ? packed_stride : source_stride_bytes;
+            if (stride < packed_stride)
+            {
+                throw Exception(Status::ERROR_INVALID_ARGUMENT,
+                                "LetterBox source stride is smaller than one packed source row");
+            }
+            if (stride > static_cast<size_t>(std::numeric_limits<int>::max()))
+            {
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "LetterBox source stride is too large");
+            }
+
+            int2       _ssize{ssize.width, ssize.height};
+            int2       _dsize{dsize.width, dsize.height};
+            const auto geometry   = irt::resolvePreprocessGeometry(spec, ssize.width, ssize.height);
+            const auto parameters = makeParameters(spec, ssize, dsize, CH);
+
+            priv::LetterBoxImpl op;
+            op(d_src, d_dst, _ssize, static_cast<int>(stride), _dsize, CH, parameters, geometry, stream);
+        });
+    return status;
 }
 
 IRTStatus letter_box(const uint8_t *d_src, float *d_dst, cv::Size ssize, cv::Size dsize, const int CH,
@@ -132,41 +158,9 @@ IRTStatus LetterBox::operator()(const uint8_t *d_src, float *d_dst, cv::Size ssi
                                 const irt::PreprocessSpec &spec, const std::size_t source_stride_bytes,
                                 cudaStream_t stream)
 {
-    IRTStatus status = ProtectCall(
-        [&]
-        {
-            if (impl_ == nullptr)
-            {
-                throw Exception(Status::ERROR_NOT_IMPLEMENTED, "Operator not implemented");
-            }
-
-            if (d_src == nullptr || d_dst == nullptr || ssize.width <= 0 || ssize.height <= 0 || dsize.width <= 0
-                || dsize.height <= 0)
-            {
-                throw Exception(Status::ERROR_INVALID_ARGUMENT, "LetterBox source/destination is invalid");
-            }
-            const size_t packed_stride = irt::checkedSizeMul(static_cast<size_t>(ssize.width),
-                                                             static_cast<size_t>(CH), "LetterBox source stride");
-            const size_t stride = source_stride_bytes == 0 ? packed_stride : source_stride_bytes;
-            if (stride < packed_stride)
-            {
-                throw Exception(Status::ERROR_INVALID_ARGUMENT,
-                                "LetterBox source stride is smaller than one packed source row");
-            }
-            if (stride > static_cast<size_t>(std::numeric_limits<int>::max()))
-            {
-                throw Exception(Status::ERROR_INVALID_ARGUMENT, "LetterBox source stride is too large");
-            }
-
-            int2 _ssize{ssize.width, ssize.height};
-            int2 _dsize{dsize.width, dsize.height};
-            const auto geometry = irt::resolvePreprocessGeometry(spec, ssize.width, ssize.height);
-            const auto parameters = makeParameters(spec, ssize, dsize, CH);
-
-            auto *letterBoxImpl = static_cast<priv::LetterBoxImpl *>(impl_.get());
-            (*letterBoxImpl)(d_src, d_dst, _ssize, static_cast<int>(stride), _dsize, CH, parameters, geometry, stream);
-        });
-    return status;
+    if (!impl_)
+        return ProtectCall([] { throw Exception(Status::ERROR_NOT_IMPLEMENTED, "Operator not implemented"); });
+    return letterBox(d_src, d_dst, ssize, dsize, CH, spec, source_stride_bytes, stream);
 }
 
 } // namespace irt::cvcuda

@@ -81,7 +81,8 @@ DinoFineMatchOutcome dinoFineMatch(const DinoIndexReader& reader, const DinoCano
                                    const std::function<std::filesystem::path(int64_t)>& image_resolver,
                                    const DinoSearchProgressCallback& progress_callback) {
     DinoFineMatchOutcome outcome;outcome.total_candidates = candidates.size();
-    const auto spec = dinoViewPreprocessSpec(planner.encoderEdge(), planner.patchSize());
+    auto                 spec    = dinoViewPreprocessSpec(planner.encoderEdge(), planner.patchSize());
+    spec.backend                 = config.runtime.preprocess_backend;
     const size_t batch = std::max<size_t>(1, backbone.maxBatchSize());
     std::vector<FineQuery> fine_queries;
     for (const auto& q : query.views) {

@@ -8,6 +8,7 @@
  */
 
 #include <inferrt/search/ImageSearch.hpp>
+#include <inferrt/util/FileManifest.hpp>
 
 #include <filesystem>
 #include <memory>
@@ -143,21 +144,11 @@ public:
     int featureDim() const noexcept;
 
 private:
-    /**
-     * @brief 从已确定的图库图片列表构建索引并更新内部状态。
-     *
-     * ``build`` 两个重载的公共实现：提取特征、构建 Faiss 索引、保存 ``.manifest.json``，
-     * 并将索引实例与 ID 映射写入成员变量。
-     *
-     * @param weights_file 模型 ``.wts`` 权重文件路径。
-     * @param gallery_dir 图库根目录；显式路径列表构建时为空。
-     * @param gallery_items 与 Faiss id 一一对应的图库条目（调用方负责扫描或规范化）。
-     * @param index_path 已解析的 Faiss 索引文件路径。
-     * @param metadata_gallery_value 写入 ``gallery_dir`` manifest 字段的值（目录 canonical 路径或占位哨兵）。
-     */
-    void buildWithImages(const std::filesystem::path &weights_file, const std::filesystem::path &gallery_dir,
-                         std::vector<ImageSearchItem> gallery_items, const std::filesystem::path &index_path,
-                         const std::string &metadata_gallery_value, ImageSearchBuildProgressCallback progress_callback);
+    void loadIndex(const std::filesystem::path &weights, const std::filesystem::path &index,
+                   const irt::util::ManifestMap &manifest);
+    void buildOrLoadItems(const std::filesystem::path &weights_file, const std::filesystem::path &gallery_dir,
+                          std::vector<ImageSearchItem> gallery_items, const std::filesystem::path &index_path,
+                          bool rebuild_index, ImageSearchBuildProgressCallback progress_callback);
 
     /** @brief 提交已经构建或加载完成的索引及其映射状态。 */
     void installIndex(const std::filesystem::path &weights_file, const std::filesystem::path &gallery_dir,

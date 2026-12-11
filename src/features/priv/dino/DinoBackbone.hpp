@@ -1,4 +1,5 @@
 #pragma once
+#include <inferrt/model/ImagePreprocessor.hpp>
 
 /**
  * @file DinoBackbone.hpp
@@ -53,7 +54,7 @@ struct DinoExtractorSignature
  * 默认 DINOv3 ViT-S/16，对照 DINOv2 ViT-S/14 register；两者不能共用索引向量。
  * 骨干以 ``eval()`` 语义构建，索引与查询都不做反向传播、PCA 拟合或码本训练。
  */
-class DinoBackbone
+class INFERRT_FEATURES_API DinoBackbone
 {
 public:
     explicit DinoBackbone(const DinoRegionSearchConfig &config);
@@ -111,7 +112,7 @@ public:
     std::vector<DinoFeatureGrid> extract(const std::vector<DinoViewRaster> &rasters);
 
 private:
-    std::vector<DinoFeatureGrid> extractChunk(const std::vector<DinoViewRaster> &rasters, size_t begin, size_t count);
+    std::vector<DinoFeatureGrid> extractChunk(const std::vector<DinoViewRaster> &rasters, size_t begin, size_t count, cv::Mat &uploaded_image);
 
     DinoRegionSearchConfig              config_{};
     irt::PreprocessSpec                 preprocess_spec_{};
@@ -127,6 +128,7 @@ private:
     size_t                              forward_count_{0};
     bool                                use_device_buffers_{false};
 
+    irt::model::ImagePreprocessor image_preprocessor_;
     irt::model::DeviceBuffer device_input_{};
     irt::model::DeviceBuffer device_output_{};
     std::vector<float>       host_input_{};

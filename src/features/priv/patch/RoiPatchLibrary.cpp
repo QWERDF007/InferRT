@@ -7,6 +7,7 @@
 #include <cublas_v2.h>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/features/RoiPatchLibrary.hpp>
+#include <inferrt/model/Buffers.hpp>
 #include <inferrt/model/IModel.h>
 #include <inferrt/model/ModelFactory.h>
 #include <inferrt/util/FileManifest.hpp>
@@ -118,38 +119,6 @@ std::vector<char> read(const fs::path &p)
     return buf;
 }
 
-// One frame is consumed before Process returns, so one pinned transfer buffer is sufficient.
-struct PinnedFrame
-{
-    uint8_t *data     = nullptr;
-    size_t   capacity = 0;
-
-    ~PinnedFrame()
-    {
-        if (data)
-            cudaFreeHost(data);
-    }
-
-    uint8_t *reserve(size_t bytes)
-    {
-        if (bytes > (32u << 20))
-            return nullptr;
-        if (bytes > capacity)
-        {
-            uint8_t *next = nullptr;
-            if (cudaMallocHost(reinterpret_cast<void **>(&next), bytes) != cudaSuccess)
-            {
-                cudaGetLastError();
-                return nullptr;
-            }
-            if (data)
-                cudaFreeHost(data);
-            capacity = bytes;
-            data     = next;
-        }
-        return data;
-    }
-};
 
 struct Stream
 {
@@ -250,13 +219,15 @@ struct RoiPatchLibrary::Impl
     uint64_t                               engineHash{};
     cublasHandle_t                         blas{};
     Buffer                                 finalHits, tileRows;
-    PinnedFrame                            download;
+    model::PinnedHostBuffer download;
     size_t                                 capacity = 0;
     std::vector<int64_t>                   ids;
     std::set<int64_t>                      known;
     Buffer                                 bankCls, bankPatch, bankValid, scores, best, indices, pairs;
     Vectors                                bank;
-    PinnedFrame                            upload;
+    model::PinnedHostBuffer upload;
+    irt::PreprocessBackend                 preprocess_backend{irt::PreprocessBackend::CUDA};
+    std::vector<float>                     host_pixels, host_weights;
     Buffer                                 src, weights, coarse, quant, valid;
     std::map<std::string, Buffer>          bindings, floats;
 
@@ -553,7 +524,7 @@ struct RoiPatchLibrary::Impl
     void cast(const std::string &n, size_t size, bool toHalf)
     {
         if (!n.empty() && engine->getTensorDataType(n.c_str()) == DataType::kHALF)
-            gpu(convertHalf(bindings[n].data, floats[n].as<float>(size), size, toHalf, stream.s));
+            gpu(model::convertHalf(bindings[n].data, floats[n].as<float>(size), size, toHalf, stream.s));
     }
 
     using Consume = std::function<void(Vectors, size_t, int, cudaStream_t)>;
@@ -571,7 +542,6 @@ struct RoiPatchLibrary::Impl
         for (auto &item : items) descriptors.push_back(geometry(item, im.size(), {w, h}, mask));
         const size_t metaBytes = descriptors.size() * sizeof(Meta), offset = metaBytes + mask.size(),
                      pitch = size_t(im.cols) * im.channels(), bytes = offset + pitch * im.rows;
-        std::vector<uint8_t> pageable;
         auto                 s = stream.s;
 
         struct Fence
@@ -587,21 +557,21 @@ struct RoiPatchLibrary::Impl
             }
         } fence{s};
 
-        auto *host = upload.reserve(bytes);
-        if (!host)
+        uint8_t *base = nullptr;
+        if (preprocess_backend == irt::PreprocessBackend::CUDA)
         {
-            pageable.resize(bytes);
-            host = pageable.data();
+            upload.resize(bytes, TensorDataType::U8);
+            auto *host = static_cast<uint8_t *>(upload.data());
+            memcpy(host, descriptors.data(), metaBytes);
+            if (!mask.empty())
+                memcpy(host + metaBytes, mask.data(), mask.size());
+            if (im.isContinuous())
+                memcpy(host + offset, im.data, bytes - offset);
+            else
+                for (int y = 0; y < im.rows; ++y) memcpy(host + offset + y * pitch, im.ptr(y), pitch);
+            base = src.as<uint8_t>(bytes);
+            gpu(cudaMemcpyAsync(base, host, bytes, cudaMemcpyHostToDevice, s));
         }
-        memcpy(host, descriptors.data(), metaBytes);
-        if (!mask.empty())
-            memcpy(host + metaBytes, mask.data(), mask.size());
-        if (im.isContinuous())
-            memcpy(host + offset, im.data, bytes - offset);
-        else
-            for (int y = 0; y < im.rows; ++y) memcpy(host + offset + y * pitch, im.ptr(y), pitch);
-        auto *base = src.as<uint8_t>(bytes);
-        gpu(cudaMemcpyAsync(base, host, bytes, cudaMemcpyHostToDevice, s));
         const auto ty   = engine->getTensorDataType(input.c_str());
         int        kind = ty == DataType::kHALF ? 1 : ty == DataType::kFP8 ? 2 : 0;
         bind(maxBatch);
@@ -612,9 +582,22 @@ struct RoiPatchLibrary::Impl
             int   b          = std::max(n, minBatch);
             auto *in         = static_cast<uint8_t *>(bindings[input].data);
             auto *weightsGpu = weights.as<float>(size_t(n) * grid * grid);
-            cropDirect(base + offset, im.cols, im.rows, int(pitch), im.channels(),
-                       reinterpret_cast<Meta *>(base) + start, base + metaBytes, n, w, h, in, kind, packed, grid,
-                       weightsGpu, s);
+            if (preprocess_backend == irt::PreprocessBackend::CPU)
+            {
+                if (start)
+                    gpu(cudaStreamSynchronize(s));
+                host_pixels.resize((n * plane + sizeof(float) - 1) / sizeof(float));
+                host_weights.resize(size_t(n) * grid * grid);
+                cropHost(im.data, im.cols, im.rows, im.step, im.channels(), descriptors.data() + start, mask.data(), n,
+                         w, h, host_pixels.data(), kind, packed, grid, host_weights.data());
+                gpu(cudaMemcpyAsync(in, host_pixels.data(), n * plane, cudaMemcpyHostToDevice, s));
+                gpu(cudaMemcpyAsync(weightsGpu, host_weights.data(), host_weights.size() * sizeof(float),
+                                    cudaMemcpyHostToDevice, s));
+            }
+            else
+                cropDirect(base + offset, im.cols, im.rows, int(pitch), im.channels(),
+                           reinterpret_cast<Meta *>(base) + start, base + metaBytes, n, w, h, in, kind, packed, grid,
+                           weightsGpu, s);
             if (b > n)
                 gpu(cudaMemsetAsync(in + n * plane, 0, (b - n) * plane, s));
             inferFrozen(b);
@@ -667,6 +650,7 @@ RoiPatchLibrary::RoiPatchLibrary(const fs::path &model_file, int device)
 RoiPatchLibrary::RoiPatchLibrary(const fs::path &weights_file, RoiPatchConfig config, int device)
     : impl_(std::make_unique<Impl>())
 {
+    impl_->preprocess_backend = config.preprocess_backend;
     impl_->loadOrBuild(weights_file, config, device);
 }
 
@@ -734,14 +718,9 @@ std::vector<std::vector<RoiPatchHit>> RoiPatchLibrary::search(const cv::Mat     
     int                                   k = std::min(rows, std::max(5, top_k));
     std::vector<std::vector<RoiPatchHit>> result(queries.size());
     int                                   take = std::min(k, top_k);
-    std::vector<Hit>                      fallback;
     size_t                                count = checkedSizeMul(queries.size(), size_t(take), "Search hits");
-    auto                                  host  = reinterpret_cast<Hit *>(p.download.reserve(count * sizeof(Hit)));
-    if (!host)
-    {
-        fallback.resize(count);
-        host = fallback.data();
-    }
+    p.download.resize(checkedSizeMul(count, sizeof(Hit), "Search hit bytes"), TensorDataType::U8);
+    auto *host = static_cast<Hit *>(p.download.data());
     p.batches(image, queries,
               [&](Vectors query, size_t start, int n, cudaStream_t stream)
               {

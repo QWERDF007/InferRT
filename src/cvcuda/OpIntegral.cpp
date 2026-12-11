@@ -1,3 +1,4 @@
+#include "priv/ImageStride.hpp"
 #include "priv/OpIntegralImpl.hpp"
 
 #include <inferrt/core/Exception.hpp>
@@ -15,10 +16,27 @@ using irt::ProtectCall;
 template<typename T, typename CT>
 IRTStatus integral(const T *d_src, CT *d_dst, cv::Size ssize, const int CH, cudaStream_t stream)
 {
-    Integral<T, CT> integral_op;
-    return integral_op(d_src, d_dst, ssize, CH, stream);
+    return integral(d_src, d_dst, ssize, CH, 0, stream);
 }
 
+template<class T, class CT>
+IRTStatus integral(const T *src, CT *dst, cv::Size size, int ch, size_t step, cudaStream_t stream)
+{
+    return ProtectCall(
+        [&]
+        {
+            if (size.width == INT_MAX || (ch != 1 && ch != 3))
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid integral dimensions");
+            priv::IntegralImpl<T, CT> op;
+            op(src, dst, {size.width, size.height}, priv::imageStride<T>(size.width, size.height, ch, step), ch,
+               stream);
+        });
+}
+
+template INFERRT_CVCUDA_API IRTStatus integral<uint8_t, uint32_t>(const uint8_t *, uint32_t *, cv::Size, int, size_t,
+                                                                  cudaStream_t);
+template INFERRT_CVCUDA_API IRTStatus integral<float, float>(const float *, float *, cv::Size, int, size_t,
+                                                             cudaStream_t);
 template INFERRT_CVCUDA_API IRTStatus integral<uint8_t, uint32_t>(const uint8_t *, uint32_t *, cv::Size, const int,
                                                                   cudaStream_t);
 template INFERRT_CVCUDA_API IRTStatus integral<float, float>(const float *, float *, cv::Size, const int,

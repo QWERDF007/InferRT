@@ -31,6 +31,10 @@ if(_consumer_component MATCHES "^(engine|features|search)$" AND NOT TARGET Infer
     message(FATAL_ERROR "${_consumer_component} must bring in the cvcuda component")
 endif()
 
+if(_consumer_component STREQUAL "model" AND TARGET InferRT::vision)
+    message(FATAL_ERROR "A model-only consumer should not import the private vision target")
+endif()
+
 add_executable(inferrt_component_consumer main.cpp)
 target_link_libraries(inferrt_component_consumer PRIVATE InferRT::${_consumer_component})
 string(MAKE_C_IDENTIFIER "${_consumer_component}" _component_id)

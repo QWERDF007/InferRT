@@ -7,6 +7,7 @@
  * 延迟、墙钟吞吐与队列/阶段指标，并解码 RF-DETR dets/labels 输出打印检测框。
  */
 
+#include "../../common/SampleSupport.hpp"
 #include "EngineExample.hpp"
 
 #include <cuda_runtime_api.h>
@@ -374,8 +375,7 @@ int main(int argc, char **argv)
     cxxopts::Options options("inferrt_sample_engine_rfdetr",
                              "RF-DETR high-throughput InferenceEngine benchmark with detection decode");
     options.add_options()("engine", "TensorRT engine file (dynamic batch, e.g. profile 1/8/8)",
-                          cxxopts::value<std::string>())("image", "Input image",
-                                                         cxxopts::value<std::string>())(
+                          cxxopts::value<std::string>())("image", "Input image", cxxopts::value<std::string>())(
         "labels", "Class label file", cxxopts::value<std::string>()->default_value(""))(
         "output", "Optional path to save image with boxes", cxxopts::value<std::string>()->default_value(""))(
         "device", "CUDA device id", cxxopts::value<int>()->default_value("0"))(
@@ -388,6 +388,7 @@ int main(int argc, char **argv)
         "inflight", "Maximum asynchronous engine requests", cxxopts::value<int>()->default_value("8"))(
         "warmup", "Warmup iterations", cxxopts::value<int>()->default_value("10"))(
         "repeat", "Measured iterations", cxxopts::value<int>()->default_value("100"))(
+        "preprocess-backend", "Image preprocessing backend (cpu, cuda)", cxxopts::value<std::string>())(
         "preprocess", "Engine preprocessing backend: cpu, cuda, or both",
         cxxopts::value<std::string>()->default_value("both"))("conf-threshold", "Confidence threshold",
                                                               cxxopts::value<float>()->default_value("0.35"))(
@@ -430,7 +431,7 @@ int main(int argc, char **argv)
         const int                      warmup         = args["warmup"].as<int>();
         const int                      repeat         = args["repeat"].as<int>();
         const int                      inflight       = args["inflight"].as<int>();
-        const auto                     preprocess     = args["preprocess"].as<std::string>();
+        const auto                     preprocess     = irt::samples::resolvePreprocessMode(args, true);
         if (conf_threshold < 0.0F || conf_threshold > 1.0F || nms_threshold < 0.0F || nms_threshold > 1.0F)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "thresholds must be in [0, 1]");
@@ -439,10 +440,6 @@ int main(int argc, char **argv)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                                  "max-detections/warmup/repeat/inflight must be positive");
-        }
-        if (preprocess != "cpu" && preprocess != "cuda" && preprocess != "both")
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "--preprocess must be cpu, cuda, or both");
         }
 
         auto config = irt::sample::engine::makeConfig("rfdetr_nano", args["engine"].as<std::string>(),

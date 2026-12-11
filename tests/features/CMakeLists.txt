@@ -10,6 +10,7 @@ add_inferrt_test(features
         inferrt_core
         inferrt_features
         inferrt_model
+        TensorRT::TensorRT
         $<BUILD_INTERFACE:inferrt_json_internal>
 )
 

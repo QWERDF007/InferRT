@@ -1,4 +1,5 @@
 #pragma once
+#include <inferrt/core/PreprocessSpec.hpp>
 #include <inferrt/features/Export.h>
 #include <inferrt/features/RoiFeature.hpp>
 #include <inferrt/model/IModelConfig.hpp>
@@ -24,6 +25,7 @@ struct RoiPatchConfig
     int                   max_batch{50};                         ///< Max dynamic batch size (1..50).
     model::ModelPrecision precision{model::ModelPrecision::FP16};///< TensorRT build precision.
     std::filesystem::path cache_dir{};                           ///< Optional engine cache directory; empty places beside weights.
+    irt::PreprocessBackend preprocess_backend{irt::PreprocessBackend::CUDA};
 };
 
 /** GPU-resident gallery. ROI coordinates refer to the supplied image; paths are ignored.

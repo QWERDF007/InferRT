@@ -1,4 +1,5 @@
 #pragma once
+#include <inferrt/core/PreprocessSpec.hpp>
 
 /**
  * @file DinoRegionSearch.hpp
@@ -251,6 +252,7 @@ struct DinoRuntimeConfig
     int64_t                    query_deadline_ms{30000};                    ///< 单查询截止时间（毫秒）。
     size_t                     region_scan_block{32768};                    ///< 紧凑扫描块大小。
     DinoScanBackend            scan_backend{DinoScanBackend::Cuda};         ///< 扫描计算后端。
+    irt::PreprocessBackend     preprocess_backend{irt::PreprocessBackend::CPU};
 };
 
 /** @brief 诊断与适用范围规格配置。 */

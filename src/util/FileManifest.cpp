@@ -31,6 +31,18 @@ std::string normalizeExtension(std::string_view extension)
 
 } // namespace
 
+FileStamp readFileStamp(const fs::path &path)
+{
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (!ec)
+    {
+        const auto modified = fs::last_write_time(path, ec);
+        if (!ec) return {size, modified};
+    }
+    throw Exception(Status::ERROR_INVALID_ARGUMENT, "Cannot stat %s: %s", path.string().c_str(), ec.message().c_str());
+}
+
 std::string timestampFileStem()
 {
     const auto now       = std::chrono::system_clock::now();
@@ -117,11 +129,16 @@ void writeJsonManifest(const fs::path &path, const ManifestEntries &entries)
 
 ManifestMap loadJsonManifest(const fs::path &path)
 {
-    if (!fs::exists(path)) return {};
+    std::error_code ec;
+    const bool present = fs::exists(path, ec);
+    if (ec) throw Exception(Status::ERROR_INVALID_ARGUMENT, "Cannot access manifest %s: %s", path.string().c_str(), ec.message().c_str());
+    if (!present) return {};
     const auto doc = internal::json::parseJsonFile(path);
+    if (!doc.IsObject()) throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected manifest object: %s", path.string().c_str());
     ManifestMap manifest;
     for (const auto &member : doc.GetObject())
     {
+        if (!member.value.IsString()) throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid manifest field %s in %s", member.name.GetString(), path.string().c_str());
         manifest.emplace(std::string(member.name.GetString(), member.name.GetStringLength()),
                          std::string(member.value.GetString(), member.value.GetStringLength()));
     }

@@ -10,6 +10,9 @@
 
 namespace irt::model {
 
+/** Convert linear F16/F32 storage on the caller's stream; direction selects the destination. */
+INFERRT_MODEL_API cudaError_t convertHalf(void *half, float *fp, size_t count, bool to_half, cudaStream_t stream);
+
 /** Allocates device memory for a core tensor buffer. */
 class INFERRT_MODEL_API DeviceAllocator
 {

@@ -1,4 +1,5 @@
 #pragma once
+#include <inferrt/model/SAMPreprocess.hpp>
 
 /**
  * @file SAMImagePredictor.hpp
@@ -24,11 +25,7 @@ inline constexpr float       kDefaultSAMMaskThreshold           = 0.0F;         
 /**
  * @brief SAM 图像预处理几何模式。
  */
-enum class SAMImageResizeMode
-{
-    ResizeLongestSide, ///< SAM v1/EdgeSAM 模式：最长边缩放、补齐正方形。
-    StretchSquare,     ///< SAM2ImagePredictor 模式：输入直接拉伸为正方形。
-};
+using model::SAMImageResizeMode;
 
 /**
  * @brief prompt 坐标解释方式。
@@ -102,6 +99,7 @@ struct SAMImagePredictorConfig
     irt::model::ModelRuntime model_runtime{};                                   ///< 模型运行目标。
     irt::model::ModelPrecision model_precision{irt::model::ModelPrecision::FP32}; ///< TensorRT 构建/加载精度。
     SAMImageResizeMode       resize_mode{SAMImageResizeMode::StretchSquare};    ///< 默认 SAM2 几何；SAM v1 需显式设置。
+    irt::PreprocessBackend preprocess_backend{irt::PreprocessBackend::CPU};
 };
 
 /**

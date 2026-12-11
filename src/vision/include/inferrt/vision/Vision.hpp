@@ -1,4 +1,5 @@
 #pragma once
+#include <inferrt/vision/CpuImagePreprocessor.hpp>
 
 #include <inferrt/vision/Caliper.hpp>
 #include <inferrt/vision/GeometryFit.hpp>

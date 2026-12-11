@@ -153,3 +153,15 @@ TEST(NormalizeFunctionEdgeCaseTest, RejectsZeroStddev)
     cudaFree(d_source);
     cudaFree(d_output);
 }
+
+TEST(NormalizeStatus, MovedFromSetsLastError)
+{
+    irt::cvcuda::Normalize source;
+    auto destination = std::move(source);
+    ASSERT_NE(destination.handle(), nullptr);
+    (void)irt::GetLastError();
+    EXPECT_EQ(source(nullptr, nullptr, {1, 1}, 3, nullptr, nullptr), IRT_ERROR_NOT_IMPLEMENTED);
+    char message[IRT_MAX_STATUS_MESSAGE_LENGTH]{};
+    EXPECT_EQ(irt::GetLastErrorMessage(message, sizeof(message)), IRT_ERROR_NOT_IMPLEMENTED);
+    EXPECT_NE(message[0], '\0');
+}

@@ -1,4 +1,6 @@
 #include "../CocoLabels.hpp"
+
+#include <PreparedImages.hpp>
 #include <cuda_runtime_api.h>
 #include <cxxopts.hpp>
 #include <inferrt/core/Exception.hpp>
@@ -64,6 +66,7 @@ enum class DetectionFamily
  */
 struct Arguments
 {
+    irt::PreprocessBackend     preprocess_backend{irt::PreprocessBackend::CPU};
     std::string              model_name;
     fs::path                 weights_file;
     fs::path                 image_path;
@@ -258,6 +261,7 @@ cxxopts::Options makeOptions(const char *program_name)
         "precision", "TensorRT build precision: fp32 or fp16", cxxopts::value<std::string>()->default_value("fp32"));
     irt::samples::addTimingOptions(options, "Timed inference iterations");
     options.add_options()("h,help", "Show help");
+    irt::samples::addPreprocessOption(options);
     return options;
 }
 
@@ -282,6 +286,7 @@ Arguments parseArguments(int argc, char *argv[])
     }
 
     Arguments args;
+    args.preprocess_backend = irt::samples::preprocessBackend(result);
     args.model_name = result["model"].as<std::string>();
     if (isRFDETRSegModelName(args.model_name))
     {
@@ -383,7 +388,7 @@ Arguments parseArguments(int argc, char *argv[])
 /**
  * @brief 使用 YOLO letterbox 规则预处理输入图像。
  */
-std::vector<float> preprocessLetterbox(const cv::Mat &bgr_image, int input_w, int input_h, LetterboxInfo &info)
+irt::PreprocessSpec letterboxSpec(const cv::Mat &bgr_image, int input_w, int input_h, LetterboxInfo &info)
 {
     irt::PreprocessSpec spec;
     spec.input_width     = input_w;
@@ -398,32 +403,17 @@ std::vector<float> preprocessLetterbox(const cv::Mat &bgr_image, int input_w, in
     spec.stddev          = {1.0F, 1.0F, 1.0F};
     spec.scale            = 1.0F / 255.0F;
 
-    const auto result = irt::model::ImageNetUtil::preprocessWithGeometry(bgr_image, spec);
-    info.original_w   = result.geometry.original_width;
-    info.original_h   = result.geometry.original_height;
+    const auto geometry = irt::resolvePreprocessGeometry(spec, bgr_image.cols, bgr_image.rows);
+    info.original_w     = geometry.original_width;
+    info.original_h     = geometry.original_height;
     info.input_w      = input_w;
     info.input_h      = input_h;
-    info.scale        = result.geometry.scale;
-    info.pad_x        = result.geometry.pad_left;
-    info.pad_y        = result.geometry.pad_top;
-    return irt::model::ImageNetUtil::imageToTensorCHW(result.image);
+    info.scale          = geometry.scale;
+    info.pad_x          = geometry.pad_left;
+    info.pad_y          = geometry.pad_top;
+    return spec;
 }
 
-/**
- * @brief 使用 RF-DETR 官方 ImageNet 归一化预处理，并按 NCHW 展平。
- */
-std::vector<float> preprocessRFDETR(const cv::Mat &bgr_image, const irt::Shape &input_dims)
-{
-    if (input_dims.rank() != 4 || input_dims[1] != 3 || input_dims[2] <= 0 || input_dims[3] <= 0)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "RF-DETR expects Nx3xHxW input, got %s",
-                             dimsToCsv(input_dims).c_str());
-    }
-
-    const cv::Mat preprocessed = irt::model::ImageNetUtil::preprocess(
-        bgr_image, cv::Size(static_cast<int>(input_dims[3]), static_cast<int>(input_dims[2])));
-    return irt::model::ImageNetUtil::imageToTensorCHW(preprocessed);
-}
 
 float intersectionOverUnion(const Detection &a, const Detection &b)
 {
@@ -819,6 +809,7 @@ int main(int argc, char *argv[])
     try
     {
         const Arguments args = parseArguments(argc, argv);
+        std::cout << "Config: runtime=" << args.runtime.toString() << ", preprocess=" << irt::preprocessBackendName(args.preprocess_backend) << '\n';
         if (!irt::model::isSupportedModel(args.model_name))
         {
             std::cerr << "Unsupported model: " << args.model_name << std::endl;
@@ -914,34 +905,15 @@ int main(int argc, char *argv[])
         }
 
         const auto         preprocess_start = Clock::now();
-        LetterboxInfo      letterbox;
-        std::vector<float> single_tensor = args.family == DetectionFamily::RFDETR
-                                               ? preprocessRFDETR(image, input_dims)
-                                               : preprocessLetterbox(image, static_cast<int>(input_dims[3]),
-                                                                     static_cast<int>(input_dims[2]), letterbox);
-        std::vector<float> input_tensor;
-        if (args.batch_size > 1)
-        {
-            input_tensor.reserve(single_tensor.size() * static_cast<size_t>(args.batch_size));
-            for (int b = 0; b < args.batch_size; ++b)
-            {
-                input_tensor.insert(input_tensor.end(), single_tensor.begin(), single_tensor.end());
-            }
-        }
-        else
-        {
-            input_tensor = std::move(single_tensor);
-        }
-        const auto         preprocess_end = Clock::now();
-
         const bool uses_tensorrt = args.runtime.backend() == irt::model::ModelRuntime::Backend::TensorRT;
         const auto stream        = uses_tensorrt ? reinterpret_cast<cudaStream_t>(model->resolveExecutionStream()) : nullptr;
-
-        DeviceBuffer device_input;
-        if (uses_tensorrt)
-        {
-            device_input.resize(elementCount(input_dims), irt::TensorDataType::F32);
-        }
+        LetterboxInfo      letterbox;
+        auto               spec = args.family == DetectionFamily::RFDETR
+                                    ? irt::samples::imageNetSpec(input_dims)
+                                    : letterboxSpec(image, int(input_dims[3]), int(input_dims[2]), letterbox);
+        irt::samples::PreparedImages input(std::vector<cv::Mat>(size_t(input_dims[0]), image), spec,
+                                           args.preprocess_backend, uses_tensorrt, stream);
+        const auto                   preprocess_end = Clock::now();
 
         std::vector<irt::Shape> output_dims;
         std::vector<DeviceBuffer>   device_outputs;
@@ -969,11 +941,7 @@ int main(int argc, char *argv[])
 
         std::vector<irt::BufferView> buffers;
         buffers.reserve(1 + output_names.size());
-        buffers.push_back(uses_tensorrt
-                              ? irt::BufferView::fromBytes(device_input.data(), device_input.sizeBytes(),
-                                                           irt::MemoryKind::DEVICE, input_names.front())
-                              : irt::BufferView::fromBytes(input_tensor.data(), input_tensor.size() * sizeof(float),
-                                                           irt::MemoryKind::HOST, input_names.front()));
+        buffers.push_back(input.binding(input_names.front()));
         for (size_t i = 0; i < output_names.size(); ++i)
         {
             buffers.push_back(uses_tensorrt
@@ -988,13 +956,7 @@ int main(int argc, char *argv[])
             IterationTiming timing;
 
             const auto h2d_start = Clock::now();
-            if (uses_tensorrt)
-            {
-                checkCuda(cudaMemcpyAsync(device_input.data(), input_tensor.data(), device_input.sizeBytes(),
-                                          cudaMemcpyHostToDevice, stream),
-                          "cudaMemcpyAsync(H2D input)");
-                checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(H2D input)");
-            }
+            input.transfer();
             const auto h2d_end = Clock::now();
             timing.h2d_ms      = elapsedMs(h2d_start, h2d_end);
 
@@ -1059,7 +1021,6 @@ int main(int argc, char *argv[])
         printDetections(detections, labels);
         drawDetections(image, detections, labels, args.output_image);
 
-        std::cout << "Runtime: " << args.runtime.toString() << std::endl;
         const auto h2d_stats        = summarizeTimings(h2d_times_ms);
         const auto inference_stats  = summarizeTimings(inference_times_ms);
         const auto d2h_stats        = summarizeTimings(d2h_times_ms);

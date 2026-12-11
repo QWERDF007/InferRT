@@ -25,6 +25,8 @@
 #include "dino/DinoTypes.hpp"
 #include "dino/DinoTime.hpp"
 #include "dino/DinoViews.hpp"
+#include "dino/DinoBackbone.hpp"
+#include <cstdlib>
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
 
@@ -439,12 +441,62 @@ TEST(DinoRegionSearchGeometry, PatchWeightsFollowAreaNotCentres)
 
 // ---------------------------------------------------------------- 视图规划
 
+TEST(DinoRegionSearchViews, ReusedFrameStorageUploadsNewPixelsOnNextExtract)
+{
+    const char *weights = std::getenv("ROI_DINO_WEIGHTS");
+    if (!weights)
+        GTEST_SKIP() << "Requires DINOv3 weights";
+    irt::features::DinoRegionSearchConfig config;
+    config.model.weights_file         = weights;
+    config.runtime.preprocess_backend = irt::PreprocessBackend::CUDA;
+    irt::features::priv::DinoBackbone backbone(config);
+    const int                         edge = backbone.encoderEdge();
+    DinoViewPlanner                   planner(backbone.patchSize(), edge, 0.25, {edge}, {128.0});
+    cv::Mat                           frame(edge, edge, CV_8UC3, cv::Scalar(12, 63, 220));
+    auto                              plan = planner.makePlan({0, 0, double(edge), double(edge)}, edge, edge, true, 0);
+    auto                              spec = irt::features::priv::dinoViewPreprocessSpec(edge, backbone.patchSize());
+    spec.backend                           = config.runtime.preprocess_backend;
+    auto extract                           = [&](const cv::Mat &im)
+    {
+        return backbone.extract({irt::features::priv::dinoRenderView(im, plan, spec)}).front().tokens;
+    };
+    const auto first = extract(frame);
+    frame.setTo(cv::Scalar(223, 103, 7));
+    const auto changed = extract(frame), fresh = extract(frame.clone());
+    EXPECT_NE(first, changed);
+    EXPECT_EQ(changed, fresh);
+}
+
+TEST(DinoRegionSearchViews, HalfPixelOffsetsStayInsideCanvas)
+{
+    DinoViewPlanner planner(16, 512, 0.25, {512}, {128.0});
+    auto            plan  = planner.makePlan({0, 0, 512, 512}, 512, 512, true, 0);
+    plan.valid_input_rect = {100.5, 50.5, 512., 512.};
+    cv::Mat image(512, 512, CV_8UC3, cv::Scalar(10, 20, 30));
+    auto    spec      = irt::features::priv::dinoViewPreprocessSpec(512, 16);
+    spec.backend      = irt::PreprocessBackend::CUDA;
+    const auto raster = irt::features::priv::dinoRenderView(image, plan, spec);
+    EXPECT_EQ(raster.content, cv::Rect(101, 51, 411, 461));
+    irt::model::ImagePreprocessor stage;
+    stage.upload(image, nullptr);
+    irt::model::DeviceBuffer output;
+    output.resize(512 * 512 * 3);
+    stage.renderView(raster.roi, raster.content, spec, nullptr, 1.f, static_cast<float *>(output.data()),
+                     output.size());
+    std::vector<float> device(output.size());
+    ASSERT_EQ(cudaMemcpy(device.data(), output.data(), output.sizeBytes(), cudaMemcpyDeviceToHost), cudaSuccess);
+    spec.backend   = irt::PreprocessBackend::CPU;
+    const auto cpu = irt::features::priv::dinoRenderView(image, plan, spec);
+    ASSERT_EQ(cpu.chw.size(), device.size());
+    EXPECT_LE(cv::norm(cpu.chw, device, cv::NORM_INF), 1e-5);
+}
+
 TEST(DinoRegionSearchViews, GalleryViewsCoverEveryRealPixel)
 {
-    const int   width  = 1001;
-    const int   height = 513; // TC011：非整除、非 2 次幂边长
+    const int       width  = 1001;
+    const int       height = 513; // TC011：非整除、非 2 次幂边长
     DinoViewPlanner planner(16, 512, 0.25, {512, 1024, 2048}, {128.0, 256.0, 448.0});
-    const auto  plans = planner.planGalleryViews(width, height);
+    const auto      plans = planner.planGalleryViews(width, height);
     ASSERT_FALSE(plans.empty());
 
     std::vector<int> covered(static_cast<size_t>(width) * static_cast<size_t>(height), 0);

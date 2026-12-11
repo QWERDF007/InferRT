@@ -1,5 +1,6 @@
 add_plugin_library(engine
     PRIVATE_LIBS
+        inferrt_vision
         inferrt_cvcuda
         $<BUILD_INTERFACE:inferrt_json_internal>
     PUBLIC_LIBS

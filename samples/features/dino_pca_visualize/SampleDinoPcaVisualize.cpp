@@ -1,5 +1,5 @@
+#include <PreparedImages.hpp>
 #include <SampleSupport.hpp>
-
 #include <cuda_runtime_api.h>
 #include <cxxopts.hpp>
 #include <inferrt/core/Exception.hpp>
@@ -11,10 +11,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
-#include <cctype>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -50,6 +50,7 @@ const fs::path        kDefaultOutputDir{"dino_pca_visualize_cpp"};
 
 struct Arguments
 {
+    irt::PreprocessBackend   preprocess_backend{irt::PreprocessBackend::CPU};
     std::string             model_name{kDefaultModel};
     fs::path                weights_file;
     std::string             feature_name{kDefaultFeature};
@@ -109,6 +110,7 @@ cxxopts::Options makeOptions(const char *program_name)
         cxxopts::value<std::string>()->default_value("tensorrt:0"));
     irt::samples::addTimingOptions(options, "Timed feature forward iterations");
     options.add_options()("h,help", "Show help");
+    irt::samples::addPreprocessOption(options);
     return options;
 }
 
@@ -126,6 +128,7 @@ Arguments parseArguments(int argc, char *argv[])
     }
 
     Arguments args;
+    args.preprocess_backend = irt::samples::preprocessBackend(result);
     args.model_name   = result["model"].as<std::string>();
     args.weights_file = result["weights-file"].as<std::string>();
     args.feature_name = result["feature"].as<std::string>();
@@ -185,19 +188,6 @@ fs::path resolveOutputDir(const fs::path &configured)
     return configured.is_absolute() ? configured : fs::current_path() / configured;
 }
 
-std::vector<float> preprocessImage(const cv::Mat &image, const irt::Shape &input_dims)
-{
-    if (input_dims.rank() != 4 || input_dims[0] != 1 || input_dims[1] != 3 || input_dims[2] <= 0
-        || input_dims[3] <= 0)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "DINO PCA sample expects input shape 1x3xHxW, got %s", dimsToCsv(input_dims).c_str());
-    }
-
-    const cv::Mat preprocessed = irt::model::ImageNetUtil::preprocess(
-        image, cv::Size(static_cast<int>(input_dims[3]), static_cast<int>(input_dims[2])));
-    return irt::model::ImageNetUtil::imageToTensorCHW(preprocessed);
-}
 
 std::pair<int, int> inferPatchGrid(size_t token_count, int input_h, int input_w)
 {
@@ -574,6 +564,7 @@ int main(int argc, char *argv[])
     {
         const auto total_start = Clock::now();
         const Arguments args  = parseArguments(argc, argv);
+        std::cout << "Config: runtime=" << args.runtime.toString() << ", preprocess=" << irt::preprocessBackendName(args.preprocess_backend) << '\n';
 
         if (!irt::model::isSupportedModel(args.model_name))
         {
@@ -636,18 +627,12 @@ int main(int argc, char *argv[])
         input_dims[0] = 1;
         model->setTensorShape(input_name, input_dims);
 
-        const auto preprocess_start = Clock::now();
-        const auto input_data       = preprocessImage(image, input_dims);
-        const auto preprocess_end   = Clock::now();
-
         const bool uses_tensorrt = args.runtime.backend() == irt::model::ModelRuntime::Backend::TensorRT;
         const cudaStream_t stream = uses_tensorrt ? reinterpret_cast<cudaStream_t>(model->resolveExecutionStream()) : nullptr;
-
-        DeviceBuffer d_input;
-        if (uses_tensorrt)
-        {
-            d_input = DeviceBuffer(input_data.size(), irt::TensorDataType::F32);
-        }
+        const auto         preprocess_start = Clock::now();
+        irt::samples::PreparedImages input({image}, irt::samples::imageNetSpec(input_dims), args.preprocess_backend,
+                                           uses_tensorrt, stream);
+        const auto                   preprocess_end = Clock::now();
 
         const auto output_names = model->ioTensorNames(irt::TensorIOMode::Output);
         if (output_names.empty())
@@ -681,12 +666,7 @@ int main(int argc, char *argv[])
 
         std::vector<irt::BufferView> buffers;
         buffers.reserve(1 + outputs.size());
-        buffers.push_back(uses_tensorrt
-                              ? irt::BufferView::fromBytes(d_input.data(), d_input.sizeBytes(), irt::MemoryKind::DEVICE,
-                                                           input_name)
-                              : irt::BufferView::fromBytes(const_cast<float *>(input_data.data()),
-                                                           input_data.size() * sizeof(float), irt::MemoryKind::HOST,
-                                                           input_name));
+        buffers.push_back(input.binding(input_name));
         for (auto &output : outputs)
         {
             buffers.push_back(uses_tensorrt
@@ -701,13 +681,7 @@ int main(int argc, char *argv[])
             IterationTiming timing;
 
             const auto h2d_start = Clock::now();
-            if (uses_tensorrt)
-            {
-                checkCuda(cudaMemcpyAsync(d_input.data(), input_data.data(), input_data.size() * sizeof(float),
-                                          cudaMemcpyHostToDevice, stream),
-                          "cudaMemcpyAsync(H2D input)");
-                checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(H2D input)");
-            }
+            input.transfer();
             const auto h2d_end = Clock::now();
             timing.h2d_ms      = elapsedMs(h2d_start, h2d_end);
 
@@ -818,7 +792,6 @@ int main(int argc, char *argv[])
         std::cout << "Feature: " << feature.name << " dims=[" << dimsToCsv(feature.dims) << "], PCA matrix="
                   << matrix.features.rows << "x" << matrix.channels << ", patch_grid=" << matrix.grid_h << "x"
                   << matrix.grid_w << '\n';
-        std::cout << "Runtime: " << args.runtime.toString() << '\n';
         std::cout << "Timing:\n";
         std::cout << "  build_or_load: " << elapsedMs(build_start, build_end) << " ms\n";
         std::cout << "  image_load: " << elapsedMs(image_load_start, image_load_end) << " ms\n";

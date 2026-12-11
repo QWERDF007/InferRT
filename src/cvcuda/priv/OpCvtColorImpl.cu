@@ -1,4 +1,5 @@
-﻿#include "OpCvtColorImpl.hpp"
+﻿#include "ImageCanvas.hpp"
+#include "OpCvtColorImpl.hpp"
 
 #include "saturate.cuh"
 
@@ -195,46 +196,52 @@ static constexpr int RY15 = 9798;  // == R2YF*32768 + 0.5
 static constexpr int GY15 = 19235; // == G2YF*32768 + 0.5
 static constexpr int BY15 = 3735;  // == B2YF*32768 + 0.5
 
-template<typename T>
-__global__ void bgr2gray_kernel(T *src, T *dst, const int H, const int W, const int N)
+__device__ uint8_t grayPixel(uint8_t b, uint8_t g, uint8_t r)
 {
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= N)
-        return;
-    const int x = tid % W;
-    const int y = tid / W;
-
-    const int src_base = tid * 3;
-
-    if constexpr (std::is_same_v<T, float>)
-    {
-        dst[tid] = src[src_base] * B2YF + src[src_base + 1] * G2YF + src[src_base + 2] * R2YF;
-    }
-    else
-    {
-        dst[tid] = CV_DESCALE(src[src_base] * BY15 + src[src_base + 1] * GY15 + src[src_base + 2] * RY15, gray_shift);
-    }
+    return CV_DESCALE(b * BY15 + g * GY15 + r * RY15, gray_shift);
 }
 
-template<typename T>
-__global__ void rgb2gray_kernel(T *src, T *dst, const int H, const int W, const int N)
+__global__ void convertImageKernel(const uint8_t *src, size_t pitch, uint8_t *dst, size_t dst_pitch, int w, int h,
+                                   int sc, int dc, bool blue_first, bool dst_blue_first)
 {
-    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tid >= N)
+    const int x = blockIdx.x * blockDim.x + threadIdx.x, y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h)
         return;
-    const int x = tid % W;
-    const int y = tid / W;
+    const uint8_t *pixel = src + size_t(y) * pitch + size_t(x) * sc;
+    uint8_t       *out   = dst + size_t(y) * dst_pitch + size_t(x) * dc;
+    const auto     b = pixel[sc == 1 || blue_first ? 0 : 2], g = pixel[sc == 1 ? 0 : 1],
+               r = pixel[sc == 1 || !blue_first ? 0 : 2];
+    if (dc == 1)
+    {
+        out[0] = grayPixel(b, g, r);
+        return;
+    }
+    out[0] = dst_blue_first ? b : r;
+    out[1] = g;
+    out[2] = dst_blue_first ? r : b;
+    if (dc == 4)
+        out[3] = sc == 4 ? pixel[3] : 255;
+}
 
-    const int src_base = tid * 3;
+void convertImage(const uint8_t *src, size_t pitch, uint8_t *dst, size_t dst_pitch, int width, int height, int sc,
+                  int dc, bool blue_first, bool dst_blue_first, cudaStream_t stream)
+{
+    convertImageKernel<<<dim3(1 + (width - 1) / 32, 1 + (height - 1) / 8), dim3(32, 8), 0, stream>>>(
+        src, pitch, dst, dst_pitch, width, height, sc, dc, blue_first, dst_blue_first);
+    IRT_CHECK_THROW(cudaPeekAtLastError(), "Image color conversion launch failed");
+}
 
+template<typename T, int Channels, int Blue>
+__global__ void color2gray_kernel(const T *src, T *dst, int count)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count)
+        return;
+    const T *pixel = src + static_cast<size_t>(i) * Channels;
     if constexpr (std::is_same_v<T, float>)
-    {
-        dst[tid] = src[src_base] * R2YF + src[src_base + 1] * G2YF + src[src_base + 2] * B2YF;
-    }
+        dst[i] = pixel[Blue] * B2YF + pixel[1] * G2YF + pixel[2 - Blue] * R2YF;
     else
-    {
-        dst[tid] = CV_DESCALE(src[src_base] * RY15 + src[src_base + 1] * GY15 + src[src_base + 2] * BY15, gray_shift);
-    }
+        dst[i] = grayPixel(pixel[Blue], pixel[1], pixel[2 - Blue]);
 }
 
 static constexpr int R2Y = 4899; // == R2YF*16384
@@ -1296,47 +1303,130 @@ void CvtColorImpl<T>::RunCvtColor(const T *d_src, T *d_dst, const int2 size, con
 
 #define IRT_CVCUDA_LAUNCH_CVTCOLOR(KERNEL) KERNEL<T><<<grid_size, block_size, 0, stream>>>(src, d_dst, size.y, size.x, N)
 
-    if (code == cv::COLOR_GRAY2BGR || code == cv::COLOR_GRAY2RGB)
+    if constexpr (std::is_same_v<T, uint8_t>)
     {
-        IRT_CVCUDA_LAUNCH_CVTCOLOR(gray2bgr_kernel);
+        int  sc = 0, dc = 0;
+        bool blue = true, target_blue = true;
+        switch (code)
+        {
+        case cv::COLOR_GRAY2BGR:
+            sc = 1;
+            dc = 3;
+            break;
+        case cv::COLOR_GRAY2BGRA:
+            sc = 1;
+            dc = 4;
+            break;
+        case cv::COLOR_BGR2RGB:
+            sc          = 3;
+            dc          = 3;
+            target_blue = false;
+            break;
+        case cv::COLOR_BGR2RGBA:
+            sc          = 3;
+            dc          = 4;
+            target_blue = false;
+            break;
+        case cv::COLOR_BGR2BGRA:
+            sc = 3;
+            dc = 4;
+            break;
+        case cv::COLOR_BGRA2BGR:
+            sc = 4;
+            dc = 3;
+            break;
+        case cv::COLOR_BGRA2RGB:
+            sc          = 4;
+            dc          = 3;
+            target_blue = false;
+            break;
+        case cv::COLOR_BGRA2RGBA:
+            sc          = 4;
+            dc          = 4;
+            target_blue = false;
+            break;
+        case cv::COLOR_BGR2GRAY:
+            sc = 3;
+            dc = 1;
+            break;
+        case cv::COLOR_RGB2GRAY:
+            sc   = 3;
+            dc   = 1;
+            blue = false;
+            break;
+        case cv::COLOR_BGRA2GRAY:
+            sc = 4;
+            dc = 1;
+            break;
+        case cv::COLOR_RGBA2GRAY:
+            sc   = 4;
+            dc   = 1;
+            blue = false;
+            break;
+        }
+        if (dc)
+        {
+            if (d_src == d_dst && sc != dc)
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "In-place channel count change");
+            convertImage(d_src, size_t(size.x) * sc, d_dst, size_t(size.x) * dc, size.x, size.y, sc, dc, blue,
+                         target_blue, stream);
+            return;
+        }
     }
-    else if (code == cv::COLOR_GRAY2BGRA || code == cv::COLOR_GRAY2RGBA)
+    else if (code >= cv::COLOR_BGR2BGRA && code <= cv::COLOR_RGBA2GRAY)
     {
-        IRT_CVCUDA_LAUNCH_CVTCOLOR(gray2bgra_kernel);
+        if (code == cv::COLOR_GRAY2BGR || code == cv::COLOR_GRAY2RGB)
+        {
+            IRT_CVCUDA_LAUNCH_CVTCOLOR(gray2bgr_kernel);
+        }
+        else if (code == cv::COLOR_GRAY2BGRA || code == cv::COLOR_GRAY2RGBA)
+        {
+            IRT_CVCUDA_LAUNCH_CVTCOLOR(gray2bgra_kernel);
+        }
+        else if (code == cv::COLOR_BGR2RGB || code == cv::COLOR_RGB2BGR)
+        {
+            IRT_CVCUDA_LAUNCH_CVTCOLOR(bgr2rgb_kernel);
+        }
+        else if (code == cv::COLOR_BGR2RGBA || code == cv::COLOR_RGB2BGRA)
+        {
+            IRT_CVCUDA_LAUNCH_CVTCOLOR(bgr2rgba_kernel);
+        }
+        else if (code == cv::COLOR_BGR2BGRA || code == cv::COLOR_RGB2RGBA)
+        {
+            IRT_CVCUDA_LAUNCH_CVTCOLOR(bgr2bgra_kernel);
+        }
+        else if (code == cv::COLOR_BGRA2BGR || code == cv::COLOR_RGBA2RGB)
+        {
+            IRT_CVCUDA_LAUNCH_CVTCOLOR(bgra2bgr_kernel);
+        }
+        else if (code == cv::COLOR_BGRA2RGB || code == cv::COLOR_RGBA2BGR)
+        {
+            IRT_CVCUDA_LAUNCH_CVTCOLOR(bgra2rgb_kernel);
+        }
+        else if (code == cv::COLOR_BGRA2RGBA || code == cv::COLOR_RGBA2BGRA)
+        {
+            IRT_CVCUDA_LAUNCH_CVTCOLOR(bgra2rgba_kernel);
+        }
+        else if (code == cv::COLOR_BGR2GRAY)
+        {
+            color2gray_kernel<T, 3, 0><<<grid_size, block_size, 0, stream>>>(src, d_dst, N);
+        }
+        else if (code == cv::COLOR_RGB2GRAY)
+        {
+            color2gray_kernel<T, 3, 2><<<grid_size, block_size, 0, stream>>>(src, d_dst, N);
+        }
+        else if (code == cv::COLOR_BGRA2GRAY)
+        {
+            color2gray_kernel<T, 4, 0><<<grid_size, block_size, 0, stream>>>(src, d_dst, N);
+        }
+        else if (code == cv::COLOR_RGBA2GRAY)
+        {
+            color2gray_kernel<T, 4, 2><<<grid_size, block_size, 0, stream>>>(src, d_dst, N);
+        }
+        IRT_CHECK_THROW(cudaPeekAtLastError(), "CvtColor kernel launch failed");
+        return;
     }
-    else if (code == cv::COLOR_BGR2RGB || code == cv::COLOR_RGB2BGR)
-    {
-        IRT_CVCUDA_LAUNCH_CVTCOLOR(bgr2rgb_kernel);
-    }
-    else if (code == cv::COLOR_BGR2RGBA || code == cv::COLOR_RGB2BGRA)
-    {
-        IRT_CVCUDA_LAUNCH_CVTCOLOR(bgr2rgba_kernel);
-    }
-    else if (code == cv::COLOR_BGR2BGRA || code == cv::COLOR_RGB2RGBA)
-    {
-        IRT_CVCUDA_LAUNCH_CVTCOLOR(bgr2bgra_kernel);
-    }
-    else if (code == cv::COLOR_BGRA2BGR || code == cv::COLOR_RGBA2RGB)
-    {
-        IRT_CVCUDA_LAUNCH_CVTCOLOR(bgra2bgr_kernel);
-    }
-    else if (code == cv::COLOR_BGRA2RGB || code == cv::COLOR_RGBA2BGR)
-    {
-        IRT_CVCUDA_LAUNCH_CVTCOLOR(bgra2rgb_kernel);
-    }
-    else if (code == cv::COLOR_BGRA2RGBA || code == cv::COLOR_RGBA2BGRA)
-    {
-        IRT_CVCUDA_LAUNCH_CVTCOLOR(bgra2rgba_kernel);
-    }
-    else if (code == cv::COLOR_BGR2GRAY)
-    {
-        IRT_CVCUDA_LAUNCH_CVTCOLOR(bgr2gray_kernel);
-    }
-    else if (code == cv::COLOR_RGB2GRAY)
-    {
-        IRT_CVCUDA_LAUNCH_CVTCOLOR(rgb2gray_kernel);
-    }
-    else if (code == cv::COLOR_BGR2YCrCb)
+    if (code == cv::COLOR_BGR2YCrCb)
     {
         IRT_CVCUDA_LAUNCH_CVTCOLOR(bgr2YCrCb_kernel);
     }

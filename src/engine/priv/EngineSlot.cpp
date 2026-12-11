@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <limits>
+#include <optional>
 #include <utility>
 
 namespace irt::engine::priv {
@@ -58,11 +59,16 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
     validate_plan_io(slot.output_infos, "output");
 
     slot.execution_domain = host_domain ? ExecutionDomain::Host : ExecutionDomain::Device;
+    const bool input_download = std::any_of(pipeline->nodes().begin(), pipeline->nodes().end(), [](const auto &node)
+                                            { return node.contract.stage == PipelineStage::MODEL_INPUT_D2H; });
+    slot.uses_cuda            = !host_domain || input_download;
+    if (!host_domain && input_download)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Input download requires a host model");
     if (host_domain)
     {
         for (const auto &node : pipeline->nodes())
         {
-            if (node.contract.stage == PipelineStage::H2D || node.contract.stage == PipelineStage::CUDA_PREPROCESS
+            if ((!slot.uses_cuda && node.contract.kind == ExecutionKind::CUDA)
                 || node.contract.stage == PipelineStage::CUDA_POSTPROCESS)
             {
                 throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
@@ -76,19 +82,23 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
                                  "Host execution plan does not support CUDA device result bindings");
         }
     }
-    else
+    if (slot.uses_cuda)
     {
         irt::model::setCudaDevice(slot.device_id);
-        irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.h2d_stream, cudaStreamNonBlocking),
-                              "cudaStreamCreate(h2d)");
         irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.compute_stream, cudaStreamNonBlocking),
                               "cudaStreamCreate(compute)");
-        irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.d2h_stream, cudaStreamNonBlocking),
-                              "cudaStreamCreate(d2h)");
-        irt::model::checkCuda(cudaEventCreateWithFlags(&slot.h2d_done, cudaEventDisableTiming | cudaEventBlockingSync),
-                              "cudaEventCreate(h2d)");
-        irt::model::checkCuda(cudaEventCreateWithFlags(&slot.compute_done, cudaEventDisableTiming),
-                              "cudaEventCreate(compute)");
+        if (!host_domain)
+        {
+            irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.h2d_stream, cudaStreamNonBlocking),
+                                  "cudaStreamCreate(h2d)");
+            irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.d2h_stream, cudaStreamNonBlocking),
+                                  "cudaStreamCreate(d2h)");
+            irt::model::checkCuda(
+                cudaEventCreateWithFlags(&slot.h2d_done, cudaEventDisableTiming | cudaEventBlockingSync),
+                "cudaEventCreate(h2d)");
+            irt::model::checkCuda(cudaEventCreateWithFlags(&slot.compute_done, cudaEventDisableTiming),
+                                  "cudaEventCreate(compute)");
+        }
         irt::model::checkCuda(cudaEventCreateWithFlags(&slot.d2h_done, cudaEventDisableTiming | cudaEventBlockingSync),
                               "cudaEventCreate(d2h)");
     }
@@ -219,7 +229,7 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
         slot.model_inputs.push_back({binding.tensor_name, std::move(engine_name), runtime_input->desc.shape});
     }
 
-    if (host_domain)
+    if (!slot.uses_cuda)
     {
         slot.output_capacity_bytes.reserve(slot.output_infos.size());
         slot.output_host_capacity_bytes.reserve(slot.output_infos.size());
@@ -250,6 +260,7 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
         size_t      first_use{0};
         size_t      last_use{0};
         size_t      offset{0};
+        std::optional<size_t> scratch_node{};
     };
 
     struct ArenaBlock
@@ -319,6 +330,8 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
     for (const auto &binding : slot.model_inputs)
     {
         const auto &tensor_name = binding.tensor_name;
+        if (!lifetimes.contains(tensor_name))
+            continue;
         auto &lifetime  = lifetimes.at(tensor_name);
         lifetime.first  = std::min(lifetime.first, model_step);
         lifetime.second = std::max(lifetime.second, model_step);
@@ -329,6 +342,16 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
     }
 
     std::vector<ArenaEntry> entries;
+    slot.node_scratch.resize(node_count);
+    for (size_t i = 0; i < node_count; ++i)
+    {
+        const auto &node = pipeline->nodes()[i];
+        if (node.config.device_scratch_bytes)
+        {
+            const size_t step = node.contract.stage == PipelineStage::CUDA_POSTPROCESS ? i + 1 : i;
+            entries.push_back({{}, {}, node.config.device_scratch_bytes, step, step, 0, i});
+        }
+    }
     for (const auto &[name, desc] : pipeline->tensors())
     {
         if (desc.memory_kind != MemoryKind::DEVICE)
@@ -358,6 +381,12 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
                                                        "Device model output bytes per request");
         const size_t bytes       = irt::checkedSizeMul(per_request, static_cast<size_t>(slot.capacity_batch),
                                                        "Device model output bytes");
+        if (host_domain)
+        {
+            slot.output_capacity_bytes.push_back(bytes);
+            slot.output_host_capacity_bytes.push_back(bytes);
+            continue;
+        }
         const bool   needs_d2h   = (*slot.output_plans)[output_index].transfer_d2h;
         size_t       last_use    = model_step;
         if (const auto consumed_it = cuda_post_model_output_last_use.find(name);
@@ -438,7 +467,8 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
     for (const auto &entry : entries)
     {
         void *pointer = base + entry.offset;
-        if (entry.name.starts_with("model."))
+        if (entry.scratch_node) slot.node_scratch[*entry.scratch_node] = pointer;
+        else if (entry.name.starts_with("model."))
         {
             const auto output_index = static_cast<size_t>(
                 std::distance(slot.output_infos.begin(),

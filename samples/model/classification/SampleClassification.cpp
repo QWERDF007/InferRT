@@ -1,5 +1,5 @@
+#include <PreparedImages.hpp>
 #include <SampleSupport.hpp>
-
 #include <cuda_runtime_api.h>
 #include <cxxopts.hpp>
 #include <inferrt/core/Exception.hpp>
@@ -47,6 +47,7 @@ using irt::util::writeBinaryFile;
  */
 struct Arguments
 {
+    irt::PreprocessBackend   preprocess_backend{irt::PreprocessBackend::CPU};
     std::string              model_name;
     fs::path                 weights_file;
     std::vector<fs::path>    image_paths;
@@ -69,31 +70,6 @@ struct IterationTiming
     }
 };
 
-std::vector<float> preprocessBatch(const std::vector<cv::Mat> &images, const irt::Shape &input_dims)
-{
-    if (input_dims.rank() != 4 || input_dims[1] != 3 || input_dims[2] <= 0 || input_dims[3] <= 0)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "Classification sample expects input shape Nx3xHxW, got %s",
-                             dimsToCsv(input_dims).c_str());
-    }
-
-    const size_t image_elements = static_cast<size_t>(input_dims[1]) * static_cast<size_t>(input_dims[2])
-                                * static_cast<size_t>(input_dims[3]);
-    std::vector<float> batch_data(images.size() * image_elements);
-    for (size_t i = 0; i < images.size(); ++i)
-    {
-        const cv::Mat preprocessed = irt::model::ImageNetUtil::preprocess(
-            images[i], cv::Size(static_cast<int>(input_dims[3]), static_cast<int>(input_dims[2])));
-        const auto single = irt::model::ImageNetUtil::imageToTensorCHW(preprocessed);
-        if (single.size() != image_elements)
-        {
-            throw irt::Exception(irt::Status::ERROR_INTERNAL, "Unexpected preprocessed image tensor size");
-        }
-        std::memcpy(batch_data.data() + i * image_elements, single.data(), image_elements * sizeof(float));
-    }
-    return batch_data;
-}
 
 /**
  * @brief 判断主输出是否可以按 ImageNet 分类 logits 解释。
@@ -153,6 +129,7 @@ cxxopts::Options makeOptions(const char *program_name)
                                                            cxxopts::value<std::string>()->default_value("tensorrt:0"));
     irt::samples::addTimingOptions(options, "Timed inference iterations");
     options.add_options()("h,help", "Show help");
+    irt::samples::addPreprocessOption(options);
     return options;
 }
 
@@ -186,6 +163,7 @@ Arguments parseArguments(int argc, char *argv[])
     }
 
     Arguments args;
+    args.preprocess_backend = irt::samples::preprocessBackend(result);
     args.model_name   = result["model"].as<std::string>();
     args.weights_file = result["weights-file"].as<std::string>();
     args.image_paths  = irt::samples::parsePathList(result["image-path"].as<std::string>());
@@ -211,6 +189,7 @@ int main(int argc, char *argv[])
     try
     {
         const Arguments args = parseArguments(argc, argv);
+        std::cout << "Config: runtime=" << args.runtime.toString() << ", preprocess=" << irt::preprocessBackendName(args.preprocess_backend) << '\n';
         if (!irt::model::isSupportedModel(args.model_name))
         {
             std::cerr << "Unsupported model: " << args.model_name << std::endl;
@@ -307,25 +286,12 @@ int main(int argc, char *argv[])
             model->setTensorShape(input_tensor_name, input_dims);
         }
 
-        const auto               preprocess_start = Clock::now();
-        const std::vector<float> input_data       = preprocessBatch(images, input_dims);
-        const auto               preprocess_end   = Clock::now();
-
-        const size_t input_num_bytes = elementCount(input_dims) * elementSize(irt::TensorDataType::F32);
-        if (input_num_bytes != input_data.size() * sizeof(float))
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Preprocessed input byte size does not match model input tensor");
-        }
-
         const bool uses_tensorrt = args.runtime.backend() == irt::model::ModelRuntime::Backend::TensorRT;
         const cudaStream_t stream = uses_tensorrt ? reinterpret_cast<cudaStream_t>(model->resolveExecutionStream()) : nullptr;
-
-        void *d_input = nullptr;
-        if (uses_tensorrt)
-        {
-            checkCuda(cudaMalloc(&d_input, input_num_bytes), "cudaMalloc(input)");
-        }
+        const auto         preprocess_start = Clock::now();
+        irt::samples::PreparedImages input(images, irt::samples::imageNetSpec(input_dims), args.preprocess_backend,
+                                           uses_tensorrt, stream);
+        const auto                   preprocess_end = Clock::now();
 
         std::vector<std::string>                   output_names;
         std::vector<irt::Shape>                    output_dims;
@@ -373,11 +339,7 @@ int main(int argc, char *argv[])
 
         std::vector<irt::BufferView> buffers;
         buffers.reserve(1 + device_outputs.size());
-        buffers.push_back(uses_tensorrt
-                              ? irt::BufferView::fromBytes(d_input, input_num_bytes, irt::MemoryKind::DEVICE,
-                                                           input_tensor_name)
-                              : irt::BufferView::fromBytes(const_cast<float *>(input_data.data()), input_num_bytes,
-                                                           irt::MemoryKind::HOST, input_tensor_name));
+        buffers.push_back(input.binding(input_tensor_name));
         for (size_t i = 0; i < output_names.size(); ++i)
         {
             buffers.push_back(uses_tensorrt
@@ -390,12 +352,7 @@ int main(int argc, char *argv[])
         {
             IterationTiming timing;
             const auto      h2d_start = Clock::now();
-            if (uses_tensorrt)
-            {
-                checkCuda(cudaMemcpyAsync(d_input, input_data.data(), input_num_bytes, cudaMemcpyHostToDevice, stream),
-                          "cudaMemcpyAsync(H2D input)");
-                checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(H2D input)");
-            }
+            input.transfer();
             const auto h2d_end = Clock::now();
             timing.h2d_ms      = elapsedMs(h2d_start, h2d_end);
 
@@ -483,7 +440,7 @@ int main(int argc, char *argv[])
         if (!args.dump_dir.empty())
         {
             fs::create_directories(args.dump_dir);
-            writeBinaryFile(args.dump_dir / "input.bin", input_data.data(), input_num_bytes);
+            writeBinaryFile(args.dump_dir / "input.bin", input.hostSnapshot(), input.sizeBytes());
 
             std::ofstream manifest(args.dump_dir / "manifest.txt");
             if (!manifest)
@@ -518,7 +475,6 @@ int main(int argc, char *argv[])
             std::cout << "Primary output tensor: " << primary_output_name << std::endl;
         }
 
-        std::cout << "Runtime: " << args.runtime.toString() << std::endl;
         const auto h2d_stats        = summarizeTimings(h2d_times_ms);
         const auto inference_stats  = summarizeTimings(inference_times_ms);
         const auto d2h_stats        = summarizeTimings(d2h_times_ms);
@@ -555,7 +511,6 @@ int main(int argc, char *argv[])
 
         if (uses_tensorrt)
         {
-            checkCuda(cudaFree(d_input), "cudaFree(input)");
             for (const auto &device_buffer : device_outputs)
             {
                 checkCuda(cudaFree(device_buffer.data), "cudaFree(output)");

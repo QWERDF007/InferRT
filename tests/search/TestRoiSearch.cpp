@@ -10,6 +10,7 @@
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/Status.h>
 #include <inferrt/search/RoiSearch.hpp>
+#include <inferrt/util/FileManifest.hpp>
 
 #include <atomic>
 #include <filesystem>
@@ -256,6 +257,14 @@ TEST(RoiSearchTest, SharedLibraryCrossImageBatchAndNoRepeatedInference)
     EXPECT_EQ(library.featureWorkStats().decoded_images, built.decoded_images + 1);
     EXPECT_EQ(library.featureWorkStats().forward_batches, built.forward_batches + 1);
 
+    config.preprocess_backend = irt::PreprocessBackend::CUDA;
+    irt::search::RoiSearch gpu_query(config);
+    gpu_query.load(weights, root / "shared.faiss");
+    const auto device_hits = gpu_query.search(polygon, 2);
+    ASSERT_EQ(device_hits.size(), hits.size());
+    EXPECT_EQ(device_hits.front().roi_id, hits.front().roi_id);
+    EXPECT_NEAR(device_hits.front().score, hits.front().score, 1e-3f);
+
     // Re-open in the same object with an unusable weights path. Cached-vector operations
     // must still succeed; a hidden attempt to construct a model would fail this test.
     library.load(root / "deliberately_missing.wts", root / "shared.faiss");
@@ -266,4 +275,44 @@ TEST(RoiSearchTest, SharedLibraryCrossImageBatchAndNoRepeatedInference)
     EXPECT_EQ(library.featureWorkStats().decoded_images, 0U);
 
     std::filesystem::remove_all(root);
+}
+
+TEST(RoiSearchTest, DiskIndexAndRelativeSidecarRemainQueryableAfterMove)
+{
+    const char *weights = std::getenv("ROI_DINO_WEIGHTS");
+    if (!weights)
+        GTEST_SKIP() << "Requires real DINOv3 S16 weights";
+    TempDir    temp;
+    const auto image = temp.path() / "image.png";
+    cv::Mat    pixels(128, 192, CV_8UC3);
+    cv::RNG(91).fill(pixels, cv::RNG::UNIFORM, 0, 256);
+    ASSERT_TRUE(cv::imwrite(image.string(), pixels));
+    using namespace irt::search;
+    RoiSearchConfig config;
+    config.faiss_backend = FaissBackend::CPU;
+    config.index_storage = IndexStorage::Disk;
+    config.exact_search  = false;
+    const auto dir       = temp.path() / "original";
+    fs::create_directory(dir);
+    const std::vector<RoiSearchItem> items{
+        {7, image,    {10, 10, 58, 64}},
+        {9, image, {100, 30, 160, 100}}
+    };
+    int64_t first;
+    {
+        RoiSearch built(config);
+        built.build(weights, items, dir / "roi.faiss");
+        auto hits = built.search(items.front(), 1);
+        ASSERT_EQ(hits.size(), 1u);
+        first = hits.front().roi_id;
+    }
+    auto manifest = irt::util::loadJsonManifest(dir / "roi.manifest.json");
+    EXPECT_EQ(irt::util::manifestValue(manifest, "ivf_data_file"), "roi.faiss.ivfdata");
+    const auto moved = temp.path() / "moved";
+    fs::rename(dir, moved);
+    RoiSearch reader(config);
+    reader.load(weights, moved / "roi.faiss");
+    auto hits = reader.search(items.front(), 1);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits.front().roi_id, first);
 }

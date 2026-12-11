@@ -381,7 +381,8 @@ DinoBuildReport dinoBuildItems(const std::vector<DinoImageItem> &items, const Di
             writer.addImage(canonical.record);
             const auto image_index = writer.imageIdentities().size() - 1U;
             const auto plans = planner.planGalleryViews(canonical.record.width, canonical.record.height);
-            const auto spec = dinoViewPreprocessSpec(planner.encoderEdge(), planner.patchSize());
+            auto       spec        = dinoViewPreprocessSpec(planner.encoderEdge(), planner.patchSize());
+            spec.backend           = config.runtime.preprocess_backend;
             const auto batch = std::max<size_t>(1U, backbone.maxBatchSize());
 
             for (size_t begin = 0; begin < plans.size(); begin += batch)

@@ -24,6 +24,8 @@ namespace irt::features::priv {
 struct DinoViewRaster
 {
     DinoViewPlan       plan{};
+    cv::Mat            source; ///< Shared, immutable canonical image for CUDA rendering.
+    cv::Rect           roi, content;
     std::vector<float> chw{}; ///< ``3 x edge x edge`` 归一化输入，padding 为 0。
 };
 

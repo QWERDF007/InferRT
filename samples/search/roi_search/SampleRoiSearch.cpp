@@ -41,6 +41,7 @@ constexpr const char *kDefaultFeature = "x_norm_patchtokens";
 
 struct Arguments
 {
+    irt::PreprocessBackend preprocess_backend{};
     fs::path    weights_file;
     fs::path    images_dir;
     fs::path    annotations_dir;
@@ -114,6 +115,7 @@ cxxopts::Options makeOptions(const char *program_name)
         ("rebuild-index", "Force rebuilding the index")
         ("h,help", "Show help");
     irt::samples::addTimingOptions(options, "Timed ROI query iterations");
+    irt::samples::addPreprocessOption(options);
     return options;
 }
 
@@ -129,6 +131,7 @@ Arguments parseArguments(int argc, char *argv[])
     }
 
     Arguments args;
+    args.preprocess_backend = irt::samples::preprocessBackend(result);
     args.weights_file       = result["weights-file"].as<std::string>();
     args.images_dir         = result["images-dir"].as<std::string>();
     args.annotations_dir    = result["annotations-dir"].as<std::string>();
@@ -211,10 +214,12 @@ int main(int argc, char *argv[])
         }
 
         irt::search::RoiSearchConfig config;
+        config.preprocess_backend = args.preprocess_backend;
         config.exact_search     = false;
         config.model_name       = args.model_name;
         config.feature_name     = args.feature_name;
         config.model_runtime    = irt::model::ModelRuntime::parse(args.runtime);
+        std::cout << "Config: runtime=" << config.model_runtime.toString() << ", preprocess=" << irt::preprocessBackendName(config.preprocess_backend) << '\n';
         config.model_precision  = args.precision == "fp16" ? irt::model::ModelPrecision::FP16
                                                               : irt::model::ModelPrecision::FP32;
         config.model_batch_size = static_cast<size_t>(args.model_batch_size);

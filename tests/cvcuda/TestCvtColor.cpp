@@ -117,6 +117,12 @@ TEST(CvtColorFunctionTest, U8GrayToBgra)
                              { return irt::cvcuda::cvtColor<uint8_t>(src, dst, size, code, stream); });
 }
 
+TEST(CvtColorFunctionTest, FourChannelGrayIgnoresAlpha)
+{
+    for (const int code : {cv::COLOR_BGRA2GRAY, cv::COLOR_RGBA2GRAY})
+        runCvtColorTest<uint8_t>(71, 39, 4, code, 0.0, irt::cvcuda::cvtColor<uint8_t>);
+}
+
 TEST(CvtColorFunctionTest, U8BgraToRgb)
 {
     runCvtColorTest<uint8_t>(23, 13, 4, cv::COLOR_BGRA2RGB, 0.0,
@@ -175,4 +181,16 @@ TEST(CvtColorFunctionEdgeCaseTest, RejectsUnsupportedCode)
 
     cudaFree(d_src);
     cudaFree(d_dst);
+}
+
+TEST(CvtColorStatus, MovedFromSetsLastError)
+{
+    irt::cvcuda::CvtColor<uint8_t> source;
+    auto destination = std::move(source);
+    ASSERT_NE(destination.handle(), nullptr);
+    (void)irt::GetLastError();
+    EXPECT_EQ(source(nullptr, nullptr, {1, 1}, cv::COLOR_BGR2RGB), IRT_ERROR_NOT_IMPLEMENTED);
+    char message[IRT_MAX_STATUS_MESSAGE_LENGTH]{};
+    EXPECT_EQ(irt::GetLastErrorMessage(message, sizeof(message)), IRT_ERROR_NOT_IMPLEMENTED);
+    EXPECT_NE(message[0], '\0');
 }

@@ -119,14 +119,17 @@ public:
         struct Accum {std::vector<std::vector<float>> descriptors;std::vector<double> areas;};
         std::vector<Pending> pending;
         std::vector<float> input;
-        input.reserve(maxBatchSize()*size_t(3)*w_*h_);
+        const bool           gpu = config_.preprocess_backend == PreprocessBackend::CUDA;
+        if (!gpu)
+            input.reserve(maxBatchSize() * size_t(3) * w_ * h_);
         std::map<size_t,Accum> accum;
         size_t processed=0,batch_index=0;
         auto flush=[&] {
             if(pending.empty())return;
             ++stats_.forward_batches;stats_.encoded_views+=pending.size();
-            auto tensor=image_->extractPreparedTensorBatch(input,pending.size());
-            input.clear();input.reserve(maxBatchSize()*size_t(3)*w_*h_);
+            auto tensor = gpu ? image_->extractDeviceBatch(pending.size())
+                                                : image_->extractPreparedTensorBatch(input, pending.size());
+            input.clear();
             embedding::require(tensor.dims.nbDims==3&&tensor.dims.d[0]==int64_t(pending.size())
                                &&tensor.dims.d[1]==gh_*gw_&&tensor.dims.d[2]==d_,"Runtime patch tensor shape changed");
             size_t completed=0,first=0;
@@ -152,6 +155,8 @@ public:
         for(const auto& group:groups) {
             const cv::Mat image=decodeImage(group.first); // one decoded source at a time
             ++stats_.decoded_images;
+            if (gpu)
+                image_->uploadSource(image);
             for(auto index:group.second) {
                 auto shape=shapeOf(items[index]);
                 auto views=embedding::planViews(shape,image.cols,image.rows,w_,h_,config_.patch_size,
@@ -170,7 +175,16 @@ public:
                 }
                 for(size_t j=0;j<jobs.size();++j) {
                     auto& job=jobs[j];
-                    appendRaster(image,job.view,job.mask,image_->preprocessSpec(),config_.background_keep,input);
+                    if (gpu)
+                    {
+                        const auto &v = job.view;
+                        image_->renderDeviceView({v.x, v.y, v.width, v.height},
+                                                 {v.left, v.top, v.resized_width, v.resized_height}, job.mask,
+                                                 config_.background_keep, pending.size());
+                    }
+                    else
+                        appendRaster(image, job.view, job.mask, image_->preprocessSpec(), config_.background_keep,
+                                     input);
                     pending.push_back({index,j+1==jobs.size(),job.area,std::move(job.weights)});
                     if(pending.size()==maxBatchSize())flush();
                 }

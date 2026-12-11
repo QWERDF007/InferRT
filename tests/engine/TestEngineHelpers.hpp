@@ -28,7 +28,7 @@ struct TensorRtDeleter
     }
 };
 
-inline std::filesystem::path buildIdentityEngine(const bool two_inputs = false)
+inline std::filesystem::path buildIdentityEngine(const bool two_inputs = false, int max_batch = 4)
 {
     TensorRtLogger                                       logger;
     std::unique_ptr<nvinfer1::IBuilder, TensorRtDeleter> builder(nvinfer1::createInferBuilder(logger));
@@ -88,7 +88,7 @@ inline std::filesystem::path buildIdentityEngine(const bool two_inputs = false)
     {
         if (!profile->setDimensions(name, nvinfer1::OptProfileSelector::kMIN, nvinfer1::Dims4{1, 3, 2, 2})
             || !profile->setDimensions(name, nvinfer1::OptProfileSelector::kOPT, nvinfer1::Dims4{2, 3, 2, 2})
-            || !profile->setDimensions(name, nvinfer1::OptProfileSelector::kMAX, nvinfer1::Dims4{4, 3, 2, 2}))
+            || !profile->setDimensions(name, nvinfer1::OptProfileSelector::kMAX, nvinfer1::Dims4{max_batch, 3, 2, 2}))
         {
             throw std::runtime_error("Failed to configure TensorRT optimization profile");
         }

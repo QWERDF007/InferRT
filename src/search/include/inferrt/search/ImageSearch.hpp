@@ -235,7 +235,7 @@ public:
                      ImageSearchBuildProgressCallback progress_callback = {});
 
     /**
-     * @brief 加载已有图像检索索引。
+     * @brief 仅加载已有图像索引；校验权重文件与特征配置，不扫描图库或自动重建。编码器延迟至首次图像查询时创建。
      *
      * @param weights_file 模型 `.wts` 权重文件路径。
      * @param index_file 已存在的 Faiss 索引文件路径；加载时不可为空。

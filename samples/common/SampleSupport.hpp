@@ -2,6 +2,7 @@
 
 #include <cxxopts.hpp>
 #include <inferrt/core/Exception.hpp>
+#include <inferrt/core/PreprocessSpec.hpp>
 #include <inferrt/util/File.hpp>
 #include <inferrt/util/String.hpp>
 #include <inferrt/util/Timing.hpp>
@@ -17,6 +18,27 @@ namespace irt::samples {
 struct HelpRequested
 {
 };
+
+inline void addPreprocessOption(cxxopts::Options &options)
+{
+    options.add_options()("preprocess-backend", "Image preprocessing backend: cpu or cuda (gpu alias)",
+                          cxxopts::value<std::string>());
+}
+
+inline PreprocessBackend preprocessBackend(const cxxopts::ParseResult &args,
+                                           PreprocessBackend           fallback = PreprocessBackend::CPU)
+{
+    return args.count("preprocess-backend") ? parsePreprocessBackend(args["preprocess-backend"].as<std::string>())
+                                            : fallback;
+}
+
+inline std::string resolvePreprocessMode(const cxxopts::ParseResult &args, bool allow_both)
+{
+    auto name = args[args.count("preprocess-backend") ? "preprocess-backend" : "preprocess"].as<std::string>();
+    if (allow_both && irt::util::toLower(name) == "both")
+        return "both";
+    return parsePreprocessBackend(name) == PreprocessBackend::CUDA ? "cuda" : "cpu";
+}
 
 struct TimingOptions
 {
@@ -55,7 +77,7 @@ inline std::vector<std::filesystem::path> parsePathList(std::string_view value)
 }
 
 inline std::filesystem::path resolvePath(const std::filesystem::path &project_root,
-                                          const std::filesystem::path &configured_path)
+                                         const std::filesystem::path &configured_path)
 {
     return configured_path.is_absolute() ? configured_path : project_root / configured_path;
 }

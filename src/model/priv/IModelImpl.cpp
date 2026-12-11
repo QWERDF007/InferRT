@@ -340,7 +340,7 @@ bool engineManifestMatches(const IModelImpl &impl, const std::string &source_fil
     return irt::util::manifestMatches(manifest, entries);
 }
 
-irt::util::ManifestEntries portableManifest(const IModelImpl &impl, const std::string &source)
+std::string weightsChecksum(const std::string &source)
 {
     std::ifstream in(std::filesystem::u8path(source), std::ios::binary);
     if (!in)
@@ -355,11 +355,28 @@ irt::util::ManifestEntries portableManifest(const IModelImpl &impl, const std::s
         }
     if (!in.eof())
         throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Cannot read weights: %s", source.c_str());
-    const auto &c = impl.modelConfig();
+    return std::to_string(hash);
+}
+
+irt::util::ManifestEntries portableManifest(const IModelImpl &impl, const std::string &source,
+                                            const irt::util::ManifestMap &stored = {})
+{
+    const auto  path   = std::filesystem::u8path(source);
+    const auto stamp = irt::util::readFileStamp(path);
+    const auto size = std::to_string(stamp.size);
+    const auto mtime = std::to_string(stamp.modified.time_since_epoch().count());
+    const auto  cached = irt::util::manifestValue(stored, "weights_fnv1a64");
+    const auto  hash   = !cached.empty() && irt::util::manifestValueEquals(stored, "weights_size", size)
+                           && irt::util::manifestValueEquals(stored, "weights_mtime", mtime)
+                           ? cached
+                           : weightsChecksum(source);
+    const auto &c      = impl.modelConfig();
     return {
         {           "kind",                           "inferrt_onnx"},
         {         "schema", "1/opset17/" + impl.engineCacheVersion()},
-        {"weights_fnv1a64",                     std::to_string(hash)},
+        {"weights_fnv1a64",                                     hash},
+        {   "weights_size",                                     size},
+        {  "weights_mtime",                                    mtime},
         {          "model",                              impl.name()},
         {    "num_classes",           std::to_string(c.numClasses())},
         {   "input_shapes",        inputShapesValue(c.inputShapes())},
@@ -1074,15 +1091,21 @@ void IModelImpl::buildOrLoad(const std::string &weights_file)
             throw Exception(Status::ERROR_NOT_IMPLEMENTED, "No portable graph for %s", name().c_str());
         auto file = std::filesystem::u8path(weights_file);
         file.replace_extension(".onnx");
-        auto manifest = portableManifest(*this, weights_file);
         auto cache    = file.parent_path() / ".ov_cache";
         auto stored   = irt::util::loadJsonManifest(portableSidecar(file));
+        auto manifest = portableManifest(*this, weights_file, stored);
         if (std::filesystem::exists(file))
         {
             if (!irt::util::manifestValueEquals(stored, "kind", "inferrt_onnx"))
                 throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Unowned ONNX already exists: %s",
                                      file.string().c_str());
-            if (irt::util::manifestMatches(stored, manifest))
+            auto compatible = std::all_of(manifest.begin(), manifest.end(),
+                                          [&](const auto &field)
+                                          {
+                                              return field.first == "weights_size" || field.first == "weights_mtime"
+                                                  || irt::util::manifestValueEquals(stored, field.first, field.second);
+                                          });
+            if (compatible)
             {
                 std::ifstream f(file, std::ios::binary | std::ios::ate);
                 const auto    size = f.tellg();
@@ -1094,6 +1117,7 @@ void IModelImpl::buildOrLoad(const std::string &weights_file)
                 if (!f)
                     throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Incomplete cached ONNX");
                 loadPortable(program, cache);
+                if (!irt::util::manifestMatches(stored, manifest)) irt::util::writeJsonManifest(portableSidecar(file), manifest);
                 onnx_program_  = std::move(program);
                 onnx_manifest_ = std::move(manifest);
                 return;

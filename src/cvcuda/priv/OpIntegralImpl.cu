@@ -4,38 +4,35 @@
 #include <inferrt/core/Tensor.hpp>
 #include <inferrt/util/CudaCheckError.hpp>
 
+#include <cub/block/block_scan.cuh>
+
 #include <cstdint>
+#include <type_traits>
 
 namespace irt::cvcuda::priv {
 
+// One CTA scans each row/channel, carrying the last prefix between tiles.
 template<typename T, typename CT, int CH>
-__global__ void integral_row_prefix_kernel(const T *src, CT *dst, const int2 ssize, const int sstride,
-                                           const int dst_w)
+__global__ void scanRow(const T *src, CT *dst, int width, int stride, int dst_w)
 {
-    const int y = blockIdx.x * blockDim.x + threadIdx.x;
-    if (y >= ssize.y)
+    using Acc  = std::conditional_t<std::is_floating_point_v<T>, double, uint32_t>;
+    using Scan = cub::BlockScan<Acc, 256>;
+    __shared__ typename Scan::TempStorage temp;
+    const unsigned                        y = blockIdx.x, ch = blockIdx.y, lane = threadIdx.x;
+    src += size_t(y) * stride + ch;
+    dst += (size_t(y) + 1) * dst_w * CH + ch;
+    if (lane == 0)
+        dst[0] = 0;
+    Acc carry = 0;
+    for (unsigned base = 0; base < unsigned(width); base += 256)
     {
-        return;
-    }
-
-    CT *out_row = dst + (static_cast<size_t>(y) + 1U) * static_cast<size_t>(dst_w) * static_cast<size_t>(CH);
-    const T *in_row = src + static_cast<size_t>(y) * static_cast<size_t>(sstride);
-
-#pragma unroll
-    for (int ch = 0; ch < CH; ++ch)
-    {
-        out_row[ch] = 0;
-    }
-
-    for (int x = 0; x < ssize.x; ++x)
-    {
-#pragma unroll
-        for (int ch = 0; ch < CH; ++ch)
-        {
-            out_row[(static_cast<size_t>(x) + 1U) * static_cast<size_t>(CH) + static_cast<size_t>(ch)]
-                = out_row[static_cast<size_t>(x) * static_cast<size_t>(CH) + static_cast<size_t>(ch)]
-                + static_cast<CT>(in_row[static_cast<size_t>(x) * static_cast<size_t>(CH) + static_cast<size_t>(ch)]);
-        }
+        unsigned x     = base + lane;
+        Acc      value = x < unsigned(width) ? src[size_t(x) * CH] : 0, prefix, total;
+        Scan(temp).InclusiveSum(value, prefix, total);
+        if (x < unsigned(width))
+            dst[(size_t(x) + 1) * CH] = static_cast<CT>(carry + prefix);
+        carry += total;
+        __syncthreads();
     }
 }
 
@@ -51,13 +48,13 @@ __global__ void integral_col_prefix_kernel(CT *dst, const int2 ssize, const int 
 #pragma unroll
     for (int ch = 0; ch < CH; ++ch)
     {
-        CT sum = 0;
+        std::conditional_t<std::is_floating_point_v<CT>, double, CT> sum = 0;
         for (int y = 0; y <= ssize.y; ++y)
         {
             const size_t idx = (static_cast<size_t>(y) * static_cast<size_t>(dst_w) + static_cast<size_t>(x))
                              * static_cast<size_t>(CH) + static_cast<size_t>(ch);
             sum += dst[idx];
-            dst[idx] = sum;
+            dst[idx] = static_cast<CT>(sum);
         }
     }
 }
@@ -66,9 +63,7 @@ template<typename T, typename CT, int CH>
 void launch_integral_kernels(const T *d_src, CT *d_dst, const int2 &ssize, const int sstride, const int dst_w,
                              const int block_size, cudaStream_t stream)
 {
-    const int row_grid_size = (ssize.y + block_size - 1) / block_size;
-    integral_row_prefix_kernel<T, CT, CH><<<row_grid_size, block_size, 0, stream>>>(d_src, d_dst, ssize, sstride,
-                                                                                   dst_w);
+    scanRow<T, CT, CH><<<dim3(ssize.y, CH), 256, 0, stream>>>(d_src, d_dst, ssize.x, sstride, dst_w);
     IRT_CHECK_THROW(cudaPeekAtLastError(), "Integral row-prefix kernel launch failed: ch=%d src=%dx%d", CH, ssize.x,
                     ssize.y);
 

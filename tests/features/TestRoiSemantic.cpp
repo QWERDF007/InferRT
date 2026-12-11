@@ -252,7 +252,8 @@ TEST(RoiSemanticTest, RealBackbonePolygonBatchOrderAndClustering)
 
     {
         RoiFeatureConfig fc;
-        fc.model_batch_size = 4;
+        fc.model_batch_size = 8;
+        fc.background_keep  = 0.25f;
         RoiFeatureEncoder encoder(fc, weights);
         const auto one = encoder.extract(polygon);
         const auto before_batch = encoder.workStats();
@@ -262,7 +263,30 @@ TEST(RoiSemanticTest, RealBackbonePolygonBatchOrderAndClustering)
         ASSERT_EQ(one.size(), static_cast<size_t>(encoder.featureDim()));
         ASSERT_EQ(one.size(), 384U);
         ASSERT_EQ(batch.size(), one.size() * 3);
+        fc.preprocess_backend = irt::PreprocessBackend::CUDA;
+        RoiFeatureEncoder cuda_encoder(fc, weights);
+        const auto        device_batch = cuda_encoder.extractAll({other, rectangle, polygon});
+        ASSERT_EQ(device_batch.size(), batch.size());
+        EXPECT_EQ(cuda_encoder.workStats().decoded_images, 1U);
+        for (size_t i = 0; i < batch.size(); ++i)
+            EXPECT_NEAR(device_batch[i], batch[i], 5e-4f) << "descriptor element " << i;
 
+        std::vector<RoiFeatureItem> masked;
+        for (int i = 0; i < 16; ++i)
+        {
+            auto item    = polygon;
+            item.roi_id  = i + 10;
+            item.polygon = {
+                {30.f + i,       23},
+                {     105, 35.f + i},
+                {68.f + i,      105}
+            };
+            masked.push_back(item);
+        }
+        const auto cpu_masks = encoder.extractAll(masked), gpu_masks = cuda_encoder.extractAll(masked);
+        ASSERT_EQ(cpu_masks.size(), 16 * one.size());
+        ASSERT_EQ(cpu_masks.size(), gpu_masks.size());
+        for (size_t i = 0; i < cpu_masks.size(); ++i) EXPECT_NEAR(cpu_masks[i], gpu_masks[i], 5e-4f);
         for (size_t c = 0; c < one.size(); ++c)
         {
             EXPECT_NEAR(one[c], batch[one.size() + c], 3e-4);     // same rectangle represented as polygon

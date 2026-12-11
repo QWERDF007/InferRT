@@ -1,3 +1,4 @@
+#include <inferrt/vision/CpuImagePreprocessor.hpp>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/model/Utils.hpp>
 #include <opencv2/imgproc.hpp>
@@ -10,90 +11,6 @@
 
 
 namespace irt::model {
-namespace {
-
-int cvInterpolation(const irt::Interpolation interpolation)
-{
-    switch (interpolation)
-    {
-    case irt::Interpolation::Nearest:
-        return cv::INTER_NEAREST;
-    case irt::Interpolation::Linear:
-        return cv::INTER_LINEAR;
-    case irt::Interpolation::Cubic:
-        return cv::INTER_CUBIC;
-    case irt::Interpolation::Area:
-        return cv::INTER_AREA;
-    }
-    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported preprocessing interpolation");
-}
-
-int colorConversionCode(const irt::ColorFormat source, const irt::ColorFormat destination)
-{
-    if (source == destination)
-    {
-        return -1;
-    }
-    using irt::ColorFormat;
-    switch (source)
-    {
-    case ColorFormat::BGR:
-        switch (destination)
-        {
-        case ColorFormat::RGB:  return cv::COLOR_BGR2RGB;
-        case ColorFormat::GRAY: return cv::COLOR_BGR2GRAY;
-        case ColorFormat::BGRA: return cv::COLOR_BGR2BGRA;
-        case ColorFormat::RGBA: return cv::COLOR_BGR2RGBA;
-        default:                break;
-        }
-        break;
-    case ColorFormat::RGB:
-        switch (destination)
-        {
-        case ColorFormat::BGR:  return cv::COLOR_RGB2BGR;
-        case ColorFormat::GRAY: return cv::COLOR_RGB2GRAY;
-        case ColorFormat::BGRA: return cv::COLOR_RGB2BGRA;
-        case ColorFormat::RGBA: return cv::COLOR_RGB2RGBA;
-        default:                break;
-        }
-        break;
-    case ColorFormat::GRAY:
-        switch (destination)
-        {
-        case ColorFormat::BGR:  return cv::COLOR_GRAY2BGR;
-        case ColorFormat::RGB:  return cv::COLOR_GRAY2RGB;
-        case ColorFormat::BGRA: return cv::COLOR_GRAY2BGRA;
-        case ColorFormat::RGBA: return cv::COLOR_GRAY2RGBA;
-        default:                break;
-        }
-        break;
-    case ColorFormat::BGRA:
-        switch (destination)
-        {
-        case ColorFormat::BGR:  return cv::COLOR_BGRA2BGR;
-        case ColorFormat::RGB:  return cv::COLOR_BGRA2RGB;
-        case ColorFormat::GRAY: return cv::COLOR_BGRA2GRAY;
-        case ColorFormat::RGBA: return cv::COLOR_BGRA2RGBA;
-        default:                break;
-        }
-        break;
-    case ColorFormat::RGBA:
-        switch (destination)
-        {
-        case ColorFormat::BGR:  return cv::COLOR_RGBA2BGR;
-        case ColorFormat::RGB:  return cv::COLOR_RGBA2RGB;
-        case ColorFormat::GRAY: return cv::COLOR_RGBA2GRAY;
-        case ColorFormat::BGRA: return cv::COLOR_RGBA2BGRA;
-        default:                break;
-        }
-        break;
-    }
-    throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                         "Unsupported preprocessing color conversion (%d -> %d)", static_cast<int>(source),
-                         static_cast<int>(destination));
-}
-
-} // namespace
 
 size_t elementCount(const irt::Shape &shape)
 {
@@ -201,7 +118,7 @@ ImageNetUtil::PreprocessResult ImageNetUtil::preprocessWithGeometry(const cv::Ma
     }
 
     cv::Mat converted;
-    const int conversion = colorConversionCode(spec.src_color, spec.dst_color);
+    const int conversion = vision::preprocessColorConversion(spec.src_color, spec.dst_color);
     if (conversion < 0)
     {
         converted = image;
@@ -217,7 +134,7 @@ ImageNetUtil::PreprocessResult ImageNetUtil::preprocessWithGeometry(const cv::Ma
     cv::Mat resized;
     cv::Rect content_rect;
     const cv::Size target(spec.input_width, spec.input_height);
-    const int      interpolation = cvInterpolation(spec.interpolation);
+    const int      interpolation = vision::preprocessInterpolation(spec.interpolation);
     switch (spec.padding_mode)
     {
     case irt::PaddingMode::DirectResize:

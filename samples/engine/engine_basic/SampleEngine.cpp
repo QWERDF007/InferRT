@@ -1,3 +1,4 @@
+#include "../../common/SampleSupport.hpp"
 #include <cuda_runtime_api.h>
 #include <cxxopts.hpp>
 #include <inferrt/engine/EngineConfig.hpp>
@@ -144,13 +145,14 @@ int main(int argc, char **argv)
 {
     cxxopts::Options options("inferrt_sample_engine", "Compare direct IModel and asynchronous engine execution");
     options.add_options()("example", "resnet18 | yolov8n | dinov2_vits14",
-                          cxxopts::value<std::string>()->default_value("resnet18"))(
-        "engine", "TensorRT engine file", cxxopts::value<std::string>())("image", "Input image",
-                                                                             cxxopts::value<std::string>())(
-        "device", "CUDA device id", cxxopts::value<int>()->default_value("0"))(
+                          cxxopts::value<std::string>()->default_value("resnet18"))("engine", "TensorRT engine file",
+                                                                                    cxxopts::value<std::string>())(
+        "image", "Input image", cxxopts::value<std::string>())("device", "CUDA device id",
+                                                               cxxopts::value<int>()->default_value("0"))(
+        "preprocess-backend", "Image preprocessing backend (cpu, cuda)", cxxopts::value<std::string>())(
         "preprocess", "Engine preprocessing backend: cpu or cuda",
         cxxopts::value<std::string>()->default_value("cuda"))("mode", "model | engine | compare",
-                                                               cxxopts::value<std::string>()->default_value("compare"))(
+                                                              cxxopts::value<std::string>()->default_value("compare"))(
         "feature", "Optional feature output name to report", cxxopts::value<std::string>()->default_value(""))(
         "input-size", "Optional square input size override (e.g. 1024 for yolov8n@1024)",
         cxxopts::value<int>()->default_value("0"))("batch-min", "Optional dynamic batch profile minimum",
@@ -189,11 +191,7 @@ int main(int argc, char **argv)
 
         const auto mode         = args["mode"].as<std::string>();
         const auto feature_name = args["feature"].as<std::string>();
-        const auto preprocess_backend = args["preprocess"].as<std::string>();
-        if (preprocess_backend != "cpu" && preprocess_backend != "cuda")
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "--preprocess must be cpu or cuda");
-        }
+        const auto preprocess_backend = irt::samples::resolvePreprocessMode(args, false);
         const auto config = irt::sample::engine::makeConfig(args["example"].as<std::string>(),
                                                               args["engine"].as<std::string>(),
                                                               args["device"].as<int>(),

@@ -231,7 +231,7 @@ void SlotExecutor::returnSlot(Slot &slot)
 
 void SlotExecutor::synchronizeSlot(Slot &slot) const noexcept
 {
-    if (slot.execution_domain == ExecutionDomain::Host)
+    if (!slot.uses_cuda)
     {
         return;
     }
@@ -368,6 +368,22 @@ void SlotExecutor::hostWorkerLoop(Slot &slot)
 
         try
         {
+            if (slot.uses_cuda)
+            {
+                model::setCudaDevice(slot.device_id);
+                auto tensors = slot.device_tensors;
+                tensors.insert(batch->input_ticket->tensors.begin(), batch->input_ticket->tensors.end());
+                ResultMap ignored;
+                for (auto stage : {PipelineStage::H2D, PipelineStage::CUDA_PREPROCESS, PipelineStage::MODEL_INPUT_D2H})
+                    executePipelineStage(slot, pipeline_.nodes(), stage, *batch, slot.device_id,
+                                         slot.compute_stream, tensors, ignored);
+                model::checkCuda(cudaEventRecord(slot.d2h_done, slot.compute_stream), "Record prepared input download");
+                model::checkCuda(cudaEventSynchronize(slot.d2h_done), "Wait for host model input");
+                for (const auto &node : pipeline_.nodes())
+                    if (node.contract.stage == PipelineStage::MODEL_INPUT_D2H)
+                        for (const auto &name : node.config.outputs)
+                            batch->d2h_bytes += size_t(batch->actual_batch) * tensors.at(name).bytes_per_request;
+            }
             executeHostBatch(slot, batch, pipeline_);
             ticket_pool_.releaseInput(batch->input_ticket);
             batch->input_ticket = nullptr;
@@ -388,6 +404,7 @@ void SlotExecutor::hostWorkerLoop(Slot &slot)
         catch (...)
         {
             const auto error = std::current_exception();
+            synchronizeSlot(slot);
             record_fault_(FaultStage::GpuDispatch, slot.device_id,
                           batch->requests.empty() ? nullptr : batch->requests.front(), error, state_reader_());
             {

@@ -2,10 +2,11 @@
 
 namespace irt::features::patch {
 // Coordinates entering this function are pixel centres in the destination edge coordinate system.
-__device__ bool sample(const Meta &m, const uint8_t *mask, float x, float y, int w, int h, float &sx, float &sy)
+__host__ __device__ bool sample(const Meta &m, const uint8_t *mask, float x, float y, int w, int h, float &sx,
+                                float &sy)
 {
-    sx = m.m[0] * x + m.m[1] * y + m.m[2];
-    sy = m.m[3] * x + m.m[4] * y + m.m[5];
+    sx = fmaf(m.m[1], y, fmaf(m.m[0], x, m.m[2]));
+    sy = fmaf(m.m[3], x, fmaf(m.m[4], y, m.m[5]));
     if (x < m.x0 || x >= m.x1 || y < m.y0 || y >= m.y1 || sx < 0 || sx >= w || sy < 0 || sy >= h)
         return false;
     if (m.offset < 0)
@@ -14,29 +15,18 @@ __device__ bool sample(const Meta &m, const uint8_t *mask, float x, float y, int
     return unsigned(ix) < unsigned(m.maskW) && unsigned(iy) < unsigned(m.maskH) && mask[m.offset + iy * m.maskW + ix];
 }
 
-__global__ void crop(const uint8_t *src, int w, int h, int step, int ch, const Meta *metas, const uint8_t *masks,
-                     int dw, int dh, float *out)
+__host__ __device__ float patchCoverage(const Meta &meta, const uint8_t *masks, int w, int h, int dw, int dh, int grid,
+                                        int i)
 {
-    int i = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y, n = dw * dh;
-    if (i >= n)
-        return;
-    float x, y;
-    bool  ok = sample(metas[b], masks, i % dw + .5f, i / dw + .5f, w, h, x, y);
-    for (int c = 0; c < 3; ++c)
-    {
-        float val = 0;
-        if (ok)
+    int hits = 0;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x)
         {
-            int x0 = int(x), y0 = int(y), x1 = min(x0 + 1, w - 1), y1 = min(y0 + 1, h - 1), k = ch == 1 ? 0 : 2 - c;
-            const auto *a  = src + size_t(y0) * step + k;
-            const auto *d  = src + size_t(y1) * step + k;
-            float       fx = x - x0, fy = y - y0;
-            float       v
-                = (1 - fy) * ((1 - fx) * a[x0 * ch] + fx * a[x1 * ch]) + fy * ((1 - fx) * d[x0 * ch] + fx * d[x1 * ch]);
-            val = (v / 255.f - (c == 0 ? .485f : c == 1 ? .456f : .406f)) / (c == 0 ? .229f : c == 1 ? .224f : .225f);
+            float sx, sy;
+            hits += sample(meta, masks, (i % grid + (x + .5f) / 4) * dw / grid, (i / grid + (y + .5f) / 4) * dh / grid,
+                           w, h, sx, sy);
         }
-        out[(b * 3 + c) * n + i] = val;
-    }
+    return hits / 16.f;
 }
 
 __global__ void coverage(const Meta *metas, const uint8_t *masks, int w, int h, int dw, int dh, int grid, float *out)
@@ -44,15 +34,7 @@ __global__ void coverage(const Meta *metas, const uint8_t *masks, int w, int h, 
     int i = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
     if (i >= grid * grid)
         return;
-    int hits = 0;
-    for (int y = 0; y < 4; ++y)
-        for (int x = 0; x < 4; ++x)
-        {
-            float sx, sy;
-            hits += sample(metas[b], masks, (i % grid + (x + .5f) / 4) * dw / grid,
-                           (i / grid + (y + .5f) / 4) * dh / grid, w, h, sx, sy);
-        }
-    out[b * grid * grid + i] = hits / 16.f;
+    out[b * grid * grid + i] = patchCoverage(metas[b], masks, w, h, dw, dh, grid, i);
 }
 } // namespace irt::features::patch
 
@@ -60,6 +42,68 @@ __global__ void coverage(const Meta *metas, const uint8_t *masks, int w, int h, 
 #include <cuda_fp8.h>
 
 namespace irt::features::patch {
+template<int Kind, bool Packed>
+__host__ __device__ void writePixel(const uint8_t *src, int w, int h, size_t step, int ch, int b, int x, int y, int dw,
+                                    int dh, float sx, float sy, bool ok, void *out, const uint8_t *lut)
+{
+    int            a = ok ? int(sx) : 0, c = ok ? int(sy) : 0;
+    const uint8_t *r = src + size_t(c) * step, *r1 = src + size_t(min(c + 1, h - 1)) * step;
+    float          fx = sx - a, fy = sy - c;
+#ifdef __CUDA_ARCH__
+#    pragma unroll
+#endif
+    for (int i = 0; i < 3; i++)
+    {
+        float   v    = 0;
+        uint8_t code = 0;
+        if (ok)
+        {
+            int   z = ch == 1 ? 0 : 2 - i, l = a * ch + z, hx = min(a + 1, w - 1) * ch + z;
+            float top = fmaf(fx, float(int(r[hx]) - r[l]), float(r[l])),
+                  bot = fmaf(fx, float(int(r1[hx]) - r1[l]), float(r1[l]));
+            if constexpr (Kind == 3)
+                code = lut[i * 256 + max(0, min(255, int(nearbyintf(fmaf(fy, bot - top, top)))))];
+            float iv = i == 0 ? 1.f / .229f : i == 1 ? 1.f / .224f : 1.f / .225f;
+            v        = fmaf(fmaf(fy, bot - top, top), iv / 255.f, -(i == 0 ? .485f : i == 1 ? .456f : .406f) * iv);
+        }
+        size_t j = Packed ? ((size_t(b) * ((dh + 15) / 16) + y / 16) * ((dw + 15) / 16) + x / 16) * 768 + i * 256
+                                + (y % 16) * 16 + x % 16
+                          : ((size_t(b) * 3 + i) * dh + y) * dw + x;
+        if (Kind == 3)
+            static_cast<uint8_t *>(out)[j] = code;
+        else if constexpr (Kind == 0)
+            static_cast<float *>(out)[j] = v;
+        else if constexpr (Kind == 1)
+            static_cast<__half *>(out)[j] = __float2half(v);
+        else
+            static_cast<__nv_fp8_e4m3 *>(out)[j] = __nv_fp8_e4m3(v * 128);
+    }
+}
+
+void cropHost(const uint8_t *src, int w, int h, size_t step, int ch, const Meta *metas, const uint8_t *mask, int n,
+              int dw, int dh, void *out, int kind, bool packed, int grid, float *weights)
+{
+    for (int b = 0; b < n; ++b)
+    {
+        for (int y = 0; y < dh; ++y)
+            for (int x = 0; x < dw; ++x)
+            {
+                float      sx, sy;
+                const bool ok = sample(metas[b], mask, x + .5f, y + .5f, w, h, sx, sy);
+                if (packed && kind == 2)
+                    writePixel<2, true>(src, w, h, step, ch, b, x, y, dw, dh, sx, sy, ok, out, nullptr);
+                else if (packed)
+                    writePixel<1, true>(src, w, h, step, ch, b, x, y, dw, dh, sx, sy, ok, out, nullptr);
+                else if (kind == 1)
+                    writePixel<1, false>(src, w, h, step, ch, b, x, y, dw, dh, sx, sy, ok, out, nullptr);
+                else
+                    writePixel<0, false>(src, w, h, step, ch, b, x, y, dw, dh, sx, sy, ok, out, nullptr);
+            }
+        for (int i = 0; i < grid * grid; ++i)
+            weights[b * grid * grid + i] = patchCoverage(metas[b], mask, w, h, dw, dh, grid, i);
+    }
+}
+
 // Axis-aligned rectangles share 16 x and 16 y coordinates. Other shapes use the same output contract.
 template<int Kind, bool Packed>
 __global__ void tileCrop(const uint8_t *src, int w, int h, int step, int ch, const Meta *meta, const uint8_t *masks,
@@ -91,34 +135,7 @@ __global__ void tileCrop(const uint8_t *src, int w, int h, int step, int ch, con
     }
     else
         ok = sample(m, masks, x + .5f, y + .5f, w, h, sx, sy);
-    int            a = ok ? int(sx) : 0, c = ok ? int(sy) : 0;
-    const uint8_t *r = src + size_t(c) * step, *r1 = src + size_t(min(c + 1, h - 1)) * step;
-    float          fx = sx - a, fy = sy - c;
-#pragma unroll
-    for (int i = 0; i < 3; i++)
-    {
-        float   v    = 0;
-        uint8_t code = 0;
-        if (ok)
-        {
-            int   z = ch == 1 ? 0 : 2 - i, l = a * ch + z, hx = min(a + 1, w - 1) * ch + z;
-            float top = r[l] + fx * (int(r[hx]) - r[l]), bot = r1[l] + fx * (int(r1[hx]) - r1[l]);
-            if (Kind == 3)
-                code = lut[i * 256 + max(0, min(255, __float2int_rn(top + fy * (bot - top))))];
-            float iv = i == 0 ? 1.f / .229f : i == 1 ? 1.f / .224f : 1.f / .225f;
-            v        = (top + fy * (bot - top)) * (iv / 255.f) - (i == 0 ? .485f : i == 1 ? .456f : .406f) * iv;
-        }
-        size_t j = Packed ? ((size_t(b) * gridDim.y + blockIdx.y) * gridDim.x + blockIdx.x) * 768 + i * 256 + t
-                          : ((size_t(b) * 3 + i) * dh + y) * dw + x;
-        if (Kind == 3)
-            static_cast<uint8_t *>(out)[j] = code;
-        else if (Kind == 0)
-            static_cast<float *>(out)[j] = v;
-        else if (Kind == 1)
-            static_cast<__half *>(out)[j] = __float2half(v);
-        else
-            static_cast<__nv_fp8_e4m3 *>(out)[j] = __nv_fp8_e4m3(v * 128);
-    }
+    writePixel<Kind, Packed>(src, w, h, step, ch, b, x, y, dw, dh, sx, sy, ok, out, lut);
 }
 
 void cropDirect(const uint8_t *src, int w, int h, int step, int ch, const Meta *m, const uint8_t *mask, int n, int dw,
@@ -152,27 +169,4 @@ void cropDirect(const uint8_t *src, int w, int h, int step, int ch, const Meta *
     if (weights)
         coverage<<<dim3((grid * grid + 255) / 256, n), 256, 0, s>>>(m, mask, w, h, dw, dh, grid, weights);
 }
-} // namespace irt::features::patch
-
-#include <cuda_fp16.h>
-
-namespace irt::features::patch {
-__global__ void castHalf(__half *h, float *f, size_t n, bool toHalf)
-{
-    size_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n)
-    {
-        if (toHalf)
-            h[i] = __float2half(f[i]);
-        else
-            f[i] = __half2float(h[i]);
-    }
-}
-
-cudaError_t convertHalf(void *h, float *f, size_t n, bool toHalf, cudaStream_t s)
-{
-    castHalf<<<unsigned((n + 255) / 256), 256, 0, s>>>(static_cast<__half *>(h), f, n, toHalf);
-    return cudaGetLastError();
-}
-
 } // namespace irt::features::patch

@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 #include <inferrt/core/Status.h>
 #include <inferrt/cvcuda/Export.h>
+#include <inferrt/cvcuda/ImagePreprocess.hpp>
 #include <opencv2/core.hpp>
 
 #include <cstdint>
@@ -34,5 +35,10 @@ namespace irt::cvcuda {
 [[nodiscard]] INFERRT_CVCUDA_API IRTStatus normalize(const uint8_t *d_src, float *d_dst, cv::Size size,
                                                       int channels, const float *mean, const float *stddev,
                                                       float scale, cudaStream_t stream = nullptr);
+
+/** Normalize a pitched source into planar F32, optionally swapping red and blue. */
+[[nodiscard]] INFERRT_CVCUDA_API IRTStatus normalize(DeviceImageView src, int channels, float *dst, const float *mean,
+                                                     const float *stddev, float scale, bool swap_rb,
+                                                     cudaStream_t stream = nullptr);
 
 } // namespace irt::cvcuda

@@ -14,6 +14,7 @@
 #include <inferrt/engine/EngineConfig.hpp>
 #include <inferrt/engine/Pipeline.hpp>
 #include <inferrt/model/Utils.hpp>
+#include <inferrt/vision/CpuImagePreprocessor.hpp>
 
 #include <opencv2/core.hpp>
 
@@ -41,8 +42,12 @@ inline bool usesLetterbox(const std::string_view model_name)
 inline std::vector<float> preprocessForDirect(const irt::engine::EngineConfig &config, const cv::Mat &image)
 {
     const auto spec = config.preprocessSpec();
-    spec.validate();
-    return irt::model::ImageNetUtil::imageToTensorCHW(irt::model::ImageNetUtil::preprocess(image, spec));
+    irt::vision::CpuImagePreprocessor writer(spec);
+    std::vector<float>                tensor(
+        irt::checkedSizeMul(irt::checkedSizeMul(size_t(spec.input_width), size_t(spec.input_height), "Input pixels"),
+                                           size_t(spec.input_channels), "Input elements"));
+    writer.write(image, tensor.data(), tensor.size());
+    return tensor;
 }
 
 inline irt::engine::EngineConfig makeConfig(const std::string_view example, std::filesystem::path engine_file,

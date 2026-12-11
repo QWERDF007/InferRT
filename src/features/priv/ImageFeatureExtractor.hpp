@@ -1,5 +1,8 @@
 #pragma once
 
+#include <inferrt/model/ImagePreprocessor.hpp>
+#include <opencv2/core.hpp>
+
 /**
  * @file ImageFeatureExtractor.hpp
  * @brief 图像级检索与 ROI 检索共用的模型特征抽取器。
@@ -132,6 +135,9 @@ public:
 
     // NCHW float data already normalized, resized and padded by the caller.
     // This path always uploads host data, even if image-path preprocessing uses GPU.
+    void uploadSource(const cv::Mat &image);
+    void renderDeviceView(cv::Rect roi, cv::Rect content, const std::vector<float> &mask, float keep, size_t index);
+    FeatureTensorBatch extractDeviceBatch(size_t count);
     FeatureTensorBatch extractPreparedTensorBatch(std::vector<float> &input, size_t count);
 
 private:
@@ -173,12 +179,11 @@ private:
     irt::model::DeviceBuffer device_input_;  ///< TensorRT 设备输入缓冲区。
     irt::model::DeviceBuffer device_output_; ///< TensorRT 设备输出缓冲区。
 
+    cudaStream_t preprocessStream() const;
+
     // GPU preprocessing scratch buffers.  They grow to the largest image
     // seen and are reused by subsequent batches.
-    irt::model::DeviceBuffer preprocess_source_;
-    irt::model::DeviceBuffer preprocess_converted_;
-    irt::model::DeviceBuffer preprocess_resized_;
-    irt::model::DeviceBuffer preprocess_cropped_;
+    irt::model::ImagePreprocessor preprocessor_;
 };
 
 } // namespace irt::features::priv

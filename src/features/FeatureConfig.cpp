@@ -63,7 +63,7 @@ bool isImageFile(const fs::path &path)
     return ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp" || ext == ".webp";
 }
 
-std::vector<fs::path> collectGalleryImages(const fs::path &gallery_dir)
+std::vector<fs::path> collectGalleryImages(const fs::path &gallery_dir) try
 {
     if (!fs::exists(gallery_dir) || !fs::is_directory(gallery_dir))
     {
@@ -93,6 +93,10 @@ std::vector<fs::path> collectGalleryImages(const fs::path &gallery_dir)
     }
     return images;
 }
+catch (const fs::filesystem_error &e)
+{
+    throw Exception(Status::ERROR_INVALID_ARGUMENT, "Cannot scan gallery %s: %s", gallery_dir.string().c_str(), e.what());
+}
 
 std::filesystem::path normalizeImageFilePath(const std::filesystem::path &image_path, const char *owner_name)
 {
@@ -113,7 +117,9 @@ std::filesystem::path normalizeImageFilePath(const std::filesystem::path &image_
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported %s image file: %s", owner.c_str(),
                              image_path.string().c_str());
     }
-    return fs::absolute(image_path);
+    auto absolute = fs::absolute(image_path, ec);
+    if (ec) throw Exception(Status::ERROR_INVALID_ARGUMENT, "Cannot resolve %s: %s", image_path.string().c_str(), ec.message().c_str());
+    return absolute;
 }
 
 bool usesTensorRtModelBackend(const FeatureExtractionConfig &config) noexcept
@@ -136,7 +142,7 @@ void validateFeatureExtractionConfig(FeatureExtractionConfig &config, const char
                                  "%s selects CUDA PreprocessSpec with a CPU preprocessing backend", owner);
         }
         break;
-    case PreprocessBackend::GPU:
+    case PreprocessBackend::CUDA:
         // The public feature selector is the source of truth.  Materialize it
         // in the shared spec so manifests and all extractors observe the same
         // execution backend even when callers leave the low-level field at its
@@ -179,17 +185,6 @@ void validateFeatureExtractionConfig(FeatureExtractionConfig &config, const char
     }
 }
 
-const char *preprocessBackendName(PreprocessBackend backend) noexcept
-{
-    switch (backend)
-    {
-    case PreprocessBackend::CPU:
-        return "cpu";
-    case PreprocessBackend::GPU:
-        return "gpu";
-    }
-    return "unknown";
-}
 
 const char *featureNormName(FeatureNorm norm) noexcept
 {

@@ -282,6 +282,17 @@ void decode(const json::Value &v, model::ModelPrecision &out)
     else throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected fp16 or fp32, got '%s'", name.c_str());
 }
 
+json::Value encode(irt::PreprocessBackend v, json::Allocator &a)
+{
+    return json::encode(v == irt::PreprocessBackend::CPU ? "cpu" : "cuda", a);
+}
+
+void decode(const json::Value &v, irt::PreprocessBackend &out)
+{
+    std::string name;
+    json::decode(v, name);
+    out = irt::parsePreprocessBackend(name);
+}
 json::Value encode(DinoScanBackend v, json::Allocator &a) { return json::encode(v == DinoScanBackend::Cpu ? "cpu" : "cuda", a); }
 void decode(const json::Value &v, DinoScanBackend &out)
 {
@@ -348,14 +359,17 @@ void profileGroups(Config &c, Group group)
         field("enable_decision_threshold", c.decision.enable_decision_threshold);
         field("decision_threshold", c.decision.decision_threshold);
     });
-    group("runtime", [&](auto field) {
-        field("model_runtime", c.runtime.model_runtime);
-        field("model_precision", c.runtime.model_precision);
-        field("model_batch_size", c.runtime.model_batch_size);
-        field("query_deadline_ms", c.runtime.query_deadline_ms);
-        field("region_scan_block", c.runtime.region_scan_block);
-        field("scan_backend", c.runtime.scan_backend);
-    });
+    group("runtime",
+          [&](auto field)
+          {
+              field("preprocess_backend", c.runtime.preprocess_backend);
+              field("model_runtime", c.runtime.model_runtime);
+              field("model_precision", c.runtime.model_precision);
+              field("model_batch_size", c.runtime.model_batch_size);
+              field("query_deadline_ms", c.runtime.query_deadline_ms);
+              field("region_scan_block", c.runtime.region_scan_block);
+              field("scan_backend", c.runtime.scan_backend);
+          });
     group("diagnostics", [&](auto field) {
         field("validated_min_image_edge", c.diagnostics.validated_min_image_edge);
         field("validated_max_image_edge", c.diagnostics.validated_max_image_edge);

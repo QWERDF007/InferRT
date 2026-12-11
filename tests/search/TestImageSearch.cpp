@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <cstdlib>
 #include <fstream>
 #include <string>
 #include <typeinfo>
@@ -240,12 +241,12 @@ TEST(ImageSearchTest, ConstructorAcceptsGpuPreprocessConfiguration)
     irt::search::ImageSearchConfig config;
     config.model_name         = "resnet18";
     config.feature_name       = "layer4";
-    config.preprocess_backend = irt::features::PreprocessBackend::GPU;
+    config.preprocess_backend  = irt::features::PreprocessBackend::CUDA;
     config.preprocess.backend  = irt::PreprocessBackend::CUDA;
 
     EXPECT_NO_THROW({
         const irt::search::ImageSearch search(config);
-        EXPECT_EQ(search.config().preprocess_backend, irt::features::PreprocessBackend::GPU);
+        EXPECT_EQ(search.config().preprocess_backend, irt::features::PreprocessBackend::CUDA);
     });
 }
 
@@ -708,7 +709,15 @@ TEST(ImageSearchTest, CpuDiskIndexUsesOnDiskIvfInvertedLists)
     index->search(1, query.data(), static_cast<faiss::idx_t>(labels.size()), distances.data(), labels.data());
     EXPECT_GE(labels[0], 0);
 
-    auto reloaded = irt::search::priv::loadCpuOnDiskIvfFlatIndex(index_path);
+    index.reset();
+    const auto moved = temp.path() / "relocated" / index_path.filename();
+    fs::create_directories(moved.parent_path());
+    fs::rename(index_path, moved);
+    fs::rename(data_path, irt::search::priv::cpuOnDiskIvfDataPath(moved));
+    auto                      reloaded = irt::search::priv::loadCpuOnDiskIvfFlatIndex(moved);
+    std::vector<faiss::idx_t> moved_labels(labels.size());
+    reloaded->search(1, query.data(), static_cast<faiss::idx_t>(labels.size()), distances.data(), moved_labels.data());
+    EXPECT_EQ(moved_labels, labels);
     EXPECT_EQ(reloaded->ntotal, static_cast<faiss::idx_t>(vector_count));
     auto *reloaded_ivf = dynamic_cast<faiss::IndexIVF *>(reloaded.get());
     ASSERT_NE(reloaded_ivf, nullptr);
@@ -923,4 +932,92 @@ TEST(ImageSearchTest, MoveConstructedSearcherKeepsConfiguration)
     EXPECT_EQ(moved.config().model_name, "resnet18");
     EXPECT_EQ(moved.config().feature_name, "layer4");
     EXPECT_FALSE(moved.isReady());
+}
+
+TEST(ImageSearchContractTest, FingerprintTracksNumericSemanticsIndependentlyOfPlacement)
+{
+    irt::PreprocessSpec spec;
+    auto                other = spec;
+    other.backend             = irt::PreprocessBackend::CUDA;
+    other.max_source_width    = 3840;
+    other.max_source_height   = 2160;
+    EXPECT_EQ(irt::preprocessSemanticFingerprint(spec), irt::preprocessSemanticFingerprint(other));
+    other.mean[1] = std::nextafter(other.mean[1], 1.f);
+    EXPECT_NE(irt::preprocessSemanticFingerprint(spec), irt::preprocessSemanticFingerprint(other));
+}
+
+TEST(ImageSearchTest, StrictLoadReportsMissingWeightsAsInvalidArgument)
+{
+    TempDir    temp;
+    const auto index = temp.path() / "test.faiss";
+    writeFile(index);
+    std::ofstream(temp.path() / "test.manifest.json") << R"({"kind":"image_search"})";
+    irt::search::ImageSearch search;
+    expectIrtExceptionCode([&] { search.load(temp.path() / "absent.wts", index); },
+                           irt::Status::ERROR_INVALID_ARGUMENT);
+}
+
+TEST(ImageSearchTest, ReusesOnlyMatchingGalleryAndFeatureSemantics)
+{
+    const char *weights = std::getenv("INFERRT_TEST_RESNET18_WEIGHTS");
+    if (!weights)
+        GTEST_SKIP() << "Set INFERRT_TEST_RESNET18_WEIGHTS for a real ResNet18";
+    TempDir    temp;
+    const auto gallery = temp.path() / "gallery";
+    fs::create_directory(gallery);
+    const auto assets = fs::path(__FILE__).parent_path().parent_path().parent_path() / "assets/pics";
+    fs::copy_file(assets / "bus.jpg", gallery / "bus.jpg");
+    const auto index = temp.path() / "test.faiss";
+    using namespace irt::search;
+    ImageSearchConfig config;
+    config.faiss_backend = FaissBackend::CPU;
+    ImageSearch search(config);
+    using Stage = ImageSearchBuildStage;
+    std::vector<Stage> stages;
+    auto               record = [&](const auto &event)
+    {
+        stages.push_back(event.stage);
+    };
+    search.buildOrLoad(weights, gallery, index, false, record);
+    ASSERT_FALSE(stages.empty());
+    EXPECT_EQ(stages.front(), Stage::LoadingModel);
+    fs::copy_file(assets / "dog.jpg", gallery / "dog.jpg");
+    stages.clear();
+    search.buildOrLoad(weights, gallery, index, false, record);
+    ASSERT_FALSE(stages.empty());
+    EXPECT_EQ(stages.front(), Stage::LoadingModel);
+    EXPECT_EQ(search.galleryIds(), (std::vector<int64_t>{0, 1}));
+    config.preprocess_backend = irt::PreprocessBackend::CUDA;
+    config.model_batch_size   = 2;
+    ImageSearch moved(config);
+    stages.clear();
+    moved.buildOrLoad(weights, gallery, index, false, record);
+    EXPECT_EQ(stages, (std::vector<Stage>{Stage::LoadingIndex, Stage::LoadingIndex}));
+    const std::vector<ImageSearchItem> items{
+        {43, gallery / "bus.jpg"},
+        {72, gallery / "dog.jpg"}
+    };
+    stages.clear();
+    moved.buildOrLoad(weights, items, index, false, record);
+    ASSERT_FALSE(stages.empty());
+    EXPECT_EQ(stages.front(), Stage::LoadingModel);
+    EXPECT_EQ(moved.galleryIds(), (std::vector<int64_t>{43, 72}));
+    config.norm = irt::features::FeatureNorm::L1;
+    ImageSearch changed(config);
+    expectIrtExceptionCode([&] { changed.load(weights, index); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    stages.clear();
+    changed.buildOrLoad(weights, items, index, false, record);
+    ASSERT_FALSE(stages.empty());
+    EXPECT_EQ(stages.front(), Stage::LoadingModel);
+    fs::remove(temp.path() / "test.manifest.json");
+    stages.clear();
+    changed.buildOrLoad(weights, items, index, false, record);
+    ASSERT_FALSE(stages.empty());
+    EXPECT_EQ(stages.front(), Stage::LoadingModel);
+    // A matching manifest must never turn a corrupt FAISS payload into an implicit rebuild.
+    std::ofstream(index, std::ios::binary | std::ios::trunc) << "broken";
+    expectIrtExceptionCode([&] { changed.buildOrLoad(weights, items, index); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(fs::file_size(index), 6u);
+    std::ofstream(temp.path() / "test.manifest.json") << "[]";
+    expectIrtExceptionCode([&] { changed.buildOrLoad(weights, items, index); }, irt::Status::ERROR_INVALID_ARGUMENT);
 }
