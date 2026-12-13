@@ -2,6 +2,8 @@
 
 `inferrt_sample_roi_search` 从 LabelMe 的 `images` 和 `annotations` 目录读取多边形或矩形标注，使用 DINO 原图裁剪语义特征（`CropMaskedMean`）与 Faiss 建立 ROI 检索库。
 
+示例显式设置 `exact_search=false`，查询时重新编码指定区域。用 SDK 打开示例库时也要设置这一项。需要离线按 ID 检索时，使用 `RoiSearchConfig` 默认的精确模式在新路径建库。
+
 ## 构建
 
 ```powershell
@@ -85,7 +87,8 @@ build\bin\inferrt_sample_roi_search.exe `
 - `--model-batch-size`：特征提取 batch，不能超过模型支持的动态 batch。
 - `--max-items`：只取前 N 个 ROI 进行快速验证，`0` 表示全部。
 - `--query-index`、`--topk`：选择一个图库 ROI 作为查询并返回 Top-K。
+- `--index` 指定固定的 `.faiss` 目录。迁移时暂停写入并整体复制。旧版平铺 ROI 索引需保留原文件并换路径重建，详见[检索手册](../../../docs/manual/components/search.md)。
 - `--rebuild-index`：强制重新提取特征和建库；不指定时若索引 manifest 匹配会直接加载。
 - `--warmup`、`--repeat`：查询阶段预热和重复次数。
 
-该示例的计时用于定位瓶颈；优化前后应保持相同数据、模型、ROIAlign 参数和 batch 设置，并使用 `--rebuild-index` 对比建库阶段。
+该示例的计时用于定位瓶颈；优化前后应保持相同数据、模型、裁剪与汇聚参数和 batch 设置，并使用 `--rebuild-index` 对比建库阶段。

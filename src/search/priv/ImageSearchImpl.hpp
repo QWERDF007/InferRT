@@ -1,6 +1,6 @@
 #pragma once
 
-#include <inferrt/features/ImageFeatureEncoder.hpp>
+#include "IndexGeneration.hpp"
 
 /**
  * @file ImageSearchImpl.hpp
@@ -10,25 +10,13 @@
 #include <inferrt/search/ImageSearch.hpp>
 #include <inferrt/util/FileManifest.hpp>
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
 
-namespace faiss {
-struct Index;
-
-namespace gpu {
-class StandardGpuResources;
-} // namespace gpu
-} // namespace faiss
-
 namespace irt::search {
-
-namespace priv {
-/** @brief 图像检索与 ROI 检索共用的模型特征抽取器。 */
-struct FaissIndexBundle;
-} // namespace priv
 
 /**
  * @brief ``ImageSearch`` 的 PIMPL 实现。
@@ -111,7 +99,11 @@ public:
      * @param top_k 返回数量。
      * @return 按相似度从高到低排列的结果列表。
      */
-    std::vector<ImageSearchResult> search(const std::filesystem::path &query_image, int top_k);
+    std::vector<ImageSearchResult> search(const std::filesystem::path &query_image, int top_k) const;
+    std::vector<ImageSearchResult> search(const cv::Mat &image, int top_k) const;
+    std::vector<ImageSearchResult> search(const Query &query, int top_k) const;
+    Query                          encode(const cv::Mat &image) const;
+    Query                          encode(const std::filesystem::path &image) const;
 
     /**
      * @brief 判断索引是否已加载或构建完成。
@@ -129,7 +121,7 @@ public:
      * @brief 获取当前索引文件路径。
      * @return 最近一次 ``buildOrLoad`` 使用的索引路径；尚未构建时可能为空。
      */
-    const std::filesystem::path &indexPath() const noexcept;
+    std::filesystem::path indexPath() const;
 
     /**
      * @brief 获取当前图库图像 ID 列表。
@@ -144,50 +136,17 @@ public:
     int featureDim() const noexcept;
 
 private:
-    void loadIndex(const std::filesystem::path &weights, const std::filesystem::path &index,
-                   const irt::util::ManifestMap &manifest);
+    struct Snapshot;
+    std::shared_ptr<Snapshot> snapshot() const;
+    std::shared_ptr<Snapshot> loadIndex(const std::filesystem::path &weights, const std::filesystem::path &index,
+                                        const irt::util::ManifestMap               &manifest,
+                                        std::shared_ptr<internal::IndexGeneration> generation);
     void buildOrLoadItems(const std::filesystem::path &weights_file, const std::filesystem::path &gallery_dir,
                           std::vector<ImageSearchItem> gallery_items, const std::filesystem::path &index_path,
                           bool rebuild_index, ImageSearchBuildProgressCallback progress_callback);
 
-    /** @brief 提交已经构建或加载完成的索引及其映射状态。 */
-    void installIndex(const std::filesystem::path &weights_file, const std::filesystem::path &gallery_dir,
-                      const std::filesystem::path &index_path, priv::FaissIndexBundle bundle,
-                      std::vector<int64_t> gallery_ids, int feature_dim,
-                      std::unique_ptr<irt::features::ImageFeatureEncoder> extractor);
-
-    /**
-     * @brief 按需懒加载特征提取器。
-     *
-     * 从磁盘加载索引时不会保留 ``extractor_``；首次 ``search`` 前根据
-     * 已保存的 ``weights_file_`` 创建提取器。
-     */
-    void ensureExtractor();
-
-    ImageSearchConfig config_{};
-
-    ///< 模型权重路径。
-    std::filesystem::path weights_file_;
-
-    ///< 图库根目录。
-    std::filesystem::path gallery_dir_;
-
-    ///< Faiss 索引文件路径。
-    std::filesystem::path index_path_;
-
-    ///< 图库图像 ID，与索引向量顺序一致。
-    std::vector<int64_t> gallery_ids_;
-
-    ///< GPU Faiss 资源；必须比 GPU 索引生命周期更长。
-    std::unique_ptr<faiss::gpu::StandardGpuResources> faiss_gpu_resources_;
-
-    ///< Faiss 内积索引（RAM ``IndexIVFPQ``/GPU clone 或 CPU 磁盘 IVF）。
-    std::unique_ptr<faiss::Index> index_;
-
-    ///< 查询侧特征提取器；加载索引后可能为空直至首次检索。
-    std::unique_ptr<irt::features::ImageFeatureEncoder> extractor_;
-
-    int feature_dim_{0}; ///< 特征向量维度。
+    ImageSearchConfig                      config_;
+    std::atomic<std::shared_ptr<Snapshot>> active_;
 };
 
 } // namespace irt::search

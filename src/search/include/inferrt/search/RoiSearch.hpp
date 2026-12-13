@@ -5,8 +5,8 @@
  * @brief ROI 搜索匹配公共 API、配置类型与 ``RoiSearch`` 类声明。
  */
 
-#include <inferrt/search/Export.h>
 #include <inferrt/features/RoiFeature.hpp>
+#include <inferrt/search/Export.h>
 #include <inferrt/search/ImageSearch.hpp>
 
 #include <cstddef>
@@ -49,9 +49,11 @@ struct RoiSearchResult
  * @brief ROI 检索配置。
  *
  * 继承 ``features::RoiFeatureConfig`` 中的模型、预处理、归一化与裁剪汇聚配置；搜索额外使用
- * ``ImageSearchConfig`` 提供的 Faiss 索引字段。
+ * ``FaissIndexOptions`` 提供的索引字段。
  */
-struct RoiSearchConfig : public features::RoiFeatureConfig, public FaissIndexOptions
+struct RoiSearchConfig
+    : public features::RoiFeatureConfig
+    , public FaissIndexOptions
 {
     RoiSearchConfig()
     {
@@ -59,8 +61,8 @@ struct RoiSearchConfig : public features::RoiFeatureConfig, public FaissIndexOpt
         feature_name = kDefaultRoiSearchFeatureName;
     }
 
-    bool exact_search{true}; ///< 精确内积搜索（IndexFlatIP / GpuIndexFlatIP）；无量化近似损失，遵循 faiss_backend 与 model_precision。
-
+    bool exact_search{
+        true}; ///< 精确内积搜索（IndexFlatIP / GpuIndexFlatIP）；无量化近似损失，遵循 faiss_backend 与 model_precision。
 };
 
 using RoiSearchBuildProgress         = ImageSearchBuildProgress;
@@ -69,10 +71,15 @@ using RoiSearchBuildProgressCallback = ImageSearchBuildProgressCallback;
 /**
  * @brief 默认使用 DINO 裁剪区域特征与精确 Faiss 内积的 ROI 搜索器。
  *
- * 搜索与聚类调用同一提取器。多边形通过 RoiSearchItem 重载传入；旧矩形 API 保留。
+ * 每个读操作持有一份快照。调用方须串行执行同一实例的建库和加载，允许同时查询。
+ * 新建的 .faiss 路径为分代目录。显式加载时在首次图像编码时核对权重。
  */
 class INFERRT_SEARCH_API RoiSearch
 {
+    class Impl;
+    struct State;
+    struct Representation;
+
 public:
     /// 默认模型名称。
     static constexpr const char *kDefaultModelName = kDefaultRoiSearchModelName;
@@ -101,11 +108,11 @@ public:
     /**
      * @brief 构建或加载 ROI 特征库索引。
      *
-     * 当 ``rebuild_index`` 为 false 且索引和 manifest 均匹配当前配置及 ROI ID 序列时直接加载；否则重建。
+     * 当 ``rebuild_index`` 为 false 且索引和 manifest 匹配特征配置、权重、有序 ROI ID、几何与图像内容时校验加载。
      *
      * @param weights_file 模型权重、engine 或图模型文件。
      * @param gallery_items 待写入特征库的 ROI 条目列表；调用方负责保证 ID 顺序稳定且唯一。
-     * @param index_file Faiss 索引路径；为空时使用当前工作目录下的时间戳 ``.faiss`` 文件。
+     * @param index_file ROI 索引路径；为空时使用当前工作目录下的时间戳 ``.faiss`` 目录。
      * @param rebuild_index 是否强制重建索引。
      * @param progress_callback 可选进度回调。
      */
@@ -117,7 +124,7 @@ public:
      * @brief 从 ROI 条目列表构建特征库索引。
      * @param weights_file 模型权重、engine 或图模型文件。
      * @param gallery_items 待写入特征库的 ROI 条目列表。
-     * @param index_file Faiss 索引路径；为空时使用当前工作目录下的时间戳 ``.faiss`` 文件。
+     * @param index_file ROI 索引路径；为空时使用当前工作目录下的时间戳 ``.faiss`` 目录。
      * @param progress_callback 可选进度回调。
      */
     void build(const std::filesystem::path &weights_file, const std::vector<RoiSearchItem> &gallery_items,
@@ -126,7 +133,7 @@ public:
     /**
      * @brief 加载已构建的 ROI 特征库索引。
      * @param weights_file 模型权重、engine 或图模型文件。
-     * @param index_file Faiss 索引路径。
+     * @param index_file ROI 索引路径。
      */
     void load(const std::filesystem::path &weights_file, const std::filesystem::path &index_file);
 
@@ -140,8 +147,7 @@ public:
     std::vector<RoiSearchResult> search(const std::filesystem::path &query_image, const RoiSearchBox &roi,
                                         int top_k = kDefaultTopK);
 
-    /** @brief 判断索引是否已经可搜索。 */
-    // Polygon query: pass polygon vertices in original image coordinates.
+    /** @brief 使用矩形或多边形查询。 */
     std::vector<RoiSearchResult> search(const RoiSearchItem &query, int top_k = kDefaultTopK);
 
     bool isReady() const noexcept;
@@ -150,10 +156,20 @@ public:
     const RoiSearchConfig &config() const noexcept;
 
     /** @brief 获取当前索引路径。 */
-    const std::filesystem::path &indexPath() const noexcept;
+    std::filesystem::path indexPath() const;
 
     /** @brief 获取当前特征库 ROI ID 列表。 */
     std::vector<int64_t> galleryIds() const;
+
+    struct ExactFeatures
+    {
+        std::vector<int64_t> ids;
+        int                  dimension{};
+        std::vector<float>   values; ///< 行主序，行号对应 ids 的下标。
+    };
+
+    /// 一次复制同一快照的精确宿主向量与外部 ID。近似索引不支持导出。
+    ExactFeatures copyExactFeatures() const;
 
     /** @brief 获取 ROI 特征向量维度。 */
     int featureDim() const noexcept;
@@ -169,12 +185,24 @@ public:
                                                   const std::string &model_name, const std::string &feature_name);
 
     features::RoiFeatureWorkStats featureWorkStats() const noexcept;
-    std::vector<RoiSearchResult> searchByRoiId(int64_t roi_id, int top_k = kDefaultTopK);
-    std::vector<RoiSearchResult> repeatSearch(int top_k = kDefaultTopK);
+    std::vector<RoiSearchResult>  searchByRoiId(int64_t roi_id, int top_k = kDefaultTopK);
+
+    /** 已编码的查询可交错复用，不延长模型或索引的生命周期。 */
+    class Query
+    {
+        friend class RoiSearch;
+        Query(std::shared_ptr<const Representation> source, std::vector<float> feature);
+        std::shared_ptr<const Representation> representation_;
+        std::vector<float>                    feature_;
+    };
+
+    Query                        encode(const RoiSearchItem &query);
+    Query                        encodeByRoiId(int64_t roi_id) const;
+    /** 可跨特征表示一致的图库复用，命中 ID 来自目标库。 */
+    std::vector<RoiSearchResult> search(const Query &query, int top_k = kDefaultTopK) const;
 
 private:
-    class Impl;
-    std::unique_ptr<Impl> impl_; ///< 私有实现，隐藏 Faiss、ROIAlign 与模型细节。
+    std::unique_ptr<State> state_;
 };
 
 } // namespace irt::search

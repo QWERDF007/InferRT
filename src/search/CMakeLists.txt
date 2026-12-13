@@ -2,8 +2,9 @@ add_plugin_library(search
     PRIVATE_INCS
         ${CMAKE_CURRENT_SOURCE_DIR}/../internal
     PRIVATE_LIBS
+        inferrt_index_internal
         $<BUILD_INTERFACE:inferrt_faiss_internal>
-        CUDA::cudart
+        $<$<BOOL:${INFERRT_BUILD_TENSORRT}>:CUDA::cudart>
     PUBLIC_LIBS
         inferrt_core
         inferrt_util

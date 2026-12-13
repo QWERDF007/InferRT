@@ -11,12 +11,16 @@
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/Status.h>
 #include <inferrt/search/ImageSearch.hpp>
+#include <inferrt/util/FileManifest.hpp>
+#include <opencv2/imgcodecs.hpp>
 
 #include <algorithm>
 #include <atomic>
-#include <filesystem>
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 #include <typeinfo>
 #include <utility>
@@ -957,6 +961,379 @@ TEST(ImageSearchTest, StrictLoadReportsMissingWeightsAsInvalidArgument)
                            irt::Status::ERROR_INVALID_ARGUMENT);
 }
 
+static fs::path currentImageIndex(const fs::path &root)
+{
+    std::string name;
+    std::getline(std::ifstream(root / "CURRENT", std::ios::binary), name);
+    return root / name / "index.faiss";
+}
+
+TEST(ImageSearchTest, PublicationKeepsPinnedGenerationsAndNeverResolvesAnInvalidPointer)
+{
+    const char *weights = std::getenv("INFERRT_TEST_RESNET18_WEIGHTS");
+    if (!weights)
+        GTEST_SKIP() << "Set INFERRT_TEST_RESNET18_WEIGHTS for a real ResNet18";
+    using namespace irt::search;
+    TempDir           temp;
+    const auto        assets = fs::path(__FILE__).parent_path().parent_path().parent_path() / "assets/pics";
+    const auto        root   = temp.path() / "parts.faiss";
+    ImageSearchConfig config;
+    config.faiss_backend = FaissBackend::CPU;
+    config.index_storage = IndexStorage::Disk;
+    const std::vector<ImageSearchItem> first{
+        {17, assets / "bus.jpg"},
+        {89, assets / "dog.jpg"}
+    };
+    const std::vector<ImageSearchItem> second{
+        {100, assets / "dog.jpg"},
+        {200, assets / "bus.jpg"}
+    };
+    ImageSearch writer(config);
+    writer.build(weights, first, root);
+    ASSERT_TRUE(fs::is_regular_file(root / "CURRENT"));
+    const auto old   = currentImageIndex(root);
+    auto       query = writer.encode(first.front().image_path);
+    {
+        ImageSearch pinned(config);
+        pinned.load(weights, root);
+        writer.build(weights, second, root);
+        EXPECT_NE(currentImageIndex(root), old);
+        EXPECT_TRUE(fs::exists(old));
+        EXPECT_EQ(pinned.search(query, 1).at(0).image_id, 17);
+        EXPECT_EQ(writer.search(query, 1).at(0).image_id, 200);
+        EXPECT_EQ(writer.indexPath(), root);
+    }
+    writer.build(weights, first, root);
+    EXPECT_FALSE(fs::exists(old));
+    auto path = currentImageIndex(root);
+    ASSERT_TRUE(fs::is_regular_file(path));
+    std::ofstream(root / "CURRENT") << "../other";
+    EXPECT_THROW(writer.load(weights, root), irt::Exception);
+    EXPECT_THROW(writer.buildOrLoad(weights, first, root), irt::Exception);
+    EXPECT_EQ(writer.search(query, 1).at(0).image_id, 17);
+    EXPECT_TRUE(fs::exists(path));
+}
+
+TEST(ImageSearchTest, RejectsAmbiguousRowsAndDamagedPayloadBeforeReplacingGallery)
+{
+    const char *weights = std::getenv("INFERRT_TEST_RESNET18_WEIGHTS");
+    if (!weights)
+        GTEST_SKIP() << "Set INFERRT_TEST_RESNET18_WEIGHTS for a real ResNet18";
+    using namespace irt::search;
+    TempDir           temp;
+    const auto        assets = fs::path(__FILE__).parent_path().parent_path().parent_path() / "assets/pics";
+    const auto        index  = temp.path() / "parts.faiss";
+    ImageSearchConfig config;
+    config.faiss_backend = FaissBackend::CPU;
+    ImageSearch                        gallery(config);
+    const std::vector<ImageSearchItem> items{
+        {17, assets / "bus.jpg"},
+        {89, assets / "dog.jpg"}
+    };
+    gallery.build(weights, items, index);
+    const auto payload   = currentImageIndex(index);
+    const auto sidecar   = irt::util::manifestPathForDataFile(payload);
+    bool       truncated = false;
+    EXPECT_THROW(
+        gallery.build(weights, items, index,
+                      [&](const auto &event)
+                      {
+                          if (event.stage == ImageSearchBuildStage::BuildingIndex && event.batch_count == 0
+                              && event.processed_count == event.total_count)
+                          {
+                              for (const auto &entry : fs::directory_iterator(index))
+                              {
+                                  auto candidate = entry.path() / "index.faiss";
+                                  if (entry.is_directory() && candidate != payload && fs::is_regular_file(candidate))
+                                  {
+                                      fs::resize_file(candidate, 6);
+                                      truncated = true;
+                                  }
+                              }
+                          }
+                      }),
+        irt::Exception);
+    ASSERT_TRUE(truncated);
+    ASSERT_EQ(currentImageIndex(index), payload);
+    const auto manifest = irt::util::loadJsonManifest(sidecar);
+    auto       write    = [&](const auto &fields)
+    {
+        irt::util::writeJsonManifest(sidecar, {fields.begin(), fields.end()});
+    };
+    for (const auto &[key, value] : irt::util::ManifestEntries{
+             {"image_count",  "2?"},
+             { "image.1.id", "89x"},
+             { "image.1.id",  "17"},
+             {"feature_dim",   "1"}
+    })
+    {
+        SCOPED_TRACE(key);
+        auto changed = manifest;
+        changed[key] = value;
+        write(changed);
+        EXPECT_THROW(gallery.load(weights, index), irt::Exception);
+        EXPECT_EQ(gallery.galleryIds(), (std::vector<int64_t>{17, 89}));
+    }
+    write(manifest);
+    {
+        std::fstream f(payload, std::ios::binary | std::ios::in | std::ios::out);
+        f.seekg(-1, std::ios::end);
+        const int byte = f.get();
+        f.seekp(-1, std::ios::end);
+        f.put(char(byte ^ 1));
+    }
+    EXPECT_THROW(gallery.buildOrLoad(weights, items, index), irt::Exception);
+    auto duplicate        = items;
+    duplicate[1].image_id = 17;
+    EXPECT_THROW(gallery.build(weights, duplicate, index), irt::Exception);
+    EXPECT_EQ(gallery.galleryIds(), (std::vector<int64_t>{17, 89}));
+}
+
+TEST(ImageSearchTest, StaleWriterCannotReplaceAnotherCommitOrRemoveTheRecoveryCopy)
+{
+    const char *weights = std::getenv("INFERRT_TEST_RESNET18_WEIGHTS");
+    if (!weights)
+        GTEST_SKIP() << "Set INFERRT_TEST_RESNET18_WEIGHTS for a real ResNet18";
+    using namespace irt::search;
+    TempDir           temp;
+    const auto        image = fs::path(__FILE__).parent_path().parent_path().parent_path() / "assets/pics/bus.jpg";
+    const auto        root  = temp.path() / "parts.faiss";
+    ImageSearchConfig config;
+    config.faiss_backend = FaissBackend::CPU;
+    ImageSearch writer(config);
+    auto        row = [&](int id)
+    {
+        return std::vector<ImageSearchItem>{
+            {id, image}
+        };
+    };
+    writer.build(weights, row(1), root);
+    const auto original  = currentImageIndex(root);
+    bool       committed = false;
+    EXPECT_THROW(writer.build(weights, row(2), root,
+                              [&](const auto &event)
+                              {
+                                  if (!committed && event.stage == ImageSearchBuildStage::BuildingIndex)
+                                  {
+                                      ImageSearch other(config);
+                                      other.build(weights, row(3), root);
+                                      committed = true;
+                                  }
+                              }),
+                 irt::Exception);
+    ASSERT_TRUE(committed);
+    ASSERT_EQ(writer.galleryIds(), std::vector<int64_t>{1});
+    writer.load(weights, root);
+    ASSERT_EQ(writer.galleryIds(), std::vector<int64_t>{3});
+    EXPECT_THROW(writer.build(weights, row(4), root, [](const auto &) { throw std::runtime_error("cancel"); }),
+                 std::runtime_error);
+    EXPECT_TRUE(fs::exists(original));
+    const auto portable = temp.path() / "portable.faiss";
+    fs::copy(root, portable, fs::copy_options::recursive);
+    writer.load(weights, portable);
+    EXPECT_EQ(writer.galleryIds(), std::vector<int64_t>{3});
+
+    // A lost pointer must not turn a published directory into a fresh build target.
+    ASSERT_TRUE(fs::remove(portable / "CURRENT"));
+    EXPECT_THROW(writer.buildOrLoad(weights, row(4), portable), irt::Exception);
+    EXPECT_FALSE(fs::exists(portable / "CURRENT"));
+    EXPECT_TRUE(fs::exists(portable / original.parent_path().filename() / "index.faiss"));
+    EXPECT_EQ(writer.galleryIds(), std::vector<int64_t>{3});
+
+    // The previous flat layout remains readable. Never replace a file with a directory in place.
+    auto flat    = temp.path() / "legacy.faiss";
+    auto payload = currentImageIndex(root);
+    fs::copy_file(payload, flat);
+    fs::copy_file(irt::util::manifestPathForDataFile(payload), irt::util::manifestPathForDataFile(flat));
+    writer.load(weights, flat);
+    EXPECT_EQ(writer.galleryIds(), std::vector<int64_t>{3});
+    EXPECT_THROW(writer.build(weights, row(4), flat), irt::Exception);
+    EXPECT_TRUE(fs::is_regular_file(flat));
+    EXPECT_EQ(writer.galleryIds(), std::vector<int64_t>{3});
+}
+
+TEST(ImageSearchTest, QueriesAreIndependentAcrossCompatibleGalleriesAndFailedReloads)
+{
+    const char *weights = std::getenv("INFERRT_TEST_RESNET18_WEIGHTS");
+    if (!weights)
+        GTEST_SKIP() << "Set INFERRT_TEST_RESNET18_WEIGHTS for a real ResNet18";
+    using namespace irt::search;
+    TempDir           temp;
+    const auto        assets = fs::path(__FILE__).parent_path().parent_path().parent_path() / "assets/pics";
+    const auto        index  = temp.path() / "one.faiss";
+    const auto        other  = temp.path() / "two.faiss";
+    const auto        bus = assets / "bus.jpg", dog = assets / "dog.jpg";
+    ImageSearchConfig config;
+    config.faiss_backend = FaissBackend::CPU;
+    ImageSearch gallery(config);
+    gallery.build(weights,
+                  std::vector<ImageSearchItem>{
+                      {17, bus},
+                      {89, dog}
+    },
+                  index);
+    auto image = cv::imread(bus.string());
+    ASSERT_FALSE(image.empty());
+    auto a = gallery.encode(image);
+    auto b = gallery.encode(dog);
+    EXPECT_EQ(gallery.search(image, 1).at(0).image_id, 17);
+    image.setTo(cv::Scalar::all(0));
+    EXPECT_EQ(gallery.search(a, 1).at(0).image_id, 17);
+    EXPECT_EQ(gallery.search(b, 1).at(0).image_id, 89);
+    EXPECT_EQ(gallery.search(a, 2).at(1).image_id, 89);
+    EXPECT_THROW(gallery.search(a, 0), irt::Exception);
+
+    ImageSearch                        second(config);
+    const std::vector<ImageSearchItem> swapped{
+        {900, dog},
+        {100, bus}
+    };
+    second.build(weights, swapped, other);
+    EXPECT_EQ(second.search(a, 1).at(0).image_id, 100);
+    EXPECT_THROW(gallery.buildOrLoad(weights, swapped, other, false,
+                                     [&](const auto &event)
+                                     {
+                                         EXPECT_EQ(gallery.search(b, 1).at(0).image_id, 89);
+                                         if (event.processed_count == event.total_count)
+                                             throw std::runtime_error("abort at completion");
+                                     }),
+                 std::runtime_error);
+    EXPECT_EQ(gallery.search(a, 1).at(0).image_id, 17);
+    EXPECT_EQ(gallery.indexPath(), index);
+    auto reader = std::async(std::launch::async,
+                             [&]
+                             {
+                                 for (int i = 0; i < 100; ++i)
+                                 {
+                                     auto hits = gallery.search(a, 2);
+                                     EXPECT_TRUE((hits.at(0).image_id == 17 && hits.at(1).image_id == 89)
+                                                 || (hits.at(0).image_id == 100 && hits.at(1).image_id == 900));
+                                 }
+                             });
+    gallery.load(weights, other);
+    reader.get();
+    EXPECT_EQ(gallery.search(b, 1).at(0).image_id, 900);
+    config.norm = irt::features::FeatureNorm::L1;
+    ImageSearch incompatible(config);
+    incompatible.build(weights, swapped, temp.path() / "different.faiss");
+    EXPECT_THROW(incompatible.search(a, 1), irt::Exception);
+}
+
+TEST(ImageSearchTest, AbortedRebuildPreservesPublishedRowsAndExistingDiskReaders)
+{
+    const char *weights = std::getenv("INFERRT_TEST_RESNET18_WEIGHTS");
+    if (!weights)
+        GTEST_SKIP() << "Set INFERRT_TEST_RESNET18_WEIGHTS for a real ResNet18";
+    using namespace irt::search;
+    const auto assets = fs::path(__FILE__).parent_path().parent_path().parent_path() / "assets/pics";
+    const auto bus = assets / "bus.jpg", dog = assets / "dog.jpg";
+    for (auto storage : {IndexStorage::RAM, IndexStorage::Disk})
+    {
+        TempDir           temp;
+        const auto        index = temp.path() / "parts.faiss";
+        ImageSearchConfig config;
+        config.faiss_backend = FaissBackend::CPU;
+        config.index_storage = storage;
+        ImageSearch gallery(config);
+        gallery.build(weights,
+                      std::vector<ImageSearchItem>{
+                          {17, bus},
+                          {89, dog}
+        },
+                      index);
+        const auto                         query = gallery.encode(bus);
+        const std::vector<ImageSearchItem> swapped{
+            {900, dog},
+            {100, bus}
+        };
+        ImageSearch reader(config);
+        reader.load(weights, index);
+        bool reached = false;
+        EXPECT_THROW(gallery.build(weights, swapped, index,
+                                   [&](const auto &event)
+                                   {
+                                       if (event.stage == ImageSearchBuildStage::BuildingIndex && !event.batch_count
+                                           && event.processed_count == event.total_count)
+                                       {
+                                           reached = true;
+                                           throw std::runtime_error("stop before publication");
+                                       }
+                                   }),
+                     std::runtime_error);
+        ASSERT_TRUE(reached);
+        ImageSearch reopened(config);
+        reopened.load(weights, index);
+        EXPECT_EQ(reopened.search(query, 1).at(0).image_id, 17);
+        gallery.build(weights, swapped, index);
+        reopened.load(weights, index);
+        EXPECT_EQ(reopened.search(query, 1).at(0).image_id, 100);
+        EXPECT_EQ(reader.search(query, 1).at(0).image_id, 17);
+    }
+}
+
+TEST(ImageSearchTest, IdentityFollowsContentAcrossMovesAndRestoredTimestamps)
+{
+    const char *weights = std::getenv("INFERRT_TEST_RESNET18_WEIGHTS");
+    if (!weights)
+        GTEST_SKIP() << "Set INFERRT_TEST_RESNET18_WEIGHTS for a real ResNet18";
+    using namespace irt::search;
+    TempDir    temp;
+    const auto assets = fs::path(__FILE__).parent_path().parent_path().parent_path() / "assets/pics";
+    const auto index  = temp.path() / "parts.faiss";
+    const auto photo  = temp.path() / "a.jpg";
+    const auto moved  = temp.path() / "b.jpg";
+    const auto length = std::max(fs::file_size(assets / "bus.jpg"), fs::file_size(assets / "dog.jpg"));
+    fs::copy_file(assets / "bus.jpg", photo);
+    fs::resize_file(photo, length);
+    ImageSearchConfig config;
+    config.faiss_backend = FaissBackend::CPU;
+    ImageSearch gallery(config);
+    gallery.build(weights,
+                  std::vector<ImageSearchItem>{
+                      {17, photo}
+    },
+                  index);
+    fs::rename(photo, moved);
+    fs::last_write_time(moved, fs::last_write_time(moved) - std::chrono::hours(1));
+    const auto                         stamp = fs::last_write_time(moved);
+    const std::vector<ImageSearchItem> items{
+        {17, moved}
+    };
+    std::vector<ImageSearchBuildStage> stages;
+    auto                               record = [&](const auto &event)
+    {
+        stages.push_back(event.stage);
+    };
+    gallery.buildOrLoad(weights, items, index, false, record);
+    ASSERT_FALSE(stages.empty());
+    EXPECT_EQ(stages.front(), ImageSearchBuildStage::LoadingIndex);
+    fs::copy_file(assets / "dog.jpg", moved, fs::copy_options::overwrite_existing);
+    fs::resize_file(moved, length);
+    fs::last_write_time(moved, stamp);
+    stages.clear();
+    gallery.buildOrLoad(weights, items, index, false, record);
+    ASSERT_FALSE(stages.empty());
+    EXPECT_EQ(stages.front(), ImageSearchBuildStage::LoadingModel);
+    const auto copy = temp.path() / fs::path(weights).filename();
+    fs::copy_file(weights, copy);
+    fs::last_write_time(copy, fs::last_write_time(weights));
+    auto mutate = [&]
+    {
+        std::fstream f(copy, std::ios::in | std::ios::out | std::ios::binary);
+        const auto   ch = f.get();
+        f.seekp(0);
+        f.put(char(ch ^ 1));
+        f.close();
+        fs::last_write_time(copy, fs::last_write_time(weights));
+    };
+    gallery.load(copy, index);
+    mutate();
+    EXPECT_THROW(gallery.load(copy, index), irt::Exception);
+    expectIrtExceptionCode([&] { gallery.search(moved, 1); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    mutate();
+    EXPECT_EQ(gallery.search(moved, 1).at(0).image_id, 17);
+}
+
 TEST(ImageSearchTest, ReusesOnlyMatchingGalleryAndFeatureSemantics)
 {
     const char *weights = std::getenv("INFERRT_TEST_RESNET18_WEIGHTS");
@@ -1009,15 +1386,16 @@ TEST(ImageSearchTest, ReusesOnlyMatchingGalleryAndFeatureSemantics)
     changed.buildOrLoad(weights, items, index, false, record);
     ASSERT_FALSE(stages.empty());
     EXPECT_EQ(stages.front(), Stage::LoadingModel);
-    fs::remove(temp.path() / "test.manifest.json");
+    ASSERT_TRUE(fs::remove(irt::util::manifestPathForDataFile(currentImageIndex(index))));
     stages.clear();
     changed.buildOrLoad(weights, items, index, false, record);
     ASSERT_FALSE(stages.empty());
     EXPECT_EQ(stages.front(), Stage::LoadingModel);
     // A matching manifest must never turn a corrupt FAISS payload into an implicit rebuild.
-    std::ofstream(index, std::ios::binary | std::ios::trunc) << "broken";
+    const auto payload = currentImageIndex(index);
+    std::ofstream(payload, std::ios::binary | std::ios::trunc) << "broken";
     expectIrtExceptionCode([&] { changed.buildOrLoad(weights, items, index); }, irt::Status::ERROR_INVALID_ARGUMENT);
-    EXPECT_EQ(fs::file_size(index), 6u);
-    std::ofstream(temp.path() / "test.manifest.json") << "[]";
+    EXPECT_EQ(fs::file_size(payload), 6u);
+    std::ofstream(irt::util::manifestPathForDataFile(payload)) << "[]";
     expectIrtExceptionCode([&] { changed.buildOrLoad(weights, items, index); }, irt::Status::ERROR_INVALID_ARGUMENT);
 }

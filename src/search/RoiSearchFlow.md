@@ -7,13 +7,13 @@
 
 - [`include/inferrt/features/RoiFeature.hpp`](../features/include/inferrt/features/RoiFeature.hpp)：ROI 特征提取共用数据结构（`RoiFeatureItem` 支持矩形与多边形 `polygon`）、配置（`RoiFeatureConfig`）与工作量统计（`RoiFeatureWorkStats`）。
 - [`include/inferrt/search/RoiSearch.hpp`](include/inferrt/search/RoiSearch.hpp)：公共搜索 API、配置结构（`RoiSearchConfig`，默认 `exact_search = true`）与 `RoiSearch` 类声明。
-- [`RoiSearch.cpp`](RoiSearch.cpp)：公共 API 的 PIMPL 转发与默认 ROI 索引路径生成。
-- [`priv/RoiSearchImpl.hpp`](priv/RoiSearchImpl.hpp) / [`priv/RoiSearchImpl.cpp`](priv/RoiSearchImpl.cpp)：ROI 条目校验、流式索引构建、多边形/库内/调参查询实现。
+- [`RoiSearch.cpp`](RoiSearch.cpp)：原子切换已验证的实例。直接查询从取向量到解释 ID 始终持有同一实例。
+- [`priv/RoiSearchImpl.hpp`](priv/RoiSearchImpl.hpp) / [`priv/RoiSearchImpl.cpp`](priv/RoiSearchImpl.cpp)：校验条目、计算表示和行映射摘要、写入并重开索引，处理图像与离线向量查询。
 - [`include/inferrt/features/RoiFeatureEncoder.hpp`](../features/include/inferrt/features/RoiFeatureEncoder.hpp)：独立特征编码与流式批处理入口。
 
 ## 2. 配置与核心参数
 
-`RoiSearchConfig` 继承自 `RoiFeatureConfig` 与 `ImageSearchConfig`：
+`RoiSearchConfig` 继承自 `RoiFeatureConfig` 与 `FaissIndexOptions`：
 
 - `model_name`：特征模型名称，默认 `dinov3_vits16`。
 - `feature_name`：特征张量名称，默认 `x_norm_patchtokens`。
@@ -43,13 +43,15 @@ struct RoiFeatureItem
 1. **流式建库与跨图合批**：
    - 提取任务按 `image_path` 组织，同一张图像只解码一次。
    - 每个 ROI 根据几何规则生成裁剪图与掩膜输入，跨图打包至 `model_batch_size` 统一前向。
-   - `extractTo` 直接流式写入预分配的 Flat 向量内存中，消除中间临时文件和双份内存占用。
+   - 精确模式用 `extractAll` 按输入顺序生成宿主矩阵并构建 Flat 索引。近似模式用 `extractTo` 按原始行号写入暂存文件，保留跨图交错输入的 ID 顺序。
 2. **掩膜与 Patch 汇聚**：
    - 矩形使用精确水平与垂直相交覆盖率；多边形使用扫描线多采样点精确积分覆盖率。
    - patch 权重为掩膜在每个 patch 网格内的平均覆盖面积。
    - foreground token 归一化后按权重加权平均，再进行整向量 L2 归一化。
-3. **库内检索与调参重查**：
+3. **离线查询与跨库复用**：
    - `searchByRoiId(roi_id, k)`：直接查找库内已有向量检索，无需图像解码与模型推理。
-   - `repeatSearch(k)`：复用上一条查询向量（用于调整 Top-K），无需重新推理。
+   - `auto q = library.encode(item)` 或 `library.encodeByRoiId(id)` 保存特征。使用 `library.search(q, k)` 多次调整返回数量。查询持有向量与表示信息，可在兼容库上复用。
+
+[IndexGeneration](../internal/IndexGeneration.cpp) 负责保留代目录、租约与单指针提交。写出完成后再调用最终进度回调，刷盘、校验清单并经 `loadGeneration` 重开，成功后才切换版本。迁移与恢复见[检索手册](../../docs/manual/components/search.md)。
 
 已解码图像可使用驻 GPU 的 [ROI patch 特征库](../../samples/search/roi_patch_eval/README.md)，同一图库支持搜索和聚类。

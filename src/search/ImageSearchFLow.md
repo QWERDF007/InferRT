@@ -39,17 +39,15 @@ searcher.buildOrLoad(weights_file, gallery_dir, index_file, rebuild_index, progr
 
 `buildOrLoad` 的决策如下：
 
-1. 根据可选 `index_file` 解析最终 `.faiss` 路径；未指定时在 `gallery_dir` 下生成时间戳文件名。
-2. 如果 `rebuild_index == false`，且 `.faiss`、`.manifest.json` 都存在并匹配当前配置，则直接加载索引。
-3. 否则进入完整重建流程。
-
-元数据匹配会校验模型名、特征名、图库目录、模型运行目标、模型精度、归一化方式、Faiss 后端、索引存储类型和索引类型。这样可以避免使用旧配置生成的索引。
+1. 显式指定的 `.faiss` 路径始终标识整库。目录建库省略路径时在图库下生成带时间戳的索引目录。
+2. 未强制重建时，`IndexGeneration::open` 固定当前代。用 `searchContract` 和 `galleryIdentity` 核对配置、权重内容、有序 ID 与图片内容。匹配后仍要经过 `loadIndex` 校验载荷和映射。
+3. 需要重建时由 `stage` 记录基准版本并取得独立目录。平铺文件只允许读取。
 
 ## 4. 重建索引流程
 
 重建索引的主要阶段对应 `ImageSearchBuildStage`：
 
-1. `LoadingModel`：创建 `ImageSearchFeatureExtractor`，构建或加载模型。
+1. `LoadingModel`：创建 `ImageFeatureEncoder`，构建或加载模型。
 2. `ExtractingFeatures`：按模型 batch 提取图库图片特征，并写入构建期间的临时特征存储。
 3. `BuildingIndex`：按 batch 从临时特征存储构建 Faiss 特征库；CPU 磁盘 IVF 的两次扫描也统一归入此阶段。
 4. `LoadingIndex`：已有索引路径被复用时，按配置加载索引；RAM 索引可迁移到 GPU。
@@ -58,7 +56,7 @@ searcher.buildOrLoad(weights_file, gallery_dir, index_file, rebuild_index, progr
 
 ## 5. 特征提取
 
-`ImageSearchFeatureExtractor` 负责把图片转换成检索向量：
+`ImageFeatureEncoder` 负责把图片转换成检索向量：
 
 1. 构造 `IModelConfig`，开启 `featureOnly`，把 `feature_name` 设置为输出张量。
 2. 将 `model_precision` 传递到底层模型配置；TensorRT 后端会据此选择 FP16/FP32 构建精度。
@@ -67,7 +65,7 @@ searcher.buildOrLoad(weights_file, gallery_dir, index_file, rebuild_index, progr
 5. 调用 `forwardFeatures` 得到指定中间层输出。
 6. 对每条特征按配置做 L1/L2/None 归一化。
 
-连续图片区间通过 `extractBatch(begin, count)` 批量提取；训练采样如果产生非连续下标，会通过 indexed batch 重排为临时批次，避免退化为逐图推理。
+图库先按批次编码并写入暂存文件。非连续的训练采样按行号读取暂存向量。
 
 ## 6. Faiss 索引模式
 
@@ -75,13 +73,13 @@ searcher.buildOrLoad(weights_file, gallery_dir, index_file, rebuild_index, progr
 
 ### RAM IVF-PQ
 
-默认路径是 RAM 常驻的 `IndexIVFPQ`：
+RAM 模式下至多 256 条向量直接使用 `IndexFlatIP`。更大的图库使用 `IndexIVFPQ`。
 
 1. 按图库规模和内存预算选择 `nlist`。
 2. 批量抽样训练特征。
 3. 选择 PQ 子量化器数量和 code 位宽。
 4. 训练 IVF-PQ。
-5. 释放训练样本缓存；按 `model_batch_size` 分批重新提取图库向量，并立即添加到索引。
+5. 释放训练样本缓存；按 `model_batch_size` 分批读取暂存的图库向量，并按原序添加到索引。
 6. 写入 `.faiss`，并在需要时迁移到 GPU Faiss。
 
 ### CPU 磁盘 IVF+Flat
@@ -96,37 +94,25 @@ searcher.buildOrLoad(weights_file, gallery_dir, index_file, rebuild_index, progr
 6. 第二遍按 `model_batch_size` 扫描图库特征，把 ID 和 float code 分组写入 `.ivfdata`。
 7. 重新加载 `.faiss`，并用 `InferRtOnDiskInvertedLists` 挂接 `.ivfdata`。
 
-## 7. 旁路文件
+## 7. 发布和回收
 
-给定索引路径 `<index>.faiss`，模块还会生成：
-
-- `<index>.manifest.json`：记录模型、特征、图库图像 ID 映射、后端、归一化、批量和索引类型。
-- `<index>.faiss.ivfdata`：仅 CPU 磁盘 IVF 模式使用，保存倒排列表中的 ID 和向量编码。
+[IndexGeneration](../internal/IndexGeneration.cpp) 用根锁保护版本解析和提交。特征提取、进度回调、文件刷盘与重新加载均在根锁外执行。`publish` 在锁内核对基准版本后替换指针，仅尝试回收未被占用且不再保留的代。每份快照持有该代的共享租约，覆盖磁盘映射的使用期。部署与恢复见[检索手册](../../docs/manual/components/search.md)。
 
 ## 8. 查询流程
 
-调用：
+[公开契约与迁移说明](../../docs/manual/components/search.md)给出了跨库复用、内容身份、并发和恢复边界。
 
-```cpp
-auto results = searcher.search(query_image, top_k);
-```
-
-查询时流程如下：
-
-1. 校验索引已就绪且 `top_k > 0`。
-2. 如果索引是从磁盘直接加载的，首次查询前懒加载 `ImageSearchFeatureExtractor`。
-3. 对查询图片执行同样的预处理、特征提取和归一化。
-4. 调用 Faiss `search(1, query_feature, top_k, distances, indices)`。
-5. 用 manifest 中的 ID 映射把 Faiss ID 转成调用方提供的图像 ID。
-6. 返回按相似度从高到低排列的 `ImageSearchResult`。
+1. `ImageSearch::Impl::snapshot()` 为单次请求固定 Faiss 索引、设备资源、特征表示与 ID 表。
+2. 对路径或 `cv::Mat` 输入，快照按需取得 `ImageFeatureEncoder`。显式 `encode` 把向量和表示信息交给独立查询对象。
+3. 传入已编码的查询时，先比对表示。所有入口在调度 Faiss 前检查向量长度，GPU 搜索按快照串行使用设备资源。
+4. 过滤无结果的哨兵行，按同一快照的 ID 表解释命中行。构建或加载成功后一次切换快照，旧快照由在途读者保活。
 
 ## 9. 批量和进度
 
 - `model_batch_size` 同时控制模型前向批量和 Faiss 添加/落盘批量。
 - 进度回调的 `processed_count/total_count` 表示当前阶段已经处理的工作单元数量，通常是图片或向量数量，不是 batch 数。
 - `batch_begin` 和 `batch_count` 表示当前完成批次覆盖的图库下标区间或采样数量。
-- 构建索引时不会一次性提取完整图库特征；每批特征提取完成后会立即进入 Faiss 添加或磁盘倒排列表写入流程。
-- RAM IVF-PQ 添加阶段不复用训练样本缓存，训练完成后会释放训练特征，再按图库顺序现提取现添加。
+- 进度回调先于新快照发布。建库临时特征文件与该次待发布索引共用暂存目录。
 
 ## 10. 常见注意事项
 

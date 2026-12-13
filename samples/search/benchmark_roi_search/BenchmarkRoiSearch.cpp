@@ -15,7 +15,6 @@
 #include "../LabelMe.hpp"
 
 #include <faiss/IndexFlat.h>
-#include <faiss/index_io.h>
 #include <faiss/gpu/GpuCloner.h>
 #include <faiss/gpu/GpuIndexFlat.h>
 #include <faiss/gpu/StandardGpuResources.h>
@@ -32,6 +31,7 @@
 #include <iostream>
 #include <numeric>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_set>
@@ -171,7 +171,7 @@ int main(int argc, char *argv[])
              cxxopts::value<std::string>()->default_value("F:/models/dinov3/dinov3_vits16.wts"))
             ("d,dataset", "Dataset directory (shimo-cls)",
              cxxopts::value<std::string>()->default_value("F:/data/\xE5\xBC\x82\xE5\xB8\xB8\xE6\xA3\x80\xE6\xB5\x8B\xE6\x95\xB0\xE6\x8D\xAE\xE9\x9B\x86/shimo-cls/21"))
-            ("index", "Index file path to cache features",
+            ("index", "Index directory to cache features",
              cxxopts::value<std::string>()->default_value("build/benchmark_shimo.faiss"))
             ("rebuild", "Force rebuild index")
             ("max-rois", "Max ROIs to index (0 for all)", cxxopts::value<int>()->default_value("0"))
@@ -196,6 +196,8 @@ int main(int argc, char *argv[])
         const int batch_size = parsed["batch-size"].as<int>();
         const int repeats = parsed["repeats"].as<int>();
         const int device_id = parsed["device"].as<int>();
+        if (repeats < 1)
+            throw std::invalid_argument("--repeats must be positive");
 
         std::cout << std::setfill(' ');
         std::cout << "================================================================================" << std::endl;
@@ -212,6 +214,8 @@ int main(int argc, char *argv[])
             fs::is_directory(dataset_path / "images") ? dataset_path / "images" : dataset_path,
             fs::is_directory(dataset_path / "annotations") ? dataset_path / "annotations" : dataset_path, max_rois);
         const auto t_load_end = Clock::now();
+        if (loaded_rois.empty())
+            throw std::invalid_argument("The benchmark requires at least one annotated ROI");
         const double load_ms = std::chrono::duration<double, std::milli>(t_load_end - t_load_start).count();
 
         std::unordered_set<std::string> unique_images;
@@ -224,7 +228,7 @@ int main(int argc, char *argv[])
         }
         std::cout << "  - Total Images:   " << unique_images.size() << std::endl;
         std::cout << "  - Total ROIs:     " << loaded_rois.size() << std::endl;
-        std::cout << "  - Polygons:       " << polygon_count << " (100% true mask coverage)" << std::endl;
+        std::cout << "  - Polygons:       " << polygon_count << std::endl;
         std::cout << "  - JSON Load Time: " << std::fixed << std::setprecision(2) << load_ms << " ms" << std::endl;
 
 
@@ -268,12 +272,13 @@ int main(int argc, char *argv[])
         std::cout << "  - Backbone Batches:      " << stats.forward_batches << " (batch size=" << batch_size << ")" << std::endl;
         std::cout << "  - Feature Dimension:     " << searcher.featureDim() << std::endl;
 
-        std::unique_ptr<faiss::IndexFlat> cpu_index(
-            dynamic_cast<faiss::IndexFlat *>(faiss::read_index(index_path.string().c_str())));
-        if (!cpu_index)
-        {
-            throw std::runtime_error("Failed to reload exact Faiss index from: " + index_path.string());
-        }
+        auto index = [&] {
+            const auto snapshot = searcher.copyExactFeatures();
+            auto flat = std::make_unique<faiss::IndexFlatIP>(snapshot.dimension);
+            flat->add(static_cast<faiss::idx_t>(snapshot.ids.size()), snapshot.values.data());
+            return flat;
+        }();
+        auto *cpu_index = index.get();
         const int dim = static_cast<int>(cpu_index->d);
         const size_t N_real = static_cast<size_t>(cpu_index->ntotal);
         const float *vectors_data = cpu_index->get_xb();
@@ -282,16 +287,15 @@ int main(int argc, char *argv[])
         std::cout << "\n[Stage 3] Preparing Exact Search Indices on " << N_real << " Real Vectors..." << std::endl;
 
         faiss::gpu::StandardGpuResources res;
-        auto gpu_fp32 = cloneToGpu(cpu_index.get(), &res, device_id, false);
-        auto gpu_fp16 = cloneToGpu(cpu_index.get(), &res, device_id, true);
+        auto gpu_fp32 = cloneToGpu(cpu_index, &res, device_id, false);
+        auto gpu_fp16 = cloneToGpu(cpu_index, &res, device_id, true);
 
-        // 4. Measure Single-Query Latency across Backends on Real Dataset (N = 3315)
-        std::cout << "\n[Stage 4] Single-Query Exact Search Benchmark (N=" << N_real << ", D=" << dim << ", Top-K=10):" << std::endl;
+        const int top_k = static_cast<int>(std::min<size_t>(10, N_real));
+        std::cout << "\n[Stage 4] Single-Query Exact Search Benchmark (N=" << N_real << ", D=" << dim << ", Top-K=" << top_k << "):" << std::endl;
 
         const float *query_vec = vectors_data; // First vector as query
-        const int top_k = 10;
 
-        auto benchQuery = [&](faiss::Index *idx, const char *name, bool is_gpu) -> LatencyStats {
+        auto benchQuery = [&](faiss::Index *idx, bool is_gpu) -> LatencyStats {
             std::vector<faiss::idx_t> indices(top_k);
             std::vector<float> dists(top_k);
 
@@ -317,9 +321,9 @@ int main(int argc, char *argv[])
             return computeStats(times_us);
         };
 
-        const auto cpu_fp32_stats = benchQuery(cpu_index.get(), "CPU FP32", false);
-        const auto gpu_fp32_stats = benchQuery(gpu_fp32.get(), "GPU FP32", true);
-        const auto gpu_fp16_stats = benchQuery(gpu_fp16.get(), "GPU FP16", true);
+        const auto cpu_fp32_stats = benchQuery(cpu_index, false);
+        const auto gpu_fp32_stats = benchQuery(gpu_fp32.get(), true);
+        const auto gpu_fp16_stats = benchQuery(gpu_fp16.get(), true);
 
         std::cout << std::setfill(' ');
         std::cout << std::left
@@ -349,10 +353,11 @@ int main(int argc, char *argv[])
         printRow("GPU FP16", gpu_fp16_stats);
 
         // 5. Accuracy & Precision Consistency Verification (CPU FP32 vs GPU FP32 vs GPU FP16)
-        std::cout << "\n[Stage 5] Precision & Recall Consistency (vs CPU FP32 ground truth over 100 queries):" << std::endl;
-        const size_t test_queries = std::min(size_t(100), N_real);
+        const size_t test_queries = std::min<size_t>(100, N_real);
+        std::cout << "\n[Stage 5] Search consistency vs CPU FP32 over " << test_queries
+                  << " queries (gallery vectors, self included):" << std::endl;
         size_t top1_match_gpu32 = 0, top1_match_gpu16 = 0;
-        double total_top10_recall_gpu32 = 0.0, total_top10_recall_gpu16 = 0.0;
+        double total_recall_gpu32 = 0.0, total_recall_gpu16 = 0.0;
         float max_delta_gpu32 = 0.0f, max_delta_gpu16 = 0.0f;
         double sum_delta_gpu32 = 0.0, sum_delta_gpu16 = 0.0;
         size_t score_comparisons = 0;
@@ -381,8 +386,8 @@ int main(int argc, char *argv[])
             for (auto id : g16_ids)
                 if (cpu_set.count(id))
                     ++overlap_g16;
-            total_top10_recall_gpu32 += static_cast<double>(overlap_g32) / top_k;
-            total_top10_recall_gpu16 += static_cast<double>(overlap_g16) / top_k;
+            total_recall_gpu32 += static_cast<double>(overlap_g32) / top_k;
+            total_recall_gpu16 += static_cast<double>(overlap_g16) / top_k;
 
             for (int k = 0; k < top_k; ++k)
             {
@@ -399,19 +404,19 @@ int main(int argc, char *argv[])
         std::cout << "  - GPU FP32 vs CPU FP32:" << std::endl;
         std::cout << "      Top-1 Match Rate:  " << std::fixed << std::setprecision(2)
                   << (top1_match_gpu32 * 100.0 / test_queries) << "%" << std::endl;
-        std::cout << "      Top-10 Recall:     " << (total_top10_recall_gpu32 * 100.0 / test_queries) << "%" << std::endl;
+        std::cout << "      Top-" << top_k << " Recall:     " << (total_recall_gpu32 * 100.0 / test_queries) << "%" << std::endl;
         std::cout << "      Max Score Delta:   " << std::scientific << std::setprecision(4) << max_delta_gpu32 << std::endl;
         std::cout << "      Mean Score Delta:  " << (sum_delta_gpu32 / score_comparisons) << std::endl;
 
         std::cout << "  - GPU FP16 vs CPU FP32:" << std::endl;
         std::cout << "      Top-1 Match Rate:  " << std::fixed << std::setprecision(2)
                   << (top1_match_gpu16 * 100.0 / test_queries) << "%" << std::endl;
-        std::cout << "      Top-10 Recall:     " << (total_top10_recall_gpu16 * 100.0 / test_queries) << "%" << std::endl;
+        std::cout << "      Top-" << top_k << " Recall:     " << (total_recall_gpu16 * 100.0 / test_queries) << "%" << std::endl;
         std::cout << "      Max Score Delta:   " << std::scientific << std::setprecision(4) << max_delta_gpu16 << std::endl;
         std::cout << "      Mean Score Delta:  " << (sum_delta_gpu16 / score_comparisons) << std::endl;
 
-        // 6. Batched Query Throughput (N = 3315)
-        std::cout << "\n[Stage 6] Batched Queries Throughput (N=" << N_real << ", K=10):" << std::endl;
+        // 6. Batched Query Throughput
+        std::cout << "\n[Stage 6] Batched Queries Throughput (N=" << N_real << ", K=" << top_k << "):" << std::endl;
         std::cout << std::setfill(' ');
         std::cout << std::left
                   << std::setw(10) << "Batch(Q)"
@@ -447,7 +452,7 @@ int main(int argc, char *argv[])
                 return std::chrono::duration<double, std::milli>(t1 - t0).count() / iters;
             };
 
-            const double ms_cpu = timeBatch(cpu_index.get(), false);
+            const double ms_cpu = timeBatch(cpu_index, false);
             const double ms_g32 = timeBatch(gpu_fp32.get(), true);
             const double ms_g16 = timeBatch(gpu_fp16.get(), true);
 
@@ -462,9 +467,8 @@ int main(int argc, char *argv[])
                       << std::endl;
         }
 
-        // 7. Scale Latency Curve (N = 100 -> 100,000, addressing user's 7.68M FLOPs / 1~1.5ms question)
-        std::cout << "\n[Stage 7] Scale Latency Curve & The 7.68M FLOPs Empirical Test:" << std::endl;
-        std::cout << "  (Testing single-query Q=1, K=10 exact search across gallery sizes)" << std::endl;
+        std::cout << "\n[Stage 7] Synthetic gallery latency:" << std::endl;
+        std::cout << "  (Testing single-query Q=1, K=" << top_k << " exact search across gallery sizes)" << std::endl;
         std::cout << std::setfill(' ');
         std::cout << std::left
                   << std::setw(10) << "Size (N)"
@@ -490,7 +494,9 @@ int main(int argc, char *argv[])
             l2Normalize(dst, dim);
         }
 
-        const std::vector<size_t> test_sizes = {100, 500, 1000, N_real, 10000, 20000, 50000, 100000};
+        std::set<size_t> test_sizes = {100, 500, 1000, 10000, 20000, 50000, max_scale_N};
+        if (N_real <= max_scale_N)
+            test_sizes.insert(N_real);
         for (size_t target_n : test_sizes)
         {
             auto sub_cpu = std::make_unique<faiss::IndexFlatIP>(dim);
@@ -534,7 +540,7 @@ int main(int argc, char *argv[])
         }
 
         // 8. D2H / H2D Data Transfer Micro-Benchmark
-        std::cout << "\n[Stage 8] PCIe D2H / H2D Latency for 1 Query Vector (1,536 bytes):" << std::endl;
+        std::cout << "\n[Stage 8] PCIe D2H / H2D Latency for 1 Query Vector (" << dim * sizeof(float) << " bytes):" << std::endl;
         float *d_query;
         cudaMalloc(&d_query, dim * sizeof(float));
         std::vector<float> h_query(dim, 1.0f);

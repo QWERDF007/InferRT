@@ -8,12 +8,20 @@
 #include "ImageSearchFaissIndex.hpp"
 
 #include <inferrt/core/Tensor.hpp>
+#include <inferrt/util/FileManifest.hpp>
+#include <span>
 #include <inferrt/search/ImageSearch.hpp>
 
 #pragma warning(push)
 #pragma warning(disable : 4244)
 #include <faiss/Index.h>
-#include <faiss/gpu/StandardGpuResources.h>
+#if INFERRT_BUILD_TENSORRT
+#    include <faiss/gpu/StandardGpuResources.h>
+#else
+namespace faiss::gpu {
+class StandardGpuResources;
+}
+#endif
 #pragma warning(pop)
 
 #include <filesystem>
@@ -52,7 +60,7 @@ public:
      * ROI 搜索会按图像分组提取特征，但 Faiss ID 仍需保持调用方传入的 ROI 顺序，
      * 因此建库阶段允许分组结果回写到临时特征文件的原始位置。
      */
-    void writeBatchAt(size_t begin, size_t count, const std::vector<float> &features);
+    void writeBatchAt(size_t begin, size_t count, std::span<const float> features);
     void finishWriting();
 
     int featureDim() const noexcept
@@ -84,7 +92,7 @@ private:
  */
 struct FaissIndexBundle
 {
-    std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_resources; ///< GPU Faiss 资源，可为空。
+    std::shared_ptr<faiss::gpu::StandardGpuResources> gpu_resources; ///< GPU Faiss 资源，可为空。
     std::unique_ptr<faiss::Index>                     index;         ///< 可搜索的 Faiss 索引。
 };
 
@@ -146,22 +154,10 @@ FaissBuildSettings faissBuildSettings(const Config &config)
     return {static_cast<const FaissIndexOptions &>(config), config.model_batch_size, config.model_runtime.deviceId(), config.model_precision};
 }
 
-/**
- * @brief 按配置构建 Faiss 索引。
- *
- * 该函数统一封装 RAM IVF-PQ 与 CPU 磁盘 IVF 两条路径，供图像级检索和 ROI 检索复用。
- *
- * @param vector_count 向量数量。
- * @param feature_dim 单条向量维度。
- * @param index_path 输出索引路径。
- * @param config 检索配置。
- * @param load_feature 单条特征加载回调。
- * @param load_feature_batch 连续区间批量特征加载回调。
- * @param load_feature_index_batch 任意下标批量特征加载回调。
- * @param progress_callback 构建进度回调。
- * @return 构建完成的索引包。
- */
-FaissIndexBundle buildConfiguredFaissIndex(size_t vector_count, int feature_dim,
+util::ManifestEntries payloadIdentity(const std::filesystem::path &index, const FaissIndexOptions &config);
+
+// Writes the CPU artifact with target-compatible training settings, without allocating GPU resources.
+std::unique_ptr<faiss::Index> writeConfiguredFaissIndex(size_t vector_count, int feature_dim,
                                            const std::filesystem::path &index_path, const FaissBuildSettings &config,
                                            const LoadFeatureCallback              &load_feature,
                                            const LoadFeatureBatchCallback         &load_feature_batch,

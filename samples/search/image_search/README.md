@@ -42,9 +42,9 @@ DINO weights can be exported from `samples/model/python/dino_gen_wts.py` with
 
 ## Index Reuse
 
-By default, if the specified Faiss index file and its companion path-mapping file already exist, the sample loads them directly and skips rebuilding.
+Pass the same `--index parts.faiss` on each run. The sample reuses the index when the model, feature settings, gallery contents and ordered IDs still match.
 
-Use `--rebuild-index` when the gallery directory has changed and you want to include newly added images.
+Use `--rebuild-index` to force a new version even when the gallery is unchanged.
 
 ## Model And Feature Selection
 
@@ -75,8 +75,6 @@ Common feature keys:
 For DINO image retrieval, prefer `x_norm_clstoken` as the compact global vector.
 Patch-token features can also be indexed, but they flatten to much larger vectors.
 
-Generated files:
+## Moving or upgrading an index
 
-- `*.faiss`: Faiss index file
-- `*.manifest.json`: model, feature, gallery mapping, and configuration metadata
-- `*.faiss.ivfdata`: CPU disk inverted-list data, only when `--index-storage disk` is used
+New `*.faiss` paths are directories. Pause writers and copy the entire directory, including the version pointer, lock files, manifests and any disk inverted lists. Point the sample at the copied directory. A compatible legacy flat index can still be read. Choose a new path to rebuild it. See the [search manual](../../../docs/manual/components/search.md) for recovery steps.

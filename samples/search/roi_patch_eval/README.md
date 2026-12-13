@@ -11,12 +11,15 @@ bank.saveIndex(index_path);
 
 RoiPatchLibrary reader(engine_or_weights, config);
 reader.loadIndex(index_path);
-auto best = reader.search(frame, queries);     // 每个查询默认返回一个样本
-auto ranked = reader.search(frame, queries, 3);
+auto query = reader.encode(frame, queries);   // 原图在此后可以释放
+auto best = reader.search(query);             // 每个区域最多一条命中
+auto ranked = reader.search(query, 3);        // 复用设备特征
 auto groups = reader.cluster(hdbscan_config); // 对库内样本聚类，按追加顺序返回
 ~~~
 
-Top‑K 范围为 1–50，库不足 K 条时返回实际数量。按相似样本排名，同类允许重复；同分按入库行号排序。改变引擎需重新建库。需要传统单向量 Faiss 索引请用 [RoiSearch](../../../src/search/RoiSearchFlow.md)。
+FP8 图库需要权重。新实例不从引擎缓存推断标定，加载索引可恢复峰值。非空图库拒绝重新标定。查询可交给同设备、同表示和相同标定的其他图库，返回该库的 ID。
+
+Top‑K 范围为 1–50，每行最多 K 条有效命中，可能为空。按相似样本排名，同类允许重复；同分按入库行号排序。改变引擎需重新建库。需要传统单向量 Faiss 索引请用 [RoiSearch](../../../src/search/RoiSearchFlow.md)。
 
 ## RTX 4060 实测
 

@@ -9,11 +9,13 @@
 
 #pragma warning(push)
 #pragma warning(disable : 4244)
-#include <faiss/gpu/GpuCloner.h>
+#if INFERRT_BUILD_TENSORRT
+#    include <faiss/gpu/GpuCloner.h>
+#    include <inferrt/model/Utils.hpp>
+#endif
 #include <faiss/index_io.h>
 #pragma warning(pop)
 #include <inferrt/core/Exception.hpp>
-#include <inferrt/model/Utils.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -99,7 +101,7 @@ void FeatureStore::writeBatch(size_t begin, size_t count, const std::vector<floa
     next_write_index_ += count;
 }
 
-void FeatureStore::writeBatchAt(size_t begin, size_t count, const std::vector<float> &features)
+void FeatureStore::writeBatchAt(size_t begin, size_t count, std::span<const float> features)
 {
     if (writing_finished_ || !output_)
     {
@@ -236,8 +238,13 @@ void validateIndexOptions(const FaissIndexOptions &config, const char *owner)
     switch (config.faiss_backend)
     {
     case FaissBackend::CPU:
-    case FaissBackend::GPU:
         break;
+    case FaissBackend::GPU:
+#if INFERRT_BUILD_TENSORRT
+        break;
+#else
+        throw Exception(Status::ERROR_NOT_IMPLEMENTED, "%s requires CPU Faiss in this build", owner);
+#endif
     default:
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported %s Faiss backend", owner);
     }
@@ -284,6 +291,7 @@ const char *indexKindName(const FaissIndexOptions &config) noexcept
 FaissIndexBundle cloneCpuIndexToGpu(const faiss::Index *cpu_index, int device_id,
                                     irt::model::ModelPrecision precision)
 {
+#if INFERRT_BUILD_TENSORRT
     if (!cpu_index)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Cannot clone empty Faiss index to GPU");
@@ -291,7 +299,7 @@ FaissIndexBundle cloneCpuIndexToGpu(const faiss::Index *cpu_index, int device_id
 
     irt::model::setCudaDevice(device_id);
     FaissIndexBundle bundle;
-    bundle.gpu_resources = std::make_unique<faiss::gpu::StandardGpuResources>();
+    bundle.gpu_resources = std::make_shared<faiss::gpu::StandardGpuResources>();
     faiss::gpu::GpuClonerOptions options;
     options.useFloat16 = (precision == irt::model::ModelPrecision::FP16);
     bundle.index.reset(
@@ -301,6 +309,12 @@ FaissIndexBundle cloneCpuIndexToGpu(const faiss::Index *cpu_index, int device_id
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to clone Faiss index to GPU");
     }
     return bundle;
+#else
+    (void)cpu_index;
+    (void)device_id;
+    (void)precision;
+    throw Exception(Status::ERROR_NOT_IMPLEMENTED, "GPU Faiss is not enabled");
+#endif
 }
 
 FaissIndexBundle moveCpuIndexToConfiguredBackend(std::unique_ptr<faiss::Index> cpu_index,
@@ -328,7 +342,15 @@ FaissIndexBundle moveCpuIndexToConfiguredBackend(std::unique_ptr<faiss::Index> c
     return bundle;
 }
 
-FaissIndexBundle buildConfiguredFaissIndex(size_t vector_count, int feature_dim,
+util::ManifestEntries payloadIdentity(const std::filesystem::path &index, const FaissIndexOptions &config)
+{
+    util::ManifestEntries fields{{"index_fnv1a64", util::fileChecksum(index)}};
+    if (useCpuDiskIndex(config))
+        fields.emplace_back("ivf_data_fnv1a64", util::fileChecksum(cpuOnDiskIvfDataPath(index)));
+    return fields;
+}
+
+std::unique_ptr<faiss::Index> writeConfiguredFaissIndex(size_t vector_count, int feature_dim,
                                            const std::filesystem::path &index_path, const FaissBuildSettings &config,
                                            const LoadFeatureCallback              &load_feature,
                                            const LoadFeatureBatchCallback         &load_feature_batch,
@@ -337,11 +359,8 @@ FaissIndexBundle buildConfiguredFaissIndex(size_t vector_count, int feature_dim,
 {
     if (useCpuDiskIndex(config))
     {
-        FaissIndexBundle bundle;
-        bundle.index
-            = buildCpuOnDiskIvfFlatIndex(vector_count, feature_dim, index_path, config.model_batch_size, load_feature,
+        return buildCpuOnDiskIvfFlatIndex(vector_count, feature_dim, index_path, config.model_batch_size, load_feature,
                                          load_feature_batch, load_feature_index_batch, progress_callback);
-        return bundle;
     }
 
     // IVF-PQ is not meaningful for a tiny gallery and its training code requires
@@ -357,8 +376,7 @@ FaissIndexBundle buildConfiguredFaissIndex(size_t vector_count, int feature_dim,
                                    config.faiss_backend == FaissBackend::GPU);
 
     faiss::write_index(cpu_index.get(), index_path.string().c_str());
-    return moveCpuIndexToConfiguredBackend(std::move(cpu_index), config.faiss_backend,
-                                           config.device_id, config.model_precision);
+    return cpu_index;
 }
 
 FaissIndexBundle loadConfiguredFaissIndex(const std::filesystem::path &index_path, const FaissBuildSettings &config)

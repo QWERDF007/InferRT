@@ -7,6 +7,7 @@
 
 #include <inferrt/features/FeatureConfig.hpp>
 #include <inferrt/search/Export.h>
+#include <opencv2/core/mat.hpp>
 
 #include <cstddef>
 #include <cstdint>
@@ -17,7 +18,6 @@
 #include <vector>
 
 namespace irt::search {
-
 
 /**
  * @brief 图像检索特征库条目。
@@ -93,17 +93,21 @@ enum class IndexStorage
     Disk, ///< CPU Faiss 搜索时按需从磁盘读取索引。
 };
 
-/**
- * @brief 图像检索流程的配置项集合。
- */
+/// GPU in native builds, CPU in graph-only builds.
+INFERRT_SEARCH_API FaissBackend defaultFaissBackend() noexcept;
+
+/** Faiss search device and storage policy. */
 struct FaissIndexOptions
 {
-    FaissBackend faiss_backend{FaissBackend::GPU};
+    FaissBackend faiss_backend{defaultFaissBackend()};
     IndexStorage index_storage{IndexStorage::RAM};
 };
 
-struct ImageSearchConfig : features::FeatureExtractionConfig, FaissIndexOptions {};
-
+struct ImageSearchConfig
+    : features::FeatureExtractionConfig
+    , FaissIndexOptions
+{
+};
 
 /**
  * @brief 索引构建阶段或批次推进后的进度信息。
@@ -139,11 +143,22 @@ using ImageSearchBuildProgressCallback = std::function<void(const ImageSearchBui
  *
  * 该类负责从分类、ViT 或 DINO 模型的指定中间层提取特征，按配置做归一化，
  * 构建或加载 Faiss 内积索引，并对查询图片返回 Top-K 相似图片。索引会伴随保存 manifest，
- * 因此后续运行可直接加载已有索引。
+ * 新建的 .faiss 路径为分代目录，旧版平铺文件只读。每次查询持有独立的快照引用。建库与加载由调用方串行提交，允许并发查询。
  */
 class INFERRT_SEARCH_API ImageSearch
 {
+    class Impl;
+
 public:
+    /// 自有查询向量，可跨表示兼容的图库复用。不会保留图像、编码器或索引。
+    class Query
+    {
+        friend class Impl;
+        struct Data;
+        std::shared_ptr<const Data> data_;
+        Query() = default;
+    };
+
     /// 默认检索模型名称。
     static constexpr const char *kDefaultModelName = features::kDefaultFeatureModelName;
 
@@ -186,12 +201,12 @@ public:
     /**
      * @brief 构建或加载图库索引。
      *
-     * 当 `rebuild_index` 为 false 且索引文件及 manifest 均存在且匹配时，会直接加载；
+     * 当 `rebuild_index` 为 false 且当前版本与请求和输入内容匹配时，会直接加载；
      * 否则递归扫描图库目录并重建索引。
      *
      * @param weights_file 模型 `.wts` 权重文件路径。
      * @param gallery_dir 图库目录。
-     * @param index_file Faiss 索引文件路径；为空时使用默认路径。
+     * @param index_file 整图索引路径；为空时使用默认路径。
      * @param rebuild_index 是否强制重建索引。
      * @param progress_callback 可选回调；构建阶段切换或可度量进度推进时调用。
      */
@@ -204,7 +219,7 @@ public:
      *
      * @param weights_file 模型 `.wts` 权重文件路径。
      * @param gallery_dir 图库目录。
-     * @param index_file Faiss 索引文件路径；为空时使用默认路径。
+     * @param index_file 整图索引路径；为空时使用默认路径。
      * @param progress_callback 可选回调；构建阶段切换或可度量进度推进时调用。
      */
     void build(const std::filesystem::path &weights_file, const std::filesystem::path &gallery_dir,
@@ -214,11 +229,11 @@ public:
      * @brief 从显式图片路径列表构建图像检索索引。
      *
      * 向量顺序决定 Faiss id 与图像 ID 的映射关系；当 ``index_file`` 为空时，
-     * 会在当前工作目录下生成时间戳 ``.faiss`` 文件。
+     * 会在当前工作目录下生成时间戳 ``.faiss`` 目录。
      *
      * @param weights_file 模型 `.wts` 权重文件路径。
      * @param gallery_items 待加入索引的图片路径和外部图像 ID 列表。
-     * @param index_file Faiss 索引文件路径；为空时使用时间戳默认路径。
+     * @param index_file 整图索引路径；为空时使用时间戳默认路径。
      * @param progress_callback 可选回调；构建阶段切换或可度量进度推进时调用。
      */
     void build(const std::filesystem::path &weights_file, const std::vector<ImageSearchItem> &gallery_items,
@@ -227,7 +242,7 @@ public:
     /**
      * @brief 从显式图片条目列表构建或加载图像检索索引。
      *
-     * 当 ``rebuild_index`` 为 false 且索引和 manifest 均匹配当前配置及图像 ID 序列时直接加载；
+     * 当 ``rebuild_index`` 为 false 且索引与清单匹配当前配置、有序图像 ID 和内容摘要时直接加载；
      * 否则使用传入条目重建索引。调用方负责保证 ID 顺序稳定且唯一。
      */
     void buildOrLoad(const std::filesystem::path &weights_file, const std::vector<ImageSearchItem> &gallery_items,
@@ -238,7 +253,7 @@ public:
      * @brief 仅加载已有图像索引；校验权重文件与特征配置，不扫描图库或自动重建。编码器延迟至首次图像查询时创建。
      *
      * @param weights_file 模型 `.wts` 权重文件路径。
-     * @param index_file 已存在的 Faiss 索引文件路径；加载时不可为空。
+     * @param index_file 已存在的整图索引路径；加载时不可为空。
      */
     void load(const std::filesystem::path &weights_file, const std::filesystem::path &index_file);
 
@@ -249,6 +264,12 @@ public:
      * @return 按相似度从高到低排列的结果列表。
      */
     std::vector<ImageSearchResult> search(const std::filesystem::path &query_image, int top_k = kDefaultTopK);
+    std::vector<ImageSearchResult> search(const cv::Mat &image, int top_k = kDefaultTopK) const;
+
+    /// 编码期间借用图像。检索同一查询可改变 K，不再读取图片或运行模型。
+    [[nodiscard]] Query                          encode(const cv::Mat &image) const;
+    [[nodiscard]] Query                          encode(const std::filesystem::path &image) const;
+    [[nodiscard]] std::vector<ImageSearchResult> search(const Query &query, int top_k = kDefaultTopK) const;
 
     /**
      * @brief 判断索引是否已经加载或构建完成。
@@ -264,9 +285,9 @@ public:
 
     /**
      * @brief 获取当前索引路径。
-     * @return 索引文件路径；尚未 buildOrLoad 时为空。
+     * @return 索引路径；尚未 buildOrLoad 时为空。
      */
-    const std::filesystem::path &indexPath() const noexcept;
+    std::filesystem::path indexPath() const;
 
     /**
      * @brief 获取当前图库图像 ID 列表。
@@ -295,7 +316,7 @@ public:
     static std::vector<std::filesystem::path> collectGalleryImages(const std::filesystem::path &gallery_dir);
 
     /**
-     * @brief 生成默认索引文件路径。
+     * @brief 生成默认索引目录路径。
      * @param gallery_dir 图库目录。
      * @param model_name 模型名称。
      * @param feature_name 特征名称。
@@ -305,9 +326,7 @@ public:
                                                   const std::string &model_name, const std::string &feature_name);
 
 private:
-    class Impl;
-
-    /// 私有实现，隐藏 Faiss、CUDA、OpenCV 与 TensorRT 细节。
+    /// 私有实现，隐藏索引与设备资源。
     std::unique_ptr<Impl> impl_;
 };
 

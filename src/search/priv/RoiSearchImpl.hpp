@@ -1,6 +1,9 @@
 #pragma once
 
+#include "IndexGeneration.hpp"
+
 #include <inferrt/features/RoiFeatureEncoder.hpp>
+#include <inferrt/util/FileManifest.hpp>
 
 /**
  * @file RoiSearchImpl.hpp
@@ -11,6 +14,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace faiss {
@@ -24,9 +28,13 @@ class StandardGpuResources;
 
 namespace irt::search {
 
-namespace priv {
-struct FaissIndexBundle;
-} // namespace priv
+
+struct RoiSearch::Representation
+{
+    util::ManifestEntries fields;
+    int                   dimension;
+    bool                  operator==(const Representation &) const = default;
+};
 
 /**
  * @brief ``RoiSearch`` 的私有实现。
@@ -44,48 +52,48 @@ public:
                      const std::filesystem::path &index_file, bool rebuild_index,
                      RoiSearchBuildProgressCallback progress_callback);
 
-    void build(const std::filesystem::path &weights_file, const std::vector<RoiSearchItem> &gallery_items,
-               const std::filesystem::path &index_file, RoiSearchBuildProgressCallback progress_callback);
-
     void load(const std::filesystem::path &weights_file, const std::filesystem::path &index_file);
 
-    std::vector<RoiSearchResult> search(const std::filesystem::path &query_image, const RoiSearchBox &roi, int top_k);
+    std::vector<float>           encode(const RoiSearchItem &query);
+    std::vector<float>           encodeByRoiId(int64_t roi_id) const;
+    std::vector<RoiSearchResult> searchVector(const float *query, int top_k) const;
 
-    std::vector<RoiSearchResult> search(const RoiSearchItem &query, int top_k);
+    std::shared_ptr<const Representation> representation() const
+    {
+        return representation_;
+    }
 
     bool                         isReady() const noexcept;
     const RoiSearchConfig       &config() const noexcept;
     const std::filesystem::path &indexPath() const noexcept;
     std::vector<int64_t>         galleryIds() const;
+    ExactFeatures                copyExactFeatures() const;
     int                          featureDim() const noexcept;
 
     features::RoiFeatureWorkStats featureWorkStats() const noexcept;
-    std::vector<RoiSearchResult> searchByRoiId(int64_t roi_id, int top_k);
-    std::vector<RoiSearchResult> repeatSearch(int top_k);
 
 private:
-    void releaseState();
-    std::vector<RoiSearchResult> searchVector(const float* query, int top_k);
-    std::vector<float> last_query_feature_;
-    void buildWithItems(const std::filesystem::path &weights_file, std::vector<RoiSearchItem> gallery_items,
-                        const std::filesystem::path &index_file, RoiSearchBuildProgressCallback progress_callback);
-    void installIndex(const std::filesystem::path &weights_file, const std::filesystem::path &index_file,
-                      priv::FaissIndexBundle bundle, std::vector<int64_t> gallery_ids, int feature_dim,
-                      std::unique_ptr<irt::features::RoiFeatureEncoder> extractor);
-    void ensureExtractor();
+    mutable std::mutex      gpu_search_mutex_;
+    mutable std::mutex      encoder_mutex_;
+    void                    loadGeneration(const std::filesystem::path &weights, const std::filesystem::path &index,
+                                           std::shared_ptr<internal::IndexGeneration> generation, const util::ManifestMap &manifest);
+    void                    ensureExtractor();
     const faiss::IndexFlat *getHostFlatIndex() const noexcept;
 
-    RoiSearchConfig config_{}; ///< ROI 检索配置。
+    std::shared_ptr<internal::IndexGeneration> generation_;
+    std::shared_ptr<const Representation>       representation_;
+    std::string                                 checksum_;
+    RoiSearchConfig                             config_{}; ///< ROI 检索配置。
 
     std::filesystem::path weights_file_; ///< 模型文件路径。
     std::filesystem::path index_path_;   ///< Faiss 索引路径。
 
     std::vector<int64_t> gallery_ids_; ///< 与 Faiss 向量 ID 对应的 ROI ID。
 
-    std::unique_ptr<faiss::IndexFlat>                 host_flat_index_;     ///< CPU 宿主端精确向量索引（供 featureView 及 CPU 零拷贝聚类）。
-    std::unique_ptr<faiss::gpu::StandardGpuResources> faiss_gpu_resources_; ///< GPU Faiss 资源。
+    std::unique_ptr<faiss::IndexFlat>                 host_flat_index_;     ///< GPU 检索时保留精确向量以供按 ID 编码。
+    std::shared_ptr<faiss::gpu::StandardGpuResources> faiss_gpu_resources_; ///< GPU Faiss 资源。
     std::unique_ptr<faiss::Index>                     index_;               ///< Faiss 索引。
-    std::unique_ptr<irt::features::RoiFeatureEncoder>        extractor_;           ///< ROI 特征抽取器。
+    std::unique_ptr<irt::features::RoiFeatureEncoder> extractor_;           ///< ROI 特征抽取器。
 
     int feature_dim_{0}; ///< ROI 特征向量维度。
 };

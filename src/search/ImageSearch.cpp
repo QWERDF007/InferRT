@@ -20,6 +20,14 @@ namespace fs = std::filesystem;
 
 namespace irt::search {
 
+FaissBackend defaultFaissBackend() noexcept
+{
+#if INFERRT_BUILD_TENSORRT
+    return FaissBackend::GPU;
+#else
+    return FaissBackend::CPU;
+#endif
+}
 
 ImageSearch::ImageSearch(ImageSearchConfig config)
     : impl_(std::make_unique<Impl>(std::move(config)))
@@ -67,6 +75,26 @@ std::vector<ImageSearchResult> ImageSearch::search(const fs::path &query_image, 
     return impl_->search(query_image, top_k);
 }
 
+std::vector<ImageSearchResult> ImageSearch::search(const cv::Mat &image, int top_k) const
+{
+    return impl_->search(image, top_k);
+}
+
+ImageSearch::Query ImageSearch::encode(const cv::Mat &image) const
+{
+    return impl_->encode(image);
+}
+
+ImageSearch::Query ImageSearch::encode(const fs::path &image) const
+{
+    return impl_->encode(image);
+}
+
+std::vector<ImageSearchResult> ImageSearch::search(const Query &query, int top_k) const
+{
+    return impl_->search(query, top_k);
+}
+
 bool ImageSearch::isReady() const noexcept
 {
     return impl_ && impl_->isReady();
@@ -77,7 +105,7 @@ const ImageSearchConfig &ImageSearch::config() const noexcept
     return impl_->config();
 }
 
-const fs::path &ImageSearch::indexPath() const noexcept
+fs::path ImageSearch::indexPath() const
 {
     return impl_->indexPath();
 }
