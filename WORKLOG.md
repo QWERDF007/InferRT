@@ -54,6 +54,666 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-14 — M4 多帧 ROI 编码执行轨迹
+
+**目标**　让每个向量能追溯到同次执行的原始帧、区域和批内视图，避免共享实例的累计统计混入其他请求。
+
+**当前状态**　C++ RoiFeatureEncoder 与 Python RoiEncoder 新增 explain 和 trace，共用已有批处理。轨迹按前向顺序给出原图裁剪、输入画布位置和 CUDA 源帧上传下标，保留空帧与坏区域原因。普通批量入口不保存轨迹。计划文本不标识权重内容，轨迹不保留像素、模型或图库。
+
+**验证证据**　先通过 Python 公共接口复现缺少 trace。build/full Release 编译 inferrt_model_py 和 inferrt_test_features，py312 pytest tests/python/test_roi_encoder.py 12/12（真实 DINOv3 S16、YOLOv8n，含共享实例和跨批细节视图），GTEST_FILTER=RoiSemantic*:*FeatureEncoder* 运行 CTest 26/26。build/fs-features 的 inferrt_test_cpu_features 通过 ONNX Runtime 与 OpenVINO。build/rt-install 严格部署、质量检查、独立 C++ features 消费、Python 释放输入后读结果和离线手册构建通过。未跑全库发布矩阵。
+
+**下一步**　沿 RoiSearch 查询实际持有的索引快照核对版本证据，验证换库期间查询与旧结果的归属。真实下游继续作为发布条件。
+
+### 2026-12-14 — M4 单件检测证据与离线重放
+
+**目标**　把一帧像素、实际模板、量具与判定证据保存在同一份可重放记录中，允许显式手动改版对照。
+
+**当前状态**　Python Inspection.record 在像素副本上执行一次诊断检测，写入带摘要的独立 JSON，拒绝覆盖。Inspection.replay 校验后重新执行，返回只读原图、任务、两份证据和按计划顺序定位的首个差异。和 Comparison 共用版本摘要及差异语义。原生 explain 补齐线、宽度与双线的通道及采样设置。限单图无限时，记录需要硬链接，摘要不能认证来源，不自动调参。
+
+**验证证据**
+
+- 公开接口先复现缺少 record、字段排序改变首个差异、NumPy 标量序列化失败和双线通道缺失。py312 pytest tests/python/test_native_vision.py 24/24，含替换像素、模板、结果及已有文件保护。ctest --test-dir build/cpu-vision -C Release 6/6 含重定位。rp-install 严格部署及质量门禁零发现，安装文档和 Python 手册留样示例通过。
+- rp-install 对 assets/pics/shape2.jpg 整图和局部用 NCC 与形状模板各记录一次，在仅含四份记录的目录另起进程重放，四份均一致，含 NCC 多解复核。整图单份约 30 MB，未做跨平台数值复现承诺。
+
+**下一步**　核查 M4 多 ROI 编码与检索的执行解释和诊断，区分可离线复现的信息与需原模型、索引代和设备的部分。完整发布矩阵、多 GPU、真实下游待验。
+
+### 2026-12-14 — M4 分块 QR 与样条残差约束
+
+**目标**　改善曲线拟合的数值稳定性和大样本内存成本，保留公开签名。
+
+**当前状态**　弦长用双精度归一化，Bezier 分块 Householder QR 跨批共享三角系统，按交付控制点重算残差。样条保留带状求解，删除闲置稠密路径，拒绝不可表示的系数或不能兑现的正平滑预算。曲线矩阵共用尺寸检查。
+
+**验证证据**
+
+- C++ 测试先复现弦长错误、聚集参数误判奇异、样条输出溢出和非法尺寸泄漏 length_error。修复后 ctest --test-dir build/cpu-vision -C Release 6/6 通过含重定位，pytest tests/python/test_ops_curve_fit.py tests/python/test_ops_clustering.py 37/37 通过。cv-install 严格部署 9 文件、quality_gates 零发现、安装手册通过。
+- py312 执行 build/cv-photo.py，以 shape2.jpg 的 32 条轮廓共 90869 点对照 SciPy 与 NumPy，控制点和插值最大坐标误差分别为 0.000114 和 0.000224 像素以内，全部满足平滑预算 1。build/cvbench.py 对照 hk-install 和 cv-install，百万点三次拟合 31.362 → 25.786 ms，移除 30.52 MiB 基函数表。平滑耗时略增，未宣称提速。复现见 benchmark/python/README.md。
+
+**下一步**　核对 M4 执行计划解释、诊断导出与确定性重放，优先检查视觉检测在离线重放时对输入和模板身份的验证。完整发布矩阵、多 GPU、真实下游仍待验证。
+
+### 2026-12-13 — M4 大邻域核心距离选择
+
+**目标**　限制 HDBSCAN 大邻域的近邻暂存，验证特征、预计算距离与旧安装包的标签和概率。
+
+**当前状态**　Brute 和预计算入口在有效 k 超过 160 时分批处理 32 行，按行选择第 k 小距离。保留原点对的向量分组与标量尾部，已有缓存时复用严格上三角。k 较小时沿用两端共享更新，k=1 且无需缓存时直接得到零核心距离。独立的余弦及一般幂距离缓存仍为二次空间。
+
+**验证证据**
+
+- py312 独立进程以种子 16 生成 2048 × 3 标准正态 float32，Brute 欧氏 k=1024，调用前后 peak_wset 增量从 16.08 降到 0.73 MiB，实验上限 8 MiB 先失败后通过。benchmark/python/benchmark_dense_clustering.py --neighbors 192 四组结果摘要相同，切换点及反例见同目录 README。
+- build/hkgrid.py 对照 cl-install 和 hk-install，672 组结果总摘要相同。ctest --test-dir build/cpu-vision -C Release 全部 6 项通过，含安装重定位。pytest tests/python/test_ops_clustering.py 26 项通过。hk-install 严格部署 9 文件，quality_gates 零发现，安装文档检查通过。
+
+**下一步**　M4 转向 Bezier 与 B 样条拟合，核对病态输入、残差及大点集暂存。完整发布矩阵、多 GPU 与真实下游尚待验证。
+
+### 2026-12-13 — M4 稠密聚类与对称距离
+
+**目标**　减少 DBSCAN 重复合并和 HDBSCAN 距离副本，保持边界点、核心下标与成员概率一致。
+
+**当前状态**　DBSCAN 三条路径共享核心连通与边界归属，全部核心连通后停止合并。暴力扫描仅在已有 min_samples 个覆盖全体的邻居时提前交付全核心单簇。HDBSCAN 余弦与一般幂距离缓存改为双精度严格上三角，复用生成树实现。两个入口统一拒绝非法选簇方式。距离缓存仍为二次空间。
+
+**验证证据**
+
+- TestHDBSCAN 新用例先复现两入口接受未知枚举。修复后 ctest --test-dir build/cpu-vision -C Release 全部 6 项通过，含安装重定位。py312 运行 pytest tests/python/test_ops_clustering.py 共 26 项通过，含资产数据与 sklearn 对照。build/cl-install 严格部署 9 文件，quality_gates 零发现，build_docs 安装检查通过。
+- build/clgrid.py 比较 gf-install 和 cl-install 的 1728 组结果，标签及核心下标或概率合并摘要一致。benchmark/python/benchmark_dense_clustering.py 五组摘要分别一致，4096 点稠密单簇 Brute 中位数 221.215 → 0.740 ms，3072 点余弦进程峰值 108.89 → 73.04 MiB。条件见同目录 README，不外推至稀疏数据。
+
+**下一步**　核查大 min_samples 下 SmallestKDistances 的 n × k 工作区和更新代价，补稀疏、多簇及高维基准。完整发布矩阵、多 GPU 和真实下游仍待验。
+
+### 2026-12-13 — M4 稳健直线与圆拟合
+
+**目标**　让拟合迭代开销随实际选点数变化，保留原始下标与几何诊断，修复退化输入误判。
+
+**当前状态**　裁剪使用视图，稀疏取样只收集入选点。迭代复用权重与中位数缓冲，圆拟合拒绝步长后复用法方程。补足算法、裁剪因子、残差门限和角度检查。重复小数坐标不再被误拟合为直线。参数及结果约定见[视觉手册](docs/manual/components/vision.md)。
+
+**验证证据**
+
+- 新增测试先复现非法参数不报错、十个相同小数点能拟合直线、无穷角度参与覆盖率计算。修复后 C++ 视觉 34 项通过。ctest --test-dir build/cpu-vision -C Release 全部 6 项通过，含重定位。build/gf-install 部署 9 个文件，quality_gates 零发现，安装文档检查通过。
+- [FitPoints](benchmark/shape_template/README.md) 七轮中位数，8192 点取 64 点，直线 148.294 → 15.642 µs，短弧 844.521 → 35.896 µs。build/gf-{old,compact,reused,final}.json 保存分阶段结果。build/gf-memory-user 独立进程 200 万点取 64 点的峰值工作集增量从 32,063,488 降至 61,440 字节。
+- build/gf-user 独立程序对比 build/ml-install 与 build/gf-install，13 种算法、702 行有效输入的几何、残差和内点下标输出哈希相同。build/gf-photo.py 的 24 项读数与诊断及 paired_gauge.py 的 1800 行结果一致。
+
+**下一步**　M4 转向聚类近邻与距离计算，优先核查稠密邻域的临时内存和边界距离一致性。完整发布矩阵、多 GPU 和真实下游待验。
+
+### 2026-12-13 — M4 多量具帧通道与卡尺滤波复用
+
+**目标**　减少多量具整帧转换和逐卡尺重复生成导数核，保留不同通道、极性及缺测语义。
+
+**当前状态**　Inspection、MetrologyModel 和 DistanceGauge 在本次调用内按需共享图像通道，最多暂存三个单通道平面。量具内共用滤波参数与导数核，网格按校验后的数量预分配。剖面仍按几何独立采样。非法通道和超出 int 的采样轴在边界拒绝。
+
+**验证证据**
+
+- 两条公开接口回归分别复现非法通道静默读取和超大预算触发 std::length_error，修复后 C++ 视觉 30 项通过。ctest --test-dir build/cpu-vision -C Release 全部 6 项通过，含安装重定位。build/ml-install 严格部署 9 个文件，质量检查零发现，安装文档验证通过。
+- [InspectLines](benchmark/shape_template/README.md) 七轮中位数，1080p BGR 十六线 8.039 → 1.479 → 1.270 ms，灰度十六线 0.933 → 0.918 → 0.777 ms。原始数据 build/ml-{old,frame,final}.json。
+- build/nc-install 对比 build/ml-install，build/ml-photo.py 在 shape2 原图、灰度、BGRA 和空白帧的 24 项线、宽度和间距读数与诊断 JSON 一致。paired_gauge.py 两档阈值的 1800 行 CSV 哈希一致。
+
+**下一步**　M4 检查 GeometryFit 的稳健拟合迭代及临时向量开销，用短弧、离群点与退化几何验证。完整发布矩阵、多 GPU 和真实下游待验。
+
+### 2026-12-13 — M4 NCC 固定角度响应和亚像素精化
+
+**目标**　在不改变候选顺序、评分和位姿的前提下减少同层模板旋转与重复线性化。
+
+**当前状态**　NccModel 在单次查找内复用固定角度的当前层模板，逆组合精化按需建立一份模板统计。并行角度扫描独立构造，未改公共接口或存储格式。[基准和复现参数](benchmark/shape_template/README.md)已更新。
+
+**验证证据**
+
+- Release 的 inferrt_benchmark_shape_template --benchmark_filter=NccCopies 七轮中位数，二次插值 9.48 → 8.14 ms，高斯–牛顿 17.35 → 13.16 ms。本轮两项耗时降幅超过 5% 的检查从失败转为通过。原始记录 build/nc-{old,final}.json。
+- repeated_search.py --matcher NccMatcher --repeats 3 对 build/rep-install 和 build/nc-install 按旧新新旧实测，四次直查 938.97 → 826.13 ms，含准备的四查 912.30 → 778.49 ms，全部命中和矩阵一致。build/nc-user 独立消费程序对比两包的固定/变化角度、掩膜、层数和两种精化共 512 行中心、角度与得分，十六进制输出 SHA256 一致。
+- ctest --test-dir build/cpu-vision -C Release 全部 6 项通过，含新增反相双目标亚像素测试和重定位。严格部署 9 个文件，quality_gates 零发现。
+
+**下一步**　M4 对照 Caliper 与 MetrologyModel 多量具重复采样，先验证共用几何时的边缘极性、越界、缺失读数及耗时。完整发布矩阵、多 GPU 和真实下游待验。
+
+### 2026-12-13 — M4 同图多次模板搜索
+
+**目标**　为 Shape 和 NCC 提供显式的同帧特征复用，保留相机缓冲区改写后的直查语义。
+
+**当前状态**　C++ 与 Python 支持 matcher.prepare(image) 后重复 find。模板和金字塔特征由快照持有，掩膜、排除和候选上限逐次指定。没有自动调参。见[手册](docs/manual/components/vision.md)和[实测](benchmark/shape_template/README.md)。
+
+**验证证据**
+
+- tests/python/test_native_vision.py 先因缺少 prepare 失败 4 项，构建后 20 项全过，覆盖非连续灰度与彩色帧、改写、释放、错误恢复和并发。ctest --test-dir build/cpu-vision -C Release 全部 6 项通过，含安装重定位。
+- 安装 build/rep-install 并严格部署 9 个文件，quality_gates 零发现。独立 build/rep-user 只消费 InferRT::vision 编译运行通过，安装版形状和 NCC 样例分别训练及搜索成功，build_docs 安装验证通过。
+- repeated_search.py 对比 build/aw-cpu-install 与 build/rep-install。无亲和限制出现跳变，固定 0xFFFF 后三路径轮换各九组，逐字段一致。四次搜索中位数 Shape 385.51 → 236.28 ms，NCC 940.49 → 915.22 ms，后者波动重叠。原始记录 build/rep-{ShapeMatcher,NccMatcher}-{0,1,2}-{0,1,2}.json。
+
+**下一步**　M4 检查 NCC 候选响应的重复计算及临时分配，保持候选顺序与精度。完整发布矩阵、多 GPU 和真实下游尚待验收。
+
+### 2026-12-13 — M4 成对检测流样例与取消后立即重新提交
+
+**目标**　独立安装后用 C++ 和 Python 执行同一组检测任务，验证队列在取消后恢复准入。
+
+**当前状态**　[检测样例](samples/engine/detection_stream) 使用 OpenCV、两帧窗口和相同输出格式，安装包内附独立 CMake 工程。[调度器](src/engine/priv/EngineScheduler.cpp) 在同一准入锁内仲裁取消并移除排队帧，唤醒生产者后在生命周期锁与队列锁外释放输入。已派发输入由执行器继续持有。
+
+**验证证据**
+
+- 安装联跑复现取消后下一帧报 queue is full。[不启动工作线程的回归](tests/engine/TestEngineScheduler.cpp) 修复前 pendingRequests 为 1，修复后立即可提交并释放外部 owner。ctest --test-dir build/full -C Release -R '^inferrt_test_engine$' 169 通过，1 项多 GPU 跳过。YOLOv8n 容量 1 连续取消 500 次，末帧成功，队列归零。
+- build/pair-install 严格部署 50 文件。独立工程 build/pair-client 使用安装目录、CUDA 13.5、OpenCV 构建。限制 PATH 后，bus、空白、dog 三帧 C++ 与 Python 分别输出 5、0、4 框，逐行一致。使用 INFERRT_TEST_YOLOV8N_ENGINE=build/inspection-yolo-55c7ce44-32d0-4854-bc35-836e1e1baa6d/yolov8n.engine 的绝对路径，test_detector.py 中 test_detection_stream_samples 与 test_yolo_engine_on_two_distinct_images 2/2。安装脚本和 stream_types.py 通过 mypy --strict，离线手册及安装质量门禁通过。
+
+**下一步**　M4 优先建立形状和 NCC 模板重复搜索的同输入基线，再评估金字塔复用。全量发布矩阵、真实多 GPU 和真实下游待验。
+
+### 2026-12-13 — M4 Python 图像流和特征流可等待接口
+
+**目标**　保留现有 submit、result 和取消语义，让四类请求能在 asyncio 中直接等待，并在安装后推断结果类型。
+
+**当前状态**　[共享绑定](src/python/PyImageStream.hpp) 支持 await 和 async with。Python 3.9+ 默认线程池执行 result 和退出时的 close，创建流和提交仍同步。取消等待不会取消引擎任务，已经运行的后台等待仍占用线程。[_streams.pyi](src/python/_streams.pyi) 仅覆盖分类、检测、实例分割和整图编码链路，其他原生导出仍动态定型。手册见 [Python](docs/manual/components/python.md)。
+
+**验证证据**
+
+- 改动前异步用例 3 失败，mypy 严格检查 8 错误。修复旧进程退出测试对旁置 engine 的依赖，改为禁用特征缓存、删除测试权重再复用已加载计划。
+- full、cpu-vision 重建 Python 目标并安装到 build/aw-install、aw-cpu-install，严格部署 50 和 9 文件，质量门禁零发现。CPU 包可导入 ShapeMatcher 且没有 Classifier。py312 使用 build/aw-types 内的 mypy --strict 同时检查 tests/packaging/stream_types.py 与安装的 _streams.pyi 通过。
+- 安装包执行 pytest 选中 image_stream、encoder 流及空间张量、YOLOv8n 检测、RF-DETR-Seg Nano 实例回归，18 通过、17 未选，见 build/aw-suite.log。加强并发等待和异常退出后定向 4 通过、30 未选，含 DINOv3 CPU 与 CUDA 预处理。手册异步示例用本地 YOLO 引擎执行，bus.jpg 整图 5 框、裁剪 3 框。离线手册构建通过。
+
+**下一步**　继续 M4 的成对 C++ 与 Python 样例、其他公开接口类型覆盖和性能基线。未运行全量发布矩阵，真实下游仍为发布条件。
+
+### 2026-12-13 — M3 首次建库与缓存目录的逐级持久化
+
+**目标**　保证 POSIX 首次建库和获取缓存构建锁时，新建路径的每级目录项都有对应的父目录同步。
+
+**当前状态**　[ensureRoot](src/internal/IndexGeneration.cpp) 供 stage 和 lockBuild 共用。逐级创建并同步父目录，失败时仅尝试撤销本次创建的空目录，未切换 CURRENT。已有目录视为持久化起点。Windows 仍走 create_directories。见[恢复边界](docs/manual/reference/public_contracts.md)。
+
+**验证证据**
+
+- 两个入口均先复现父目录未同步仍能提交。WSL build/pa-linux/b 为独立 CMake 探针，ctest -R generation_recovery 1/1。两条路径各在三级父目录连续注入两次 EIO，12 次拒绝发布，解除后重试成功。check_disk_full.sh 通过。check_ext4_recovery.sh build/pa-linux-probe pc 三轮四时点共 12 次，依次恢复新、旧、旧、新，均能再提交且 e2fsck 通过。证据在 build/pa-ext-*.log。
+- Windows full 恢复 1/1，fs-search 关闭 CUDA、TensorRT，恢复及 CPU 特征 3/3。沿用 gr 权重环境，隔离 build/pa-test-cache，重建并定向执行 features 和 search，10/10 无跳过。build/pa-m3-test.log 覆盖整图 A/B/A 与内容身份、ROI 并发换库与取消、Patch 独立查询、DINO 回调换代与失效写入。离线手册及安装质量检查通过。
+
+**下一步**　进入 M4，先核查 Python 图像与特征请求等待、取消和流关闭语义，补可等待接口与类型提示。M3 仓内定向验证不代表完整发布矩阵，Linux 全 SDK、物理无 GPU 主机及真实下游仍待验证。镜像回放不覆盖硬件断电。
+
+### 2026-12-13 — M3 验证跨目录发布和 ext4 日志回放
+
+**目标**　检验指针切换后目录同步失败时的回收行为，模拟三个提交时点的未正常卸载。
+
+**当前状态**　[发布实现](src/internal/IndexGeneration.cpp) 在 POSIX 上依次同步根目录和候选目录，再回收旧代。任一同步失败均保留恢复文件，已可见的提交不抛失败。[Linux 探针](tests/packaging/GenerationSync.cpp) 仅在测试目标链接时截获 fsync。复现入口见[公共契约](docs/manual/reference/public_contracts.md)。
+
+**验证证据**
+
+- 先复现 reclaimed backup without syncing the rename source。WSL Ubuntu 22.04 用独立 CMake 构建 core 状态、分代库并纳入 tests/packaging，ctest -R generation_recovery 1/1，源和目标目录 EIO 后均保留备份，下一次提交恢复回收。check_disk_full.sh 通过。Windows build/full 重编探针并复跑同名 CTest 1/1。
+- WSL 私有挂载下执行 bash tests/packaging/check_ext4_recovery.sh build/sy-linux-probe pc 三轮。每轮封存后读旧、重命名未同步读旧、正常提交后读新，9/9 可再次提交且 e2fsck -fn 通过。使用 Faiss 布局哨兵文件，镜像复制允许内核写回，不证明硬件断电安全。安装质量门禁、离线文档和 diff --check 通过，未重跑完整矩阵。
+
+**下一步**　核查 M3 其余门槛，重点检查首次创建多级索引目录时的父目录持久性。完整 Linux SDK 与真实下游仍待发布验证。
+
+### 2026-12-13 — M3 守住磁盘写满和进程中断时的版本边界
+
+**目标**　防止失败的候选切换当前版本，验证磁盘已满时重启仍能恢复写入。
+
+**当前状态**　[分代管理](src/internal/IndexGeneration.cpp) 区分写入、封存与读取。只有成功封存才可发布，提交锁内再核对基准版本、指针、租约文件与载荷。各格式仍负责内容核验。[恢复检查](tests/packaging/generation_recovery.cmake) 用独立进程和小文件覆盖四种格式，另有[隔离磁盘入口](tests/packaging/check_disk_full.sh)。
+
+**验证证据**
+
+- 修复前 Windows 可发布未封存候选，Linux 可发布封存失败的候选。WSL Ubuntu 22.04 用 g++ 独立编译 core 状态实现、IndexGeneration 和 GenerationRecovery，执行 bash tests/packaging/check_disk_full.sh /tmp/tmp.4eU4WRB8jO/probe。Faiss、DINO、引擎和可移植图分别通过封存后退出、元数据写满、载荷写满后退出及重启回收，私有 tmpfs 限 1 MiB。
+- 复用上条模型并隔离 build/gr-test-cache。ctest --test-dir build/full -C Release -R '^inferrt_test_' 10/10，GTest 6497 通过、663 跳过。CPU 检索配置 9/9，独立 ONNX Runtime 和 OpenVINO 消费通过。增强探针后两个配置均重编并单独复跑恢复脚本通过。
+- full 安装重定位、离线文档和安装质量检查通过。三后端安装的 owned_dynamic_cache 2 通过、7 未选。tests/tools 84 通过、6 子测试通过、1 因 Windows 符号链接权限跳过。
+
+**下一步**　验证提交点附近的断电模拟和文件系统持久性。进程退出不覆盖物理断电。Linux 全 SDK、真实下游保留为发布验证。
+
+### 2026-12-13 — M3 统一 ROI Patch 和可移植图的构建缓存
+
+**目标**　让方形 Patch 引擎和原生权重生成的 ONNX 图支持只读来源、搬迁复用及中断恢复，隔离显式文件导出。
+
+**当前状态**　[BuildCache](src/internal/BuildCache.hpp) 持有请求锁和版本租约，复用分代发布、校验和预算回收。Patch 与 TensorRT 特征共用同一根下的引擎预算，可移植图独立使用 INFERRT_GRAPH_CACHE_BYTES。自动构图不再占用权重旁的同名文件，也不再启用旁置 OpenVINO 编译缓存。[显式保存](src/model/priv/IModelImpl.cpp) 使用独占暂存目录，已有导出须有配套摘要才允许覆盖。显式导出仍按文件替换，不支持同路径并发写入，见[缓存契约](docs/manual/concepts/runtime_and_weights.md)。
+
+**验证证据**
+
+- [Patch 回归](tests/features/TestRoiPatchLibrary.cpp) 先复现损坏后原地覆盖和缓存路径被占用时抛错。完整配置沿用上条模型并隔离 build/pc-test-cache，ctest --test-dir build/full -C Release -R '^inferrt_test_' 9/9，6497 通过、663 跳过，含 FP8 标定切换。最后补强显式 ONNX 导出后重建安装，整图与 Patch 定向 3/3。
+- full 默认关闭两种图后端，首次可移植图测试跳过 2 项。另用 full 预设在 build/pc-tri 启用 ONNX 和 OpenVINO，关闭搜索、测试、基准和示例。先复现同名图阻断、用户临时文件被覆盖、孤立清单被替换。build/pc-tri-install 安装后 pytest tests/python/test_portable_weights.py -k owned_dynamic_cache --inferrt-compare-runtime=onnx,openvino --inferrt-compare-devices=cpu 2/2，另 7 项未选。test_engine_cache.py 5/5。
+- build/pc-graph/verify.py 用 DINOv2 ViT-S/14 两份只读来源副本，在 CURRENT.next 出现时杀掉自建写进程。重启两后端并发只产生一个 88251451 字节图，无残留候选，跨路径命中与无缓存对照通过，输出最大绝对差 2.69413e-05。临时目录权限已恢复。
+- CPU 检索 8/8，双图后端独立消费通过。完整与三后端分别严格部署 50、67 个文件，质量门禁、完整包重定位、离线手册与 git diff --check 通过。tests/tools 84 通过、1 项权限跳过、6 子测试通过。
+
+**下一步**　对照重构方案 M3 交付门槛核查磁盘满与提交中断测试，重点覆盖候选已刷盘但尚未切换指针时的旧代可用性。物理断电、完整 Linux SDK、真实下游和发布矩阵未验证。
+
+### 2026-12-13 — M3 只读来源、特征缓存搬迁与跨请求回收
+
+**目标**　模型目录无写权限时也能复用引擎，避免搬迁重建和外置权重变化后误用旧结果。
+
+**当前状态**　[IModelImpl](src/model/priv/IModelImpl.cpp) 以内容和构建请求定位用户缓存，清单保留首次构建位置，命中日志报告当前路径。TensorRT 普通与特征模式均保守绕过可能引用外部数据的 ONNX。[IndexGeneration](src/internal/IndexGeneration.cpp) 按最近使用时间尝试回收，跳过在用、构建中和混有未知文件的代。默认 4 GiB 软预算，只统计引擎。配置和兼容范围见[运行时手册](docs/manual/concepts/runtime_and_weights.md)。
+
+**验证证据**
+
+- [编码器测试](tests/features/TestImageFeatureEncoder.cpp) 先复现改名重建和超预算不回收，再验证改名命中、保护陌生文件、缩减预算、禁用、单件超限与淘汰后再建。[Python 缓存测试](tests/python/test_engine_cache.py) 只换 weights.bin 时普通与特征模式均曾返回 2 而非 9。修复后 build/cc-install 独立运行 pytest tests/python/test_engine_cache.py 5/5。
+- build/cc-pair 独立消费者用 DINOv3 ViT-S/16、shape1 和 shape2。临时禁止测试目录创建文件和子目录，确认写入失败后用原图和改名副本双进程冷启动，共构建 2 次，ROI 矩阵字节一致，暖启动 3 次命中。终止新内容写进程并重启，无残留候选，原内容仍 3 次命中。已恢复测试目录权限。初次多请求压力试验发现旧版本被锁住时闲置 ROI 会被淘汰；隔离为单请求，90000000 字节预算下分别占用 LEASE 和 BUILD，3 个引擎保留，解锁后剩 1 个共 87260588 字节。
+- 另用隔离 LOCALAPPDATA 验证默认路径二次命中。完整配置沿用上条模型，INFERRT_CACHE_DIR 指向 build/cc-test-cache，ctest --test-dir build/full -C Release -R '^inferrt_test_' 9/9，6497 通过、663 跳过。CPU 双图运行时检索配置 8/8，独立消费者通过。严格部署 50 文件，重定位、质量门禁、手册和 git diff --check 通过。tests/tools 84 通过、1 项符号链接权限跳过、6 子测试通过。
+
+**下一步**　继续核查 M3 的独立 ROI Patch 缓存与可移植图写入边界。当前用户预算只适用于 TensorRT 特征引擎，回收后保留锁目录。ONNX 的 location 字节串可能误判而禁用缓存。物理断电、Linux、真实下游和完整发布矩阵未验证。
+
+### 2026-12-13 — M3 TensorRT 特征引擎按请求分代复用
+
+**目标**　同一模型交替用于整图和区域检索时，避免缓存互相覆盖，并在进程中断后保留可用版本。
+
+**当前状态**　[IModelImpl](src/model/priv/IModelImpl.cpp) 的 TensorRT featureOnly 分支按构建请求分目录，持有独立构建锁并通过 [IndexGeneration](src/internal/IndexGeneration.cpp) 发布引擎和清单。命中前核对源与引擎内容，无法预留时在内存构建。普通模型和显式 save 路径不变。见[缓存契约](docs/manual/concepts/runtime_and_weights.md)。
+
+**验证证据**
+
+- [双端口回归](tests/features/TestImageFeatureEncoder.cpp) 修复前期望两个引擎实际一个。修复后 A/B/A 无改写，截断 A 后发布新代且 B 未改写，旧平铺文件保留，拒绝隐藏输出。最后补强的断言以 inferrt_test_features --gtest_filter=ImageFeatureEncoderTest.Selects* 单独复验通过。
+- build/fc-install 独立 CMake 消费者用 DINOv3 ViT-S/16 双输出 ONNX 副本和 shape1、shape2 运行 build/fc-pair/verify.py。两个进程冷启动共构建 2 次，ROI 矩阵字节一致。暖启动命中 3 次。修改图元数据后在 CURRENT.next 出现时终止写进程，两份 CURRENT 不变。还原模型零重建，再次更换后重建 2 次，无遗留候选。另用普通文件占住缓存目录，内存构建和 GPU 检索成功，原文件保留。
+- 沿用上条模型环境，ctest --test-dir build/full -C Release -R '^inferrt_test_' 9/9，6496 通过、663 跳过。纯 CPU 检索配置 CTest 8/8，两种图运行时独立消费通过。完整安装严格部署 50 文件，重定位、质量门禁、离线手册、git diff --check 通过。安装包 pytest tests/python/test_engine_cache.py 3/3，tests/tools 84 通过、1 项符号链接权限跳过、6 子测试通过。
+
+**下一步**　缓存仍依附来源路径，跨请求未设总容量。按重构方案 3.5 验证只读来源的独立缓存、同内容搬迁与容量回收，保持显式保存路径稳定。物理断电、Linux、真实下游与发布矩阵未验证。
+
+### 2026-12-13 — M3 同一 ONNX 图跨运行时编码和检索
+
+**目标**　让完整 TensorRT 包与仅图后端包使用同一份外部图，按名称分别抽取整图和区域特征。
+
+**当前状态**　[ONNX 构建](src/model/priv/ONNXModel.cpp) 在特征模式下要求单个同名输出，解析后仅保留已导出的指定端口。单输入、固定 CHW 的动态批图使用实际输入名称与尺寸，复用 TensorRT 批次配置。重开引擎同步特征名。[区域编码](src/features/RoiFeatureEncoder.cpp) 仅在原生权重路径补预设边长。使用方法见[特征手册](docs/manual/components/features.md)。
+
+**验证证据**
+
+- [特征测试](tests/features/TestImageFeatureEncoder.cpp) 与独立 CPU 消费者共用双输出动态图。修复前创建时抛出 ONNX TensorRT 不支持动态批，修复后验证批上限 2、三张图尾批、ROI 按图尺寸编码、缓存重开和拒绝未导出的 avg。完整配置沿用上条权重环境，ctest --test-dir build/full -C Release -R '^inferrt_test_' 9/9，6496 通过、663 跳过，新增的缓存重开与隐藏层断言另行定向复验通过。
+- build/eg-pair 的独立 C++ 消费者使用同一份 dinov3_vits16.features.onnx 和 shape1.jpg、shape2.jpg，分别导出两行 384 维整图及 ROI 向量。以 ORT CPU 为参考，OpenVINO CPU 最大绝对差 4.974e-7、2.683e-7 以内，TensorRT 11.5 为 1.663e-4、1.161e-4 以内，最低余弦相似度 0.99999947 以上。ORT 与 TensorRT 交叉载入图库并重新编码查询，整图和 ROI 首位 ID 正确。仅验证这组输入，不推断召回率或逐位等价。
+- 并行矩阵首次运行时三个 util 测试进程争用同名临时目录，改用随机名称并以独占创建成功为准。并行复验 fs-ort、fs-ov、fs-search 各 8/8，fs-features 7/7，独立消费者通过。完整包重定位、手册与四包头清单、完整和 CPU 双后端质量门禁、git diff --check 通过。tests/tools 84 通过、1 个符号链接权限跳过、6 子测试通过。
+
+**下一步**　build/eg-test.log 第 37 行命中已有缓存，第 40 行切换 ROI 后重建。同图切换输出仍共用一个引擎缓存路径，下一步核查交错重用、并发写入与中断发布。未验证物理断电、完整 Linux SDK、真实下游和发布矩阵。
+
+### 2026-12-13 — M3 中断建库的空间恢复与跨构建互读
+
+**目标**　解决写满磁盘后残留候选阻塞重建的问题，保持旧版可读和并发提交隔离。
+
+**当前状态**　[分代发布](src/internal/IndexGeneration.cpp) 在根锁内确认当前版本后，先尝试回收带 CURRENT.next、能独占 LEASE、只含已知普通文件的同格式无主候选，再分配新目录。旧的已发布代仍只在提交成功后回收。[跨进程测试](tests/packaging/search_recovery.cmake) 使用公共 ImageSearch 磁盘 IVF，在最终回调直接退出进程，检查反复中断、未知文件、活跃候选、读者跨代和重开。操作说明见[检索手册](docs/manual/components/search.md)。
+
+**验证证据**
+
+- 修复前 ctest --test-dir build/fs-search -C Release -R inferrt_search_recovery 第 2 次退出遗留 2 份候选。修复后 Windows Release 的 fs-search、fs-ort、fs-ov 各 8/8，fs-features 7/7，均含迁移安装和单独编译的消费者。四包仅系统 PATH 实测，手册与头清单校验通过。
+- WSL Ubuntu 22.04 在独立 unshare -Urnm 中用两个 2 MiB tmpfs 直接运行共享发布实现（build/rec_space.cpp、build/rec_space.sh）。实际 ENOSPC 后子进程退出 73，剩余 0 字节，旧库可读。修复前写入重试失败，修复后 Faiss 与 DINO 两种布局均能重建。再次写满使 seal 无法写入 PREVIOUS，提交被拒，原版本仍可读，下一次提交及跨代读者验证通过。
+- build/rec-remote/verify.py 通过独立 ROI 消费进程验证初建和重建中断、过期写入拒绝、旧读者跨两代及退出回收。build/rec-pair 使用 shape1、shape2 和 DINOv3，ONNX Runtime + CPU Faiss 与 TensorRT + GPU Faiss 双向载入对方创建的图库。整图检查 2 个 ID 和维度，精确 ROI 离线按 ID 查询，两个方向各 768 个浮点值逐字节相同。没有比较不同后端重新编码的数值。
+- 沿用前条权重环境，ctest --test-dir build/full -C Release -R '^inferrt_test_' 9/9，6495 通过、663 跳过。完整及 CPU 双后端质量门禁零发现，完整安装重定位通过。tests/tools 84 通过、1 个符号链接权限跳过、6 子测试通过，git diff --check 通过。
+
+**下一步**　M3 继续检查仅图构建与原生构建对相同外部图的输入尺寸、输出名及编码契约，再验证真实进程在版本切换边界退出。物理断电、完整 Linux SDK、真实下游及完整发布矩阵未验证。
+
+### 2026-12-13 — M3 外部图的 CPU 特征、聚类和图库检索
+
+**目标**　让 C++ 应用通过 OpenCV、ONNX Runtime 或 OpenVINO、CPU Faiss 完成整图和 ROI 检索，也能单独部署无 Faiss 的编码与聚类。
+
+**当前状态**　[特征提取](src/features/priv/ImageFeatureExtractor.cpp) 采用 core 形状和共享计划，外部图按名选择已导出的特征。仅图后端的 features 安装 9 个业务头，search 默认使用 CPU Faiss 并拒绝 GPU 请求。沿用原有索引、查询和发布协议。完整 TensorRT 构建保留原生与 GPU 默认路径。见[构建方法](docs/manual/getting_started/build_and_install.md)和[可执行示例](docs/manual/components/search.md)。
+
+**验证证据**
+
+- 先复现关闭 TensorRT 时 search 配置被拒，随后排除 CUDA 头、安装包强制导入 cvcuda、默认设备和默认 GPU Faiss 问题。VS2022 x64 Release 从 D:/Github/faiss/build/src-cu135 单独构建 CPU Faiss 到 build/fs-cpu（GPU OFF、MKL ON、共享库 ON）。以 core-only 开启 OpenCV、样例及对应后端，禁用 CUDAToolkit/TensorRT 包发现，MKL_ROOT=D:/Software/mkl/mkl。
+- build/fs-{ort,ov,search,features} 分别覆盖仅 ORT、仅 OV、双后端、双后端关闭检索。各自 ctest -C Release 7/7 含重定位。四个 -sdk 经严格部署、手册头校验和 DLL 导入审查，未发现 CUDA 或 TensorRT 导入。三份检索包的 Faiss DLL 均与 CPU 构建逐字节一致，无检索包不带 Faiss。仅系统 PATH 下运行[独立消费者](tests/packaging/component_consumer/cpu_search.cpp)，验证动态图尾批、RGB 顺序、两类聚类分组、跨实例检索、离线 ID 和精确矩阵。
+- build/fs-search-sdk 使用 D:/Models 中 dinov3_vits16.features.onnx，在双后端对 assets/pics/shape1.jpg、shape2.jpg 实测 384 维整图与 ROI 自匹配和重开（build/fs-real-src），不计作召回率。手册示例提取到 build/fs-doc-src 后编译运行通过。
+- 完整配置沿用前条权重环境，ctest --test-dir build/full -C Release -R '^inferrt_test_' 9/9，6495 通过、663 跳过。build/fs-full-install 严格部署 50 文件，另跑 verify_relocation.cmake 通过。完整和双后端包质量门禁零发现。tests/tools 84 通过、1 个符号链接权限跳过、6 子测试通过。离线手册构建和 git diff --check 通过。
+
+**下一步**　继续 M3，优先验证图库写入中断、磁盘满与并发换代时旧库可恢复，再检查完整构建和 CPU 构建间的索引兼容性。仅图后端不含原生构图、引擎、Python 模型绑定与显存服务。未验证物理无 GPU 主机、Linux、真实下游和完整发布矩阵。
+
+### 2026-12-13 — M3 外部图运行时脱离 TensorRT 构建和安装
+
+**目标**　让已有 ONNX 图或 OpenVINO 模型的 C++ 应用只安装所需后端，在无 GPU 工具链的构建中执行推理。
+
+**当前状态**　[模型组件](src/model/CMakeLists.txt) 在关闭 TensorRT 时仅编译配置、运行时和选定的图后端，构建和安装接口均只提供对应头文件。[loadGraph](src/model/include/inferrt/model/BackendRuntime.hpp) 接受文件与运行目标，模型和会话沿用 core 的命名张量契约。[样例](samples/graph/SampleGraph.cpp) 可选接入 OpenCV。CMake 从实际组件生成导出列表和 share/InferRT/components.json，手册据此核验不同安装组合。Windows 部署优先所选 SDK，关闭 CUDA 时不带 ORT GPU 提供程序。详见[构建说明](docs/manual/getting_started/build_and_install.md)。
+
+**验证证据**
+
+- 先复现无 TensorRT 时配置被拒、后端接受错误运行目标、部署选错根、按完整包校验裁剪头文件失败。系统目录 ORT 1.17.1 先于 PATH 中 1.26 加载时原进程退出 -1073741819，修复后返回 INVALID_OPERATION，匹配 DLL 放在程序旁运行成功。
+- Windows VS2022 Release，core-only 加 ONNX、OpenVINO 或两者，关闭 CUDAToolkit、TensorRT、OpenCV 的 find_package。ONNXRUNTIME_ROOT=D:/Software/onnxruntime-gpu-1.26.0，INFERRT_OPENVINO_ROOT=D:/Software/openvino_toolkit，OPENSSL_ROOT_DIR=E:/Softwares/OpenSSL-Win64。build/cp-{ort,ov,both} 各 ctest 5/5，另开 OpenCV 和样例的 cp-vision 6/6，均含安装重定位。独立 [model 消费者](tests/packaging/component_consumer/graph.cpp) 在对应 -final/bin、仅系统 PATH 下验证动态批次、逆序绑定和失败后复用。四包严格部署 5/24/25/29 文件，DLL 导入检查无 CUDA、TensorRT 或 Faiss。手册与四包头文件校验通过。
+- build/cp-vision-final/bin/inferrt_sample_graph 分别以 onnxruntime:cpu 和 openvino:cpu 运行 D:/Models 下 dinov3_vits16.features.onnx 与 assets/pics/shape2.jpg，--values 的三组 77184 个值最大绝对差 7.808e-6，仅为同输入跨后端对照。
+- 沿用上一条权重环境，完整配置 ctest --test-dir build/full -C Release -R '^inferrt_test_' 9/9，6495 通过、663 跳过。build/cp-full-install 严格部署 50 文件，完整与双后端包质量门禁零发现，完整包手册校验通过。tests/tools 84 通过、1 个符号链接权限跳过、6 子测试通过。最终完整包另在 build/cp-final-relocation 执行 verify_relocation.cmake 通过。
+
+**下一步**　M3 继续隔离 Faiss CPU、整图和 ROI 编码中的 CUDA 依赖，复用现有查询与分代协议。本次未交付无 TensorRT 的注册权重构图、图像任务、引擎、Python 模型扩展或图库检索。未验证 Linux、物理无 GPU 主机、完整发布矩阵与真实下游。
+
+### 2026-12-13 — M3 三种图库共享发布协议与 DINO 载荷完整性
+
+**目标**　避免并发建库覆盖已提交的版本，保证跨进程读者可用，回收无主暂存代，并拒绝内容损坏的候选。
+
+**当前状态**　[共享实现](src/internal/IndexGeneration.cpp) 由整图与 ROI 的私有实现移入内部静态库。三种图库共用根锁、跨进程租约、提交前基准版本检查与单指针替换。新 DINO 代使用 gen-dino- 前缀，成功发布时保留当前版、上一版和使用中的版本。只回收可取得独占租约且仅含已知普通文件的受管目录。旧数字代、平铺库、无租约文件的残留与含未知文件的目录不动。[存储](src/features/priv/dino/DinoIndexStore.cpp) 发布前和加载时流式校验 index.json 及八个数组文件，开库成本随载荷大小增长。摘要和配置预检不等于完整载入。详见[指南](docs/manual/guides/dino_region_search.md)。
+
+**验证证据**
+
+- [回归](tests/features/TestDinoRegionSearch.cpp) 先复现过期发布覆盖、旧代堆积、丢失指针或指向暂存代仍能发布、同长度篡改向量、缩放系数或 ID 仍可换库。修复后 Dino* 51/51。沿用上一条权重环境，`ctest --test-dir build/full -C Release -R '^inferrt_test_'` 9/9，6495 通过、663 跳过。严格部署 50 文件，质量门禁零发现，独立根目录执行 verify_relocation.cmake 通过，安装手册构建与检查通过。
+- build/gen-install 和 build/gen-process-src/verify.py 使用 shape2.jpg、DINOv3 与 CUDA 扫描。首次与已有版本建库时 _Exit(77)、取消、过期写入者、并发读者均按预期处理。旧读者在第 7 版发布后仍命中 1，读者退出再提交 8 后仅保留两代。Windows 禁止替换 CURRENT 时发布失败，旧指针未变且新进程可读。上轮数字代仍可查。DINO 安装样例单查与两条批查结果一致。整图和 ROI 安装样例首次建库和重载的前 2、前 3 条 ID 与打印分数分别一致。
+
+**下一步**　按 M3 分离 CPU 模型及检索的构建、安装与运行库依赖。校验和只能识别意外变化，不能鉴别恶意改写。磁盘满、物理断电、多卡、Linux、完整发布矩阵和真实下游未验证。
+
+### 2026-12-13 — M3 DINO Region 会话、独立查询与内容校验
+
+**目标**　让相机帧只编码一次，跨库查询和回调换库不混代，换图或换权重不能误用旧特征。
+
+**当前状态**　[DinoRegionSearch](src/features/include/inferrt/features/DinoRegionSearch.hpp) 会话持有模型，查询持有多尺度和紧裁特征。搜索固定一代读取器与两份有界缓存，回调在锁外。同一骨干的前向串行。静态入口使用一次性会话，releaseRuntime 保留为空操作。索引绑定实际权重摘要与编码配置，候选验证解码字节，旧库需另目录重建，调用方重新编译。详见[迁移指南](docs/manual/guides/dino_region_search.md)。
+
+**验证证据**
+
+- [公共接口回归](tests/features/TestDinoRegionSearch.cpp) 先复现缺少 encode、同长度同时间替换内容仍命中、精排取消失效和一次性查询漏算开库耗时。用 INFERRT_DINO_SESSION_WEIGHTS=build/dr-model/dinov3_vits16.wts、ROI_DINO_WEIGHTS=build/roi-frames-1797137430992/native/dinov3_vits16.wts 和上条 Patch 环境，INFERRT_TEST_RESNET18_WEIGHTS=build/ig-model/resnet18.pth，`ctest --test-dir build/full -C Release -R '^inferrt_test_'` 9/9，6493 通过、663 跳过，含 Dino* 49 通过。Compute Sanitizer memcheck 对 DinoRegionSession.* 报零错误零泄漏。严格部署 50 文件，质量门禁零发现，离线手册生成和安装检查通过。
+- build/dr-install 安装包与 build/dr-consume-src 独立 CMake 工程在精简 PATH 下用 shape2.jpg、DINOv3 ViT-S/16 边长 128 和 CUDA 扫描，阻塞回调期间并发换库命中 11/22，另 24 次并发查询与 10 次切换通过。安装样例单查与两条批查 results 一致，批内两次前向计数 34、18。删除摘要的平铺副本被拒绝，提示重建。
+- build/dr-recovery-src 在 WritingIndex 回调分别触发协作取消和进程 _Exit(77)，CURRENT 不变，新进程单查分数均为 0.966662。强退留下未发布目录。此为恢复与一致性验证，未测业务召回。
+
+**下一步**　M3 仍需 DINO 代际租约、冲突检查与旧代回收，数组载荷完整性和无 CUDA 构建解耦。磁盘满、物理断电、多卡、Linux、完整发布矩阵和真实下游未验证。
+
+### 2026-12-13 — M3 Patch 跨库查询、FP8 标定与换库恢复
+
+**目标**　同一批相机区域只编码一次，可在兼容显存库重复检索，标定与换库失败不能改变正在使用的查询语义。
+
+**当前状态**　[RoiPatchLibrary](src/features/include/inferrt/features/RoiPatchLibrary.hpp) 的 Query 独立持有设备特征，实例内串行，直接查询和复用查询共用排序。先完成候选图库导入和必要的 FP8 会话构建才替换旧状态，换库须留出两份图库的显存。使用实际标定峰值区分 FP8 表示，新实例不从缓存推断标定，非空库禁止重标定。方形缓存 v3 绑定内容、配置、环境与引擎摘要。ITROIDX2 保持单文件，方形 FP16/FP32 的旧库需保留对应引擎。详见[指南](docs/manual/guides/roi_search_and_cluster.md)。
+
+**验证证据**
+
+- [回归](tests/features/TestRoiPatchLibrary.cpp) 先复现缺少 encode、缓存吞掉显式标定、损坏引擎导致构造失败、保存占用已有 .tmp。覆盖原图与编码器释放、跨批次、重复 ID 和 NaN 峰值拒绝后旧库可查。首次带引擎运行发现两个失败，方形 CPU/CUDA 取样和插值统一用融合乘加后 FP16 输入字节与往返分数一致。build/pp-tie 对照 4100 和 4112 条，16 批量时尾部 4 条 CLS 与首行差 268 字节，整批差 0。跨 4096 同分测试改固定 8 的执行桶并断言实际同分。
+- Windows RTX 4090、CUDA 13.5、TensorRT 11.5。build/full Release，INFERRT_TEST_RESNET18_WEIGHTS=build/ig-model/resnet18.pth、INFERRT_ROI_PATCH_WEIGHTS=build/roi-frames-1797137430992/native/dinov3_vits16.wts、INFERRT_ROI_PATCH_ENGINE=build/pp-cache/.roi_patch_11086964866952763352.engine，`ctest --test-dir build/full -C Release -R '^inferrt_test_'` 9/9，6484 通过、672 跳过，含 Patch 相关 18 项全部通过。Compute Sanitizer memcheck 对 StageFrame 和 EncodedPatches 报 0 错误、0 泄漏。严格部署 50 文件，质量门禁零发现，离线手册生成并安装。
+- build/pp-install 独立消费者只链接 InferRT::features，100 次双行查询与 40 次换库未混代。build/pp-consume-src/verify.py 验证权重换路径命中、同路径同长度同时间改尾数一位失效。build/pp-recovery-src/verify.py 模拟 Windows 拒绝替换和终止暂存中的写进程，原文件 SHA256 不变且新进程可重开。安装样例用三张图 50 条 LabelMe 标注同图交替划分，FP16 和 FP8 各 25 条重载 ID 与分数完全一致，各匹配标签 24 条，不推断泛化精度。实验程序均在构建目录。
+
+**下一步**　按 M3 推进 DINO Region 查询所有权、进程级活动读者与缓存边界。Patch 同实例操作仍串行，进程硬中断可能遗留私有暂存目录。物理断电、磁盘满、真实显存不足、多卡、Linux、完整发布矩阵和真实下游未验证。
+
+### 2026-12-13 — M3 ROI 图库分代、查询复用和离线交付
+
+**目标**　让区域库安全切换版本，允许同一份查询跨兼容图库检索，保留精确库无图片、无权重的按 ID 查询。
+
+**当前状态**　[RoiSearch](src/search/include/inferrt/search/RoiSearch.hpp) 的查询持有向量和表示，直接查询固定同一快照。与整图库共用分代发布、租约及载荷校验。近似建库按编码器输出的行号写入暂存特征。版本 2 清单校验有序行映射，按位记录裁剪参数。精确库可用 copyExactFeatures 一次复制向量与 ID，[基准](samples/search/benchmark_roi_search/BenchmarkRoiSearch.cpp) 已去掉对文件路径的直接读取。旧版 ROI 平铺库保留原文件和旧读取程序，按[手册](docs/manual/components/search.md)在新路径重建。查询布局及 indexPath 按值返回涉及 ABI 变更，需重编。
+
+**验证证据**
+
+- [回归](tests/search/TestRoiSearch.cpp) 先复现跨库查询被拒、最终回调取消后磁盘 ID 丢失、路径为借用引用、缺少来源或合法整数替换 ID 被接受。修复后覆盖 40 次并发换库、异图交错 ID、磁盘倒排损坏及同维度参数改变。build/full Release 构建通过，设 INFERRT_TEST_RESNET18_WEIGHTS=build/ig-model/resnet18.pth 执行 `ctest --test-dir build/full -C Release -R '^inferrt_test_'` 9/9，6475 通过、679 跳过。再设置 ROI_DINO_WEIGHTS=build/roi-frames-1797137430992/native/dinov3_vits16.wts 独立运行 inferrt_test_search.exe，58/58 通过，其中 ROI 14 项。两次结果不累加。
+- build/rg-install 严格部署 50 文件，质量门禁零发现，离线手册通过。安装样例读取 build/roi_fixture/data 的 12 个 LabelMe ROI，新建和加载前三项均为 0、1、3，安装基准跑完 CPU 与 GPU 对照。样例明确用近似配置，按精确库加载会被拒绝。build/rg-offline 独立消费精确 FP32 库，复制 12×384 矩阵并释放源实例，无权重 GPU 检索 50 次顺序一致，FP16 目标拒绝该查询。
+- Windows 独立消费者仅链接 InferRT::search。build/rg-consume-src/verify.py 在磁盘 IVF 上验证首次及重建回调退出码 73、过期写入、旧读者跨两代存活、释放回收，见 build/rg-process.log。进程实验在构建目录，使用预热引擎。
+
+**下一步**　按 M3 顺序检查 RoiPatchLibrary 查询与标定身份、失败加载和发布恢复，再推进 DINO Region。物理断电、磁盘满、Linux、网络文件系统、完整发布矩阵及真实下游未验证。
+
+### 2026-12-13 — M3 整图库分代发布与跨进程恢复
+
+**目标**　整图索引、清单和磁盘倒排表同时切换。重建、异常退出和过期提交不得破坏已发布版本及在途查询。
+
+**当前状态**　[ImageIndexGeneration](src/search/priv/ImageIndexGeneration.cpp) 持有版本租约，写入者在独立目录构建，刷盘并经正式加载路径校验后，核对基准版本并替换 CURRENT。成功后才回收，保留上一代和在用版本。首次建库中断可重试，已发布库缺失或损坏指针时拒绝猜测版本。新 .faiss 路径为目录，符合当前清单契约的平铺文件只读，见[升级和恢复](docs/manual/components/search.md)。模型引擎缓存不在索引锁保护范围。
+
+**验证证据**
+
+- [测试](tests/search/TestImageSearch.cpp) 先复现缺少版本指针、截断待发布文件仍成功、取消重建过早回收、移除 CURRENT 后误覆盖原库。修复后用 build/ig-model/resnet18.pth 设置 INFERRT_TEST_RESNET18_WEIGHTS，`inferrt_test_search.exe --gtest_filter=ImageSearch*` 44/44。补充丢失指针用例后重跑目标及 `ctest --test-dir build/full -C Release -R '^inferrt_test_'`，9/9 目标，6475 通过、676 跳过。
+- `cmake --build build/full --config Release --parallel 6`，安装到 build/v-install，严格部署 50 文件，quality_gates 零发现，build_docs.py 通过。安装样例在 bus、dog 上新建、复用及读取平铺旧库均首项 ID 0 分数 1。只链接 InferRT::search 的独立程序在 CPU 编码后释放源实例，GPU 两线程各 25 次顺序一致。
+- 本机 Windows 安装版实验 `build/v-consume-src/verify.py`（构建目录，日志 build/v-process.log）使用预热的 ResNet18 和真实磁盘 IVF。首次构建与重建的最后回调以 73 退出，前者可重试，后者重开 ID 10。暂停的写入者 25 未覆盖 30。旧读者跨两代仍见 10，释放后发布 50 只留两代。按 PREVIOUS 复制上一代到独立目录，30 次查询均命中 40。
+
+**下一步**　迁移 RoiSearch 的持久化和查询兼容性，保留按 ID 离线检索。未验证真实磁盘耗尽、断电、Linux 与网络文件系统，未执行完整发布矩阵。真实下游仍为发布条件。
+
+### 2026-12-13 — M3 整图库查询复用、内容身份与重建隔离
+
+**目标**　让一份查询向量能在兼容的整图库之间复用，防止时间戳误判和失败重建破坏已发布数据。
+
+**当前状态**　[ImageSearch](src/search/include/inferrt/search/ImageSearch.hpp) 支持路径及 cv::Mat 直接查找和显式编码。查询拥有向量与表示信息，各次搜索固定使用一份索引快照。权重、图库图片、Faiss 与磁盘倒排文件使用内容摘要，检查 ID、数量、度量和维度。新索引在独立暂存目录构建，回调成功后发布，旧读者继续持有原映射。见[查询与迁移](docs/manual/components/search.md)。旧清单需另路径重建，indexPath 改为按值返回，消费者需重编。
+
+**验证证据**
+
+- [回归测试](tests/search/TestImageSearch.cpp) 先复现等长同时间戳内容替换被忽略、权重漂移、非法 ID 和损坏载荷被接受、缺少 encode、回调抛错后磁盘已变及 Windows 在读映射阻止重建。修复后用 D:/Models/resnet/resnet18-f37072fd.pth 的 build/ig-model/resnet18.pth 副本设置 INFERRT_TEST_RESNET18_WEIGHTS，`inferrt_test_search.exe --gtest_filter=ImageSearch*` 42/42。含 RAM、磁盘、并发切换、回调重入与懒加载失败后恢复。
+- `cmake --build build/full --config Release --parallel 6`、`ctest --test-dir build/full -C Release -R '^inferrt_test_'` 9/9，6473 通过、676 跳过。build/ig-install 严格部署 50 文件，质量门禁零发现，离线手册通过。安装样例在 bus、dog 两图上首项 ID 0，分数 1。build/ig-consume 只链接 InferRT::search，释放 CPU 图库后在 GPU 图库两线程各查 25 次，ID 顺序全部正确，进程正常退出。
+
+**下一步**　整图库的磁盘切换仍是单写者逐文件替换，支持普通失败回滚，未证明断电或多进程读写原子性。图库输入在提取前后比对，要求构建期间稳定。后续推进不可变代与单一发布指针、读者回收及 ROI 表示兼容性，补进程中止和跨进程验证。完整发布矩阵及真实下游仍待验证。
+
+### 2026-12-13 — 区域排名复用与小电容漏检归因
+
+**目标**　分清候选缺失、去重、分数线和排名截断的影响，支持手动复查，保持默认定位行为。
+
+**当前状态**　[C++](src/features/include/inferrt/features/RegionMatcher.hpp) 与 [Python](src/python/PyEncoder.cpp) 的 `rank` 交付独立的候选快照，`select` 可在释放模型和图像后多次使用。空间编码器默认沿用形状与补丁，可显式指定单一来源，包括原分辨率 NCC。未自动选参。[基准](benchmark/shape_template/README.md) 可仅凭 JSON 重算覆盖量。
+
+**验证证据**
+
+- 先复现排名接口缺失、样本 (1192,644,28,66) 漏下排目标。混入 NCC 后小电容前 20 名从 316 降至 310，未采用。单独选择 NCC 的实图回归已通过。评估器先缺少 `region_counts`，实现后 `pytest tests/tools/test_match_benchmark.py tests/standalone/test_evaluator.py` 11 通过。
+- `cmake --build build/full --config Release --parallel 6`，安装 build/cap-install 并严格部署 50 个文件，质量门禁零发现，离线手册通过。仅链接 features 的 build/cap-consume 实跑螺丝 IoU 0.819953。安装包运行 test_encoder 和 test_native_vision 42 通过零跳过。`ctest --test-dir build/full -C Release -R '^inferrt_test_'` 9/9，6468 通过、677 跳过。
+- 旧 build/cap-before 和新 build/cap-benchmark 同权重同查询，50 次返回框顺序全同，最大分差 2.39e-7 以内。前 20 名 652/716，去重与分数线各损失 0，排名截断 55，候选覆盖不足 9。文档离线复算前 32 名 707/716，小电容 371/380。build/cap-ncc 单用灰度候选时小电容前 32 名 379/380，但螺丝 0/2。未验证穷尽标注的误报率、跨图泛化与完整发布矩阵。
+
+**下一步**　沿重构方案推进图库隔离和可复用查询，先核对整图库加载、内容身份与替换失败后的旧查询，真实下游仍为发布条件。
+
+### 2026-12-13 — RegionMatcher 同图定位与源区域排除
+
+**目标**　用现有编码器在内存图像中查找其他同类零件，显式排除源区域，验证旋转件、相同副本与已标注样本。
+
+**当前状态**　[RegionMatcher](src/features/RegionMatcher.cpp) 共享编码器。全局向量按原分辨率 NCC 候选裁图计算余弦。空间模式结合 DINO 稀疏定位和形状位姿候选，按模型批次裁正并复用紧裁复核。网格归一化与图库共用。原图库精定位也在候选限额及微调前排除源区域。见 [C++](docs/manual/components/features.md) 与 [Python](docs/manual/components/python.md)。没有自动调参。
+
+**验证证据**
+
+- [公开用例](tests/python/test_encoder.py) 先复现接口缺失，纯平移误选 x=605，补丁网格单独定位也未命中旋转螺丝。加入形状候选后双向首项 IoU 均超过 0.65。灰度金字塔漏掉同图副本，改为单层后 `-k region_matcher` 7/7。旧 MinGW 缺 C++17 std::clamp，改用 VS2022 x64 的 cl /std:c++17 /O2 编译 [独立核心](tests/standalone/test_retrieval_core.cpp)，207 项检查通过。
+- `cmake --build build/full --config Release --parallel 6`、`ctest --test-dir build/full -C Release -R '^inferrt_test_'` 9/9，6468 通过、677 跳过。安装 build/rm-install，严格部署 50 文件，质量门禁零发现，离线手册通过。仅链接 features 的 build/rm-consume 独立 C++ 消费者运行 DINOv3，首项框 (1238,818,196,287)，IoU 0.819953。
+- py312 使用安装 bin 运行 test_encoder、test_image_stream、test_roi_encoder、test_native_vision，52 通过零跳过。基准与评估器 10/10。Windows 中文路径改用读字节后解码。[复跑命令和分组统计](benchmark/shape_template/README.md) 对应 build/rm-benchmark/match.json，50 次查询首项命中 48 次，前 20 名有效召回 652/716，64 对漏检均为小电容。未验证未标注负例、跨图泛化、其他后端或完整发布矩阵。
+
+**下一步**　从小电容的标注和返回框区分候选缺失、定位偏差和排名截断，继续方案中的图库隔离、可复用查询与内容身份。保留真实下游为发布条件。
+
+### 2026-12-13 — M2 整图编码器异步交付
+
+**目标**　从已加载的编码器直接开流，保留同步向量和空间特征的数值、形状与输入所有权约定。
+
+**当前状态**　[共享图像计划](src/internal/ImagePlan.hpp) 在直调改变批次前保存端口和能力，供分类、检测、分割和特征流创建独立会话。[C++ 适配](src/engine/include/inferrt/engine/FeatureStream.hpp) 只在使用时需要同时链接 engine 与 features。[Python](docs/manual/components/python.md) 支持 `encoder.stream()` 和 `raw=True`，CUDA 预处理须提供原图宽高上界。队列在受理前校验尺寸，取值时生成独立张量。
+
+**验证证据**
+
+- [编码器回归](tests/python/test_encoder.py) 先复现缺少 stream，随后复现 CPU 和 CUDA 对超限图未在提交时拒绝。修复后 `-k "encoder_stream or spatial_tokens"` 9/9，含快照、重复读取、取消后复用、卸载编码器、移除临时权重和引擎后开流、有待处理请求时退出进程。
+- `cmake --build build/full --config Release --parallel 6` 及 `ctest --test-dir build/full -C Release -R '^inferrt_test_'` 9/9，6468 通过、677 跳过。安装至 build/ef-install，严格部署 50 文件，质量门禁零发现。离线手册、独立 engine 与 features 消费者均通过。build/ef-reconfig-src 联合消费者用真实 DINOv3 ViT-S/16 校验原始形状和 384 维 L1 向量，同步与异步绝对差之和为 0。
+- 安装 bin 加入 PATH 和 PYTHONPATH，py312 运行 `-B -m pytest tests/python/test_encoder.py tests/python/test_image_stream.py tests/python/test_roi_encoder.py tests/python/test_native_vision.py --inferrt-build-dir=build/ef-install --inferrt-model-root=D:/Models`，45 通过、零跳过。build/ef-thread.log 记录同一编码器在三线程直调与两条流交错提交 72 张图，最大绝对误差 2.124e-7 以内。仅测本机 TensorRT，未启用 ORT、OpenVINO，未跑完整发布矩阵。
+
+**下一步**　按 [方案](docs/重构方案.md) 推进 RegionMatcher，在同图多实例样本上先验证显式排除源区域后仍能命中其他实例。区分默认全局向量和定位所需空间特征，复用 DINO 区域匹配内核。真实下游保留为发布条件。
+
+### 2026-12-13 — M2 原生模型配置预检与 YOLO 多尺度特征
+
+**目标**　让无权重预检、模型创建和替换配置对 YOLO、SAM、ViT 的几何与端口给出一致判断，避免错误配置破坏现有会话。
+
+**当前状态**　[模型配置入口](src/model/priv/IModelImpl.cpp) 在创建新后端前校验原生 TensorRT 输入维度和变体约束。完整 SAM 复用五输入几何，内部两段保留各自端口。ViT 校验批次、补丁整除、token 数与端口。YOLO 统一检测和分割的默认值、网格和输出检查，注册三层特征，v8 还公开九个分类分支特征。只取多尺度特征时跳过预测头。v5 旧特征请求可能缓存检测输出，仅此类缓存升级到 yolo-v3。用法见 [模型目录](docs/manual/models/catalog.md)。
+
+**验证证据**
+
+- [Python 目录](tests/python/test_model_catalog.py) 先复现 23 个失败。首轮 CTest 暴露 68 个特征夹具问题，修正普通推理的端口配置并补齐 v5 特征导出，另 7 个 YOLO 目录与错层回归先红后绿。`cmake --build build/full --config Release --parallel 6`、`ctest --test-dir build/full -C Release -R '^inferrt_test_'` 9/9，6468 通过、677 跳过。
+- 安装至 build/geometry-install，严格部署 50 文件，质量门禁零发现，离线手册、独立 model 消费者和 git diff --check 通过。build/geometry-reconfig 消费者加载已存 EdgeSAM，引入错输出数后仍可新建会话，逐项核对新旧会话的五个输入形状。隐藏 GPU 后 py312 跑目录非集成 49/49。
+- 安装版 py312 运行 test_model_catalog、test_encoder、test_segmenter、test_engine_cache、test_native_vision、test_image_stream、test_roi_encoder，首轮 98 通过、2 失败。单输出按 ndarray 校验后用 `-k feature_preview_matches_yolo_engine` 复跑 2/2。SAM 完整图参照使用 build/sam-interactive-1797136593577 中的 edge_sam.engine、sam2.engine，分段从权重构建。
+- 本机 TensorRT 实构 YOLOv5n、YOLOv8n、YOLOv8n-seg、EdgeSAM 特征和随机初始化的 timm ViT Tiny，输入形状、端口名与预检一致。build/geometry-numeric.log 记录真实权重、种子 20240524 的 320×512 浮点输入，YOLO 三模型 3+3+12 个张量对照 PyTorch 均满足 rtol=1e-3、atol=5e-4，最大绝对误差 7.05719e-5。未测 ViT 识别精度、ORT、OpenVINO 与完整发布矩阵。
+
+**下一步**　继续 [M2](docs/重构方案.md) 异步特征交付和 RegionMatcher。复验用安装 bin 加入 PATH 与 PYTHONPATH，py312 执行 `-B -m pytest tests/python/test_model_catalog.py --inferrt-build-dir=build/geometry-install --inferrt-model-root=D:/Models`。真实下游仍为发布条件。
+
+### 2026-12-13 — M2 构建预检、严格精度与引擎端口证据
+
+**目标**　推进 [P1-1](docs/architecture-review.md)，读权重前说明实际构建策略，把精度请求、运行端口和不能证明的运算精度分开。
+
+**当前状态**　[previewModelBuild](src/model/ModelFactory.cpp) 和 Python preview_model_build 复用注册变体的配置规整、校验和后端选择。外部图不预填端口。通用配置提前拒绝 FP8，strict_precision 仅接受原生 TensorRT FP32 关闭 TF32，拒绝裸 load。[TensorRT 清单](src/model/priv/IModelImpl.cpp) 分别保存请求、策略、计算精度未知、已解析端口名和类型，严格复用时另核对引擎摘要。旧清单首次从权重打开会重建。默认保留已有非严格行为。策略边界见 [运行时手册](docs/manual/concepts/runtime_and_weights.md)。
+
+**验证证据**
+
+- [目录测试](tests/python/test_model_catalog.py) 先复现 FP8 创建未拒绝、缺预检和严格模式、旧清单缺字段，以及 ONNX 预检误接受隐藏特征。隐藏 GPU 后 14 个非集成用例通过。C++ 遍历注册表核对规范端口。`ctest --test-dir build/full -C Release -R '^inferrt_test_'` 9/9，6468 通过、677 跳过。
+- `cmake --build build/full --config Release --parallel 6` 后安装至 build/ports-install，严格部署 50 文件，质量门禁零发现，独立 model 消费者、离线手册和 git diff --check 通过。安装版特征导出样例对 bus.jpg 交付 DINOv3 S16 的 [1,384] CLS。
+- py312 从安装包跑 test_model_catalog、test_engine_cache、test_encoder、test_roi_encoder、test_image_stream、test_native_vision，57/57。隔离 ResNet-18 权重验证缓存命中，篡改临时清单里的引擎摘要会重新构建。随后单独增加并通过 [ONNX Cast 回归](tests/python/test_engine_cache.py)，FP16 请求下首次构建和缓存重载均为 float32 输入、int32 输出。当前仅测 TensorRT 11，未启用 ORT 和 OpenVINO。
+
+**下一步**　预检只保证已在配置阶段核验的约束，继续把 YOLO、SAM、ViT 尚在构图中校验的几何与端口限制前移，保持正常加载和预检一致。继续异步特征交付与 RegionMatcher。真实下游仍为发布条件。复验时把安装 bin 加入 PATH，使用 py312 执行 `-B -m pytest tests/python/test_model_catalog.py tests/python/test_engine_cache.py --inferrt-build-dir=build/ports-install --inferrt-model-root=D:/Models`。
+
+### 2026-12-13 — M2 从 OpenCV 与 NumPy 整图或裁剪视图提取特征
+
+**目标**　让 [M2](docs/重构方案.md) 的通用编码任务直接处理已解码的图像，保留原始空间特征，并继续支持路径检索。
+
+**当前状态**　[ImageFeatureEncoder](src/features/include/inferrt/features/ImageFeatureEncoder.hpp) 的 configFor 按模型声明选择整图特征，允许显式选层。[提取器](src/features/priv/ImageFeatureExtractor.cpp) 让路径和内存共用 CPU/CUDA 预处理、按序分批和逐行归一化。加载时核对单输入和命名输出，执行时核对样本形状。同一公共编码器串行复用缓冲并恢复线程设备。[Python Encoder](src/python/PyEncoder.cpp) 释放 GIL 执行，结果持有独立分配，支持 raw=True。见 [示例](docs/manual/components/python.md)。
+
+**验证证据**
+
+- [C++](tests/features/TestImageFeatureEncoder.cpp) 与 [Python](tests/python/test_encoder.py) 先复现缺失接口。用 D:/Models 的隔离权重副本执行 ImageFeatureEncoderTest.* 2/2。无可见 GPU 时 C++ 默认层查询和 Python 无默认层拒绝各 1/1。全量编译后 `ctest --test-dir build/full -C Release -R '^inferrt_test_'` 9/9，6467 通过、677 跳过。
+- 安装至 build/encoder-install，严格部署 50 文件，质量门禁 0 项。独立 features 消费者 --encode、离线手册、git diff --check 通过。py312 对安装包运行 test_encoder、test_model_catalog、test_native_vision、test_image_stream、test_roi_encoder 共 48/48。ResNet-18 原始 avgpool 对 torchvision 的相对 L2 误差小于 1%。DINOv3 S16 的 bus.jpg 原始 CLS 对安装样例 inferrt_sample_feature_extract 的相对 L2 误差约 1.34e-6，释放编码器后数组不变。两张整图、两个裁剪和一次重复输入，CPU 与 CUDA 预处理向量逐对点积最低 0.999987，推理均为 TensorRT。
+
+**下一步**　继续 M2 的端口、精度和运行后端约束。整图编码当前为同步单输出，异步特征任务、RegionMatcher 尚未接通。ORT、OpenVINO 本次未启用，真实下游仍为发布条件。复验将安装 bin 加入 PATH，用 py312 执行 `-B -m pytest tests/python/test_encoder.py --inferrt-build-dir=build/encoder-install --inferrt-model-root=D:/Models`。
+
+### 2026-12-13 — M2 模型注册能力与 DINO 特征校验
+
+**目标**　处理 [P1-23](docs/architecture-review.md) 的特征误报，支持加载权重前查询模型声明。
+
+**当前状态**　[注册表](src/model/ModelFactory.cpp) 在注册时收集模型声明。C++ describeModel/listModels 和 Python describe_model/list_models 提供键、主键、构图路径、原生动态批次、补丁规格、特征键的值快照。手动注册的旧创建器保留未声明状态。DINO 和 LingBot 按版本、额外 token 及深度生成特征，featureOnly 创建阶段提前拒绝不可用的键。其他族只列常用键。[手册](docs/manual/models/catalog.md) 与安装二进制逐键核对，156 个注册键、103 个主键，78 个可移植、75 个原生 TensorRT、2 个 SAM3 原生不可用、1 个外部图入口。
+
+**验证证据**
+
+- [工厂回归](tests/model/TestModelFactory.cpp) 先复现前缀误判、普通 DINOv2 推荐寄存器、MobileNetV3 Small 推荐越界特征。新增查询与特征校验分别先复现缺少接口和无效配置被接受。静态注册表与真实动态批次配置的定向测试 406/406。首轮 CTest 有 76 个未初始化上下文测试使用虚构的 DINO 特征名，改用声明键后保留原异常断言。重跑 `ctest --test-dir build/full -C Release -R '^inferrt_test_'` 9/9，6466 通过、677 跳过。ONNXModelLifecycleTest 的三个特征限制用例通过。
+- py312 从 build/catalog-install 运行 [test_model_catalog](tests/python/test_model_catalog.py)、test_roi_encoder、test_image_stream、test_native_vision 共 39/39。CUDA_VISIBLE_DEVICES=-1 时另外复验 8 个非集成目录用例。D:/Models 下 DINOv2 S14、reg4 别名和 DINOv3 S16 分别一次性导出 33、35、35 项，核对有限性、别名和维度。安装版 inferrt_sample_feature_extract 对 bus.jpg 输出 [1,4,384] 和 [1,1369,384]。
+- 构建期间运行中的测试曾占用 DLL，退出后 `cmake --build build/full --config Release --parallel 6` 成功。独立 model 消费者、严格部署、质量门禁、离线手册、tests/tools/test_docs_build.py、git diff --check 通过。tools/build_docs.py 的 parse_registered_models 与安装包 list_models 的全部键到主键映射一致。
+
+**下一步**　继续 [M2](docs/重构方案.md) 的通用特征任务与端口、精度、模型后端约束。当前目录声明构图能力，不探测设备或验证指定权重。ORT、OpenVINO 本次构建未开启，真实下游仍留作发布条件。复验先将安装 bin 加入 PATH，执行 py312 的 `-B -m pytest tests/python/test_model_catalog.py --inferrt-build-dir=build/catalog-install --inferrt-model-root=D:/Models`。
+
+### 2026-12-13 — M2 内存帧 ROI 合批和原始区域映射
+
+**目标**　从 OpenCV、NumPy 直接提交零至多个区域，跨帧合批并保留每个区域的来源，打通检测框到区域向量。
+
+**当前状态**　[C++](src/features/include/inferrt/features/RoiFeatureEncoder.hpp) 新增 extractFrames。[实现](src/features/RoiFeatureEncoder.cpp) 与文件入口共用视图规划、上传、推理和融合。每次提交重新读取像素，CUDA 按有效帧上传。文件入口维持严格报错。内存入口保留空帧和原始区域号，逐项报告几何或池化失败。[Python](docs/manual/components/python.md) 新增 RoiEncoder，支持单帧、显式批次、明细和统计。同一 Python 实例串行推理，C++ 由调用者串行使用。图像和运行时错误仍整体抛出。
+
+**验证证据**
+
+- [Python 回归](tests/python/test_roi_encoder.py) 先复现 RoiEncoder 缺失和负步长默认策略偏差。py312 从 build/roi-frame-install 执行 test_roi_encoder、test_image_stream、test_native_vision、test_segmenter 共 33/33。YOLOv8n 对两张图的检测框直接进入 DINOv3 ViT-S/16。独立设置 ROI_DINO_WEIGHTS 指向 build/roi-frames-1797137430992/native 下的权重副本，inferrt_test_features --gtest_filter=RoiSemanticTest.* 通过，内存结果与 PNG 路径结果逐元素相同。
+- cmake --build build/full --config Release --parallel 6 和 ctest --test-dir build/full -C Release -R '^inferrt_test_' 9/9，6463 通过、677 跳过。独立 features 消费者执行三帧、严格部署、质量门禁、离线手册、安装版 inferrt_sample_feature_extract、git diff --check 通过。
+- RTX 4090、TensorRT 11.5，build/roi-frames-1797137430992/compare.py 在安装包对同一批 bus、dog 图片按 [0,3,1] 个区域交替测逐帧与合批。预热后 60 对，从 Python 调用到返回矩阵，OpenCV 单线程、最大批 4。前向 2→1，CPU 预处理 P50/P95 为 26.44/27.43→24.29/25.06 ms，CUDA 为 22.20/22.98→19.43/20.42 ms。另用同目录 stress.py 检查四张图组成的 24 帧，54 个有效区域、12 个拒绝、138 个视图、35 次前向，两个预处理后端各自对逐区域最大绝对误差均小于 4.3e-7。
+
+**下一步**　继续 [M2](docs/重构方案.md) 的模型能力查询与通用特征任务。这里实现同步显式合批，尚未接入异步逐区域取消和按帧提前交付。本轮未跑 ORT、OpenVINO、多 GPU 或真实下游。真实下游仍是发布条件。复验用 py312 -B -m pytest tests/python/test_roi_encoder.py --inferrt-build-dir=build/roi-frame-install --inferrt-model-root=D:/Models，先将安装 bin 加到 PATH。
+
+### 2026-12-13 — M2 SAM 图像会话与失败重载恢复
+
+**目标**　落实 P1-32 和提示分割接口，让同一图像多次改点、框和掩膜时只执行一次图像编码。完整五输入图如实报告能力。
+
+**当前状态**　[原生构图](src/model/priv/SAM.cpp) 为 SAM v1、EdgeSAM 和 SAM 2 分出编码和解码两段。[预测器](src/features/SAMImagePredictor.cpp) 验证候选端口后原子发布，同一实例的推理串行化。每个会话保有 GPU 特征、图像变换和原实例。旧会话可跨成功重载使用，失败不改变当前实例。C++ 接受 cv::Mat 和路径。[Python](docs/manual/components/python.md) 的 Segmenter 接受 NumPy 图像，默认返回 0/255 掩膜，return_details 可取得质量分与下一轮输入。单图五输入引擎只支持 predict。原生拆分会分别构建两段，尚无分段持久缓存。
+
+**验证证据**
+
+- [回归](tests/python/test_segmenter.py) 先复现缺少 Segmenter 和掩膜反馈。配置的 py312 从 build/sam-session-install 跑 test_segmenter、test_image_stream、test_native_vision 共 25/25。用 D:/Models/sam 的 edge_sam.wts 和 sam2.1_hiera_tiny.pt 对照完整图，覆盖非连续 ROI、交替图像、点框和掩膜反馈、并发、中文路径、截断引擎、重复失败重载与旧会话生存期。
+- `cmake --build build/full --config Release --parallel 6` 与 `ctest --test-dir build/full -C Release -R '^inferrt_test_'` 9/9，6463 通过、677 跳过。严格部署、质量门禁、离线手册、独立 features 消费者和安装样例 inferrt_sample_sam 均通过。样例权重副本及生成文件限于 build/sam-interactive-1797136593577。
+- RTX 4090，TensorRT 11.5，安装包运行 build/sam-interactive-1797136593577/compare.py，SAM 2.1 Tiny 同一 bus.jpg、CUDA 预处理、OpenCV 单线程，加载及预热不计。10 次独立编码 P50/P95 为 16.226/16.890 ms。5 个点交替执行 60 对，从 Python 调用到原图掩膜，完整五输入引擎 20.622/21.643 ms，已编码会话 4.710/5.348 ms。期间编码计数 11→11，最低 IoU 0.9999969。重载期间提交的 12 个旧会话预测结果一致。限本机及该输入。
+
+**下一步**　继续 [M2](docs/重构方案.md) 的跨帧 ROI、特征任务和模型能力查询。用 py312 执行 `-B -m pytest tests/python/test_segmenter.py --inferrt-build-dir=build/sam-session-install --inferrt-model-root=D:/Models` 可重新构建对照。也可把 INFERRT_TEST_EDGE_ENGINE 和 INFERRT_TEST_SAM21_ENGINE 分别设为上述实验目录的 edge_sam.engine、sam2.engine。未验证其他 SAM 变体、外部 ONNX、ORT/OpenVINO、多 GPU、完整发布矩阵及真实下游。SAM3 原生构图仍不支持。
+
+### 2026-12-13 — M2 已加载图像任务的异步流
+
+**目标**　让分类、检测、实例分割在同步与批量之外直接接收连续帧，复用模型、预处理和任务解码。
+
+**当前状态**　[openStream](src/engine/include/inferrt/engine/ImageStream.hpp) 与 [Python stream](docs/manual/components/python.md) 复用加载好的模型，按流创建独立执行会话。同步调用不启动调度线程。提交时快照 BGR 图像，限制未交付请求数，复用引擎同源保序、取消、时限和尾批排空。请求可在关闭后取值，每次 result 在调用线程解码，指标只覆盖引擎交付。[设备作用域](src/internal/CudaDeviceScope.hpp) 在图像会话和执行槽切换设备后恢复原设备。未加入自动调参。
+
+**验证证据**
+
+- 先复现缺少 stream 和 metrics。Release 全量构建曾因测试直接销毁 Slot 而链接失败，恢复内部头中的析构定义后通过。`ctest --test-dir build/full -C Release -R '^inferrt_test_'` 9/9，6463 项通过，677 跳过，含多 GPU 用例。安装 build/stream-install、严格部署 50 个运行文件、质量门禁、离线手册及独立 model 和 engine 消费者通过。安装包 inferrt_sample_engine 用 YOLOv8n 和 bus.jpg 分别选择 CPU、CUDA 预处理，直调对引擎的最大绝对差均为 0。
+- 配置的 py312 在安装包运行图像流、分类、检测、分割及原生视觉 31/31，新增关闭竞争用例后单独复跑 [图像流](tests/python/test_image_stream.py) 4/4，含前述三项。双帧 YOLOv8n 统计 2 请求 1 批，验证取消、过期、背压与关闭。RF-DETR-Seg 双图返回原图尺寸掩膜。另用安装包执行 24 次并发开流和 15 轮提交与关闭竞争，收尾后线程数回到预热值 37。独立子进程未显式关闭流也正常退出。
+- build/stream-parity-1797136247720 中独立 CMake 程序和 check.py 用同一张 bus.jpg 及同一批本机 TensorRT 引擎，比对 C++ 异步与 Python 异步、直调、单图批次。YOLOv8n 的 5 个检测框、RF-DETR-Seg Nano 的 5 个实例和 ResNet18 前 5 名的编号及浮点字段按 FP32 完全一致，掩膜逐像素一致。
+
+**下一步**　按 [M2](docs/重构方案.md) 接入 SAM 图像编码与多次提示复用，检查会话重载失败时旧状态是否仍可用。可选 Task、跨帧 ROI、异步设备张量、ORT/OpenVINO、多设备切换、完整发布矩阵与真实下游仍待验证。复跑 `py312/python.exe -B -m pytest tests/python/test_image_stream.py tests/python/test_detector.py tests/python/test_instances.py --inferrt-build-dir=build/stream-install --inferrt-model-root=D:/Models`。
+
+### 2026-12-13 — M2 实例分割与批次收尾验证
+
+**目标**　迁移 YOLOv8-Seg 和 RF-DETR-Seg 样例的框、标签和掩膜解码，直接接收 OpenCV 和 NumPy 图像。
+
+**当前状态**　[InstanceSegmenter](src/model/include/inferrt/model/InstanceSegmenter.hpp) 提供同步单图、批量与独立解码，[Python](docs/manual/components/python.md) 的 mask 为输入视图大小的 uint8 数组。检测和分割共用图像会话、筛框和类别映射，随候选保留原始查询或网格位置，筛选后才构造掩膜。YOLO 去填充后在原图框内二值化，负阈值不会点亮框外。样例改为使用 SDK 解码并显示前景像素数。未加入自动调参。
+
+**验证证据**
+
+- `cmake --build build/full --config Release --parallel 6`，`ctest --test-dir build/full -C Release -R '^inferrt_test_'` 最终 9/9，6463 通过、677 跳过，含浮点 EXACT 648 和多 GPU 1。首轮 [引擎测试](tests/engine/TestEngine.cpp) 在失败请求交付后过早检查在途批次，重复 100 次失败 5 次，改为等待既有批次完成回调后 100/100，未改引擎逻辑。
+- 安装至 build/seg-install，严格部署运行库、仅消费 model 的独立 CMake 程序、质量检查及离线手册均通过。配置的 py312 运行安装包的 [实例分割](tests/python/test_instances.py)、分类、目标检测和原生视觉，共 28/28，覆盖非连续 ROI、双图、并发、超限恢复及原结果释放后的数组寿命。
+- bus.jpg 上两种原生模型与迁移前样例各 5 个实例的框、类别和分数按打印精度一致。阈值 0.5 下 YOLOv8n-Seg 4 个掩膜对 Ultralytics CPU 的 IoU 为 0.9947–0.9991，框最大偏差 1 px。原生引擎与 ONNX 经 TensorRT 的掩膜 IoU 均大于 0.9997。另设 INFERRT_MODEL_ROOT=D:/Models 补跑 `inferrt_test_model --gtest_filter=RealGPU/*/rfdetr_seg_nano`，原始检查点和 WTS 的 dets、labels、masks 最大绝对差均为 0。安装版样例运行 dog.jpg，RF-DETR-Seg、原生 YOLO、YOLO ONNX 各自的 CPU 与 CUDA 预处理输出 PNG 摘要相同。
+- 权重保存在 D:/Models。rfdetr/rf-detr-seg-nano.pt 取自 [Roboflow](https://repo.roboflow.com/rfdetr/rf-detr-seg-n-ft.pth)，匹配 rfdetr 1.13.2 的 MD5，SHA256 为 `a44613a4ecd6b5ba61a62002c600b0b6cb7a9da2936a45317ec4b62c635fb99b`。yolov8/yolov8n-seg.pt 取自 [Ultralytics v8.4.0](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolov8n-seg.pt)，SHA256 为 `a7cd8f929e1903d78a12a48efecab430209f18dc46cb96c3599a5980c63c423c`。转换和缓存限于工作副本，ONNX 导出关闭自动安装和简化。
+
+**下一步**　按 [M2](docs/重构方案.md) 复用公开解码器接入异步任务，验证取消、保序、资源释放及与直调一致性。SAM 提示分割、其他模型任务、ORT/OpenVINO、完整发布矩阵与真实下游仍待验证。复跑分割可用配置的 py312 执行 `-m pytest tests/python/test_instances.py --inferrt-build-dir=build/seg-install --inferrt-model-root=D:/Models`。
+
+### 2026-12-13 — M2 单标签分类与共享图像会话
+
+**目标**　让 C++ 和 Python 直接从 OpenCV 图像分类，将样例的排名、标签与分数语义收回 SDK。
+
+**当前状态**　[Classifier](src/model/include/inferrt/model/Classifier.hpp) 和 [Python 入口](docs/manual/components/python.md) 支持单图、批量和非连续 ROI，返回类别、名称、原始 logit 与全类别 softmax 分数。[ImageSession](src/model/priv/ImageSession.cpp) 统一分类和检测的加载、端口绑定、传输与缓冲寿命，解码完成后才允许下次复用。五个网络族的二维全连接层统一校验权重大小。分类样例复用公开解码，保留特征展示和张量导出。外部图须确认输出是单标签原始 logits，形状本身不能证明语义。未加入自动调参。
+
+**验证证据**
+
+- `cmake --build build/full --config Release --parallel 6` 和 `ctest --test-dir build/full -C Release -R '^inferrt_test_'` 通过 9 个目标，共 6460 项通过、676 项跳过（其中 648 项为浮点 EXACT 插值）。另在 build/detector-resnet 带 ResNet18 副本执行 model，2054 通过、8 跳过。CPU 视觉 CTest 通过 2/2。
+- `cmake --install build/full --config Release --prefix build/classifier-install` 后严格部署运行库，仅链接 model 的独立消费程序退出 0，质量检查 0 项，离线手册构建通过。py312 用安装包运行 [分类](tests/python/test_classifier.py)、检测和原生视觉测试通过 24/24，另补非方形 ONNX 三通道、固定批超限恢复 1/1。
+- 真实 ResNet18 对照 torchvision 的双图 Top-3，覆盖并发、ROI、错类数与样例引擎回读。dog.jpg 首位为 249，logit 12.8922、score 0.6506。另以随机种子 31 的七类 MobileNetV2、V3 Small、GoogLeNet、AlexNet、VGG11 在同图对照全部 logits，最大绝对差 1.94e-7，仅验证数值。DINOv2 ViT-S/14 样例输出特征，默认分类器拒绝其 384 维输出。
+
+**下一步**　按 [M2](docs/重构方案.md) 从 [实例分割样例](samples/model/segmentation/SampleSegmentation.cpp) 迁移 YOLOv8-Seg 与 RF-DETR-Seg 的框、掩膜及原图坐标还原，再接入异步任务。复跑分类用 py312 执行 `-m pytest tests/python/test_classifier.py --inferrt-build-dir=build/classifier-install --inferrt-model-root=D:/Models`。本次 ONNX 走 TensorRT，尚未验证 ORT、OpenVINO、完整发布矩阵与真实下游。
+
+### 2026-12-13 — M2 目标检测入口与逐图解码
+
+**目标**　将 YOLO 和 RF-DETR 的检测语义从样例迁入 SDK，直接接收 OpenCV 和 NumPy 图像，验证原生权重、外部图和引擎。
+
+**当前状态**　[Detector](src/model/include/inferrt/model/Detector.hpp) 和 [Python 接口](docs/manual/components/python.md) 已提供同步单图及批量检测，按名字绑定张量，按图还原坐标并按类别抑制重叠框。修复动态批次加载时默认 224 覆盖引擎固定尺寸，以及 Engine 样例将公交车显示为火车的标签错位。原生 TensorRT 默认构建单图，批量显式指定 max_batch。未加入自动调参。M2 的其他模型任务、异步任务接口和全库审计尚未完成。
+
+**验证证据**
+
+- `cmake --build build/full --config Release --parallel 6` 与 `ctest --test-dir build/full -C Release -R '^inferrt_test_'` 通过 9 个目标，共 6458 项通过、676 项跳过，其中 648 项是浮点 EXACT 插值。另在 build/detector-resnet 中用 ResNet18 独立副本补跑 model，2052 通过、8 跳过。CPU 视觉 CTest 通过 2/2。
+- `cmake --install build/full --config Release --prefix build/detector-install` 后严格部署运行库。仅链接 model 的独立消费工程退出 0，质量检查 0 项，离线手册构建通过。py312 在安装包运行 [检测测试](tests/python/test_detector.py) 与原生视觉测试，YOLO 加视觉 19/19，另跑 RF-DETR 1/1。YOLOv8n 原生与 ONNX 类别相同，分数误差不超过 0.005，坐标误差不超过 1 px。覆盖非连续 ROI、并发、超限后恢复。ONNX 使用 TensorRT，未验证 ORT 或 OpenVINO。
+- RF-DETR Nano 取自 [Roboflow 官方权重](https://repo.roboflow.com/rfdetr/nano_coco/checkpoint_best_regular.pth)，rfdetr 1.13.2 清单 MD5 匹配，保存到 D:/Models/rfdetr/rf-detr-nano.pth，SHA256 为 `d8d6b9ee57d4d0ed2b1f305163624712a0532cb7bce0c747317984fc5457440d`。设置 INFERRT_MODEL_ROOT=D:/Models 补跑 `inferrt_test_model --gtest_filter=RealGPU/*/rfdetr_nano`，dog.jpg 的原始检查点与 WTS 两个张量最大绝对差均为零。bus.jpg 的 Python、直调和 Engine 两种预处理均返回一辆公交车、四名行人。
+
+**下一步**　按 [M2](docs/重构方案.md) 继续迁移分类和分割解码，复用检测契约接入原生异步任务，再补其他运行时与跨模型矩阵。真实下游仍是发布条件。重跑检测可用 py312 执行 `-m pytest tests/python/test_detector.py --inferrt-build-dir=build/full --inferrt-model-root=D:/Models`，转换产物只写临时目录。
+
+### 2026-12-13 — 原生视觉检查、手动 A/B 对照与构图常量生命周期
+
+**目标**　交付 M1 首条可独立安装的检测路径，同时处理 P1-2、P1-8、P1-15 的构建与计量风险。用户明确取消自动调参。
+
+**当前状态**　[视觉公共接口](src/vision/include/inferrt/vision.hpp) 提供圆弧、直线、宽度与距离测量和三态判定。[Python 手册](docs/manual/components/python.md) 覆盖任务快照、单图与逐目标执行、手动改版和离线对照。旧测量在重新对齐或执行失败时失效。模型使用单次 TensorRT 构图作用域保活常量，移除了 BatchNorm 与 MobileNet 中的裸分配。未完成全库 95 项验收。
+
+**验证证据**
+
+- `cmake --build build/cpu-vision --config Release` 和 `ctest --test-dir build/cpu-vision -C Release --output-on-failure -j 4` 通过 6/6，含重定位。安装到 `build/inspection-install` 后执行 `tools/package_runtime_dlls.py --build-dir build/cpu-vision --install-dir build/inspection-install --strict`。独立 vision 消费工程退出 0，py312 运行 `tests/python/test_native_vision.py` 16/16，安装质量检查 0 项，离线手册构建通过。
+- `benchmark/shape_template/paired_gauge.py --report build/inspection-review`，两版 900 张合成图的 1800 条读数与判定逐件对照原 CSV 一致，扩展组共同误放 72、候选复核 73。已知位姿数据不能替代现场验收。
+- `build/full/bin/inferrt_test_model.exe --gtest_output=xml:build/inspection-model.xml` 通过 2041，跳过 14。TensorRT 11.5 / CUDA 13.5 用独立副本 yolov8n.wts 构图，bus.jpg 双图批次得到 5 个检测结果，进程正常退出。未验证所有模型的并发构图峰值与失败重试。
+
+**下一步**　先按 [审计表](docs/architecture-review.md) 补现场偏心和遮挡量测、构图分配跟踪和未执行的模型矩阵，再迁移模型任务解码与整图、ROI、Patch 的事务存储。真实下游仍为发布条件。运行证据在 build/inspection-*，进程退出和缺依赖须单列。
+
+### 2026-12-13 — TensorRT 引擎所有权与日志隔离
+
+**目标**　消除并存模型和 Patch 构建的日志器冲突，验证运行时、引擎和独立会话的销毁顺序。
+
+**状态**　见[运行契约](docs/manual/components/model.md)、[引擎所有权](src/model/priv/TRTUtils.cpp)和[作用域](src/internal/TensorRTLogScope.hpp)。会话可在创建它的后端销毁后执行。模型和 Patch 共用进程内回调，当前线程嵌套诊断独立，第三方自建 TensorRT 运行时未纳入测试。模型绑定测试按实际执行形状定容。
+
+**验证**
+
+- `cmake --build --preset full-release --parallel 8`、安装至 `build/gpu-package-cu135`、严格部署、质量门禁、文档同步与 Sphinx 安装校验通过。模型和特征 DLL 的 SHA256 与构建产物一致。安装包 PE 和 CMake 测试 34 通过。
+- 仅安装包 bin 与系统目录进入 PATH，见 `build/cu135-tests/trt`。引擎 168 通过，缺第二张 GPU 跳过 1 项。模型定向 36 通过，Patch 定向 7 通过。测试用的 `assets/models/resnet/resnet18.engine` 是该隔离目录中来自 `build/roi_fixture/resnet18-f37072fd.engine` 的副本。重载损坏文件后原引擎仍可执行。
+- 双引擎回归从 `build/trt-red.log` 中日志器冲突失败到通过。双引擎与独立会话两项在 `compute-sanitizer --tool memcheck --error-exitcode 91` 下 0 错误。安装样例 `inferrt_sample_benchmark_roi_search --batch-size 4 --repeats 100 --rebuild` 复跑 50 个区域，警告由 2 次降为 0，GPU FP32、FP16 与 CPU 的 Top-1 和 Top-10 一致性均为 100%（含自身）。
+- `inferrt_sample_onnx` 用 shape2.jpg 和合成 ONNX 运行四次。原路径替换模型且保持大小和时间，最高分为 9、9、7、7，日志分别为构建、复用、重建、复用，见 `onnx-1.log` 至 `onnx-4.log`。
+
+**下一步**　继续[重构方案](docs/重构方案.md) M0 与 M3 的模型、Patch 及 Faiss 多文件发布与故障注入。尚未完成全量发布矩阵和真实下游验证，保留现有用户安装。
+
+### 2026-12-12 — M0 多计划调度与 Patch GPU 边界
+
+**目标**　验证并修复[架构审计](docs/architecture-review.md) P0-2、P0-23、P0-24、P1-21、P1-22 对应的多计划绑定、交付时限、保序滞留与 GPU 候选问题。
+
+**状态**　[引擎](docs/manual/components/engine.md)按名核对端口与输出容量。保序层只追踪未交付序号，已完成的请求移交 promise 和终态，排队时限覆盖满载与准入。[Patch](docs/manual/components/features.md)修正图捕获地址寿命并过滤无效候选，聚类拒绝无效配对。Windows GPU 工作流增加无需模型的 memcheck 门禁。未执行远程 CI。
+
+**验证**
+
+- `cmake --build --preset full-release --parallel 8`、安装到 `build/gpu-package-cu135`、严格打包、质量门禁、离线手册安装校验、`ctest --test-dir build/full -C Release -R inferrt_package_relocation` 通过。部署相关 pytest 49 通过、1 项缺 Windows 符号链接权限跳过。
+- 仅安装 bin 和系统目录进入 PATH。见 `build/cu135-tests/{engine.xml,patch.xml,pressure.log}`，引擎 167 通过、缺第二张 GPU 跳过 1 项，特征定向 7 通过。票据耗尽关闭、满载、保序等 5 项重复 100 轮通过。多计划端口交换与差异拒绝用注入 Host 计划验证。
+- `compute-sanitizer --tool memcheck --error-exitcode 91` 下，私有 HalfEncoder 固定 4224 行容量、299→301→299 分段复现 49089 次错误，修复后为零（`build/half-san-{red,fixed}.log`）。公开 Crop 每批 4096 行，未复现同一分段边界。
+- Patch 内核全 NaN、空行与有效数不足的回归从 533 次错误到零。见 `build/m0-patch-{red,fixed}.log`。4 个用例通过，含真实 DINOv3 Crop 及注入非有限类别向量、校验和有效的索引重载。3 个无模型门禁用例的 XML 校验通过。
+
+**下一步**　继续 [M0](docs/重构方案.md) 模型与 Faiss 多文件事务及故障注入，核查 TensorRT logger 寿命，补齐多 GPU 与后续里程碑验收。真实下游保留为发布条件，未替换用户安装。
+
+### 2026-12-12 — CUDA 13.5 Faiss 与 GPU 检索安装验证
+
+**目标**　消除 Windows 检索安装包混入 CUDA 12 版 Faiss 的问题，验证独立运行、索引复用与 CPU/GPU 一致性。
+
+**状态**　先在 `D:\Github\faiss` 抓取上游，保留原工作区改动。在独立工作树 `build/src-cu135` 基于 `origin/main@2bfb420af` 和四处 MSVC 可移植性修正构建 Faiss 1.16.1，安装至 `D:\Github\faiss\install-cu135`。构建参数与补丁在该仓库 `build/release-cu135/{build-inputs.txt,windows-cu135.patch}`。InferRT 使用 `build/full` 和独立安装前缀 `build/gpu-package-cu135`。旧安装未覆盖。见[构建与部署](docs/manual/getting_started/build_and_install.md)及[检索基准](samples/search/benchmark_roi_search/BenchmarkRoiSearch.cpp)。
+
+**验证**
+
+- `cmake --build --preset full-release`、安装及 `tools/package_runtime_dlls.py --strict` 通过。MSVC 2022、CUDA 13.5.79、SM89、TensorRT 11.5。新旧 Faiss 的 cuBLAS 导入分别是 13、12，部署 DLL 与新编译 DLL 的 SHA256 一致。重定位测试通过。
+- 仅安装包 bin 与系统目录进入 PATH，单独复制的 `inferrt_test_search.exe` 使用 `build/roi_fixture` 下 DINOv3 和 ResNet18，49/49 通过，见 `build/cu135-tests/search.xml`。安装包 Python 接收 OpenCV 的 shape2 切片，0.8 阈值返回 4 个匹配。
+- `inferrt_sample_benchmark_roi_search --repeats 100 --rebuild` 用 50 个 LabelMe 区域做含自身的库内查询，GPU FP32、FP16 对 CPU FP32 的 Top-1 一致率与 Top-10 召回均为 100%，不表示标注任务精度。另测 7 个区域只计 Top-7。见 `build/bench-cu135.log` 和 `build/bench-small-cu135.log`。
+- 安装包 PE、CMake 和依赖工具 pytest 49 通过，Windows 无符号链接权限跳过 1 项。开发树和安装树 PE 联测 20 通过。另跑 `ctest --test-dir build/full -C Release -R "^inferrt_test_(search|core|util|vision)$"`，4 个目标共 153 项通过，含上述搜索套件。独立 ROI CLI 建库及新进程重载的前三项与分数一致，索引修改时间未变。
+- `build/manual-env` 安装 docs/requirements.txt 后完成 Sphinx 构建与 `--check-only --install-dir` 校验，文档工具测试 5 项及 6 个子测试通过。质量门禁 0 项发现，`git diff --check` 通过。
+
+**下一步**　继续 [M0](docs/重构方案.md) 的多计划调度、HalfEncoder 容量切换与模型及 Faiss 多文件发布。真实基准多次创建 TensorRT 实例时有 logger 不一致警告，需核查共享日志对象寿命。未执行完整发布矩阵或替换 `E:\Softwares\InferRT`。
+
+### 2026-12-12 — 原生视觉 SDK、缓存与检索可靠性
+
+**目标**　落实[重构计划](docs/重构方案.md)中已有反例的修复、原生视觉首条使用路径与可复现实验。
+
+**状态**　阶段性交付。保留用户工具链、模型及既有安装包。CPU 安装验证目录为 `build/cpu-package`，GPU 定向验证复用已有 `build`，预设新建目录按名称隔离。见[Python 使用入口](docs/manual/components/python.md)、[同图基准与测量实验](benchmark/shape_template/README.md)、[ROI 查询对象](docs/manual/components/search.md)和[DINO 发布说明](samples/features/dino_region_search/README.md)。修改了项目自管规则和 Stop 提醒。未发布 1.0。
+
+**验证证据**
+
+- `cmake --build --preset cpu-vision-release`（配置启用 Python），严格打包 9 个文件。视觉 C++ 23 项、安装后 `pytest tests/python/test_native_vision.py` 8 项通过。`ctest --test-dir build/cpu-vision -C Release -R 'python_vision|relocation'` 两项通过，重定位消费者实际执行新头中的 NCC。
+- MSVC、TensorRT 11.5、DINOv3 ViT-S/16 权重。Patch 四项由访问违规转为全部通过，见本地 `build/before_patch.xml`、`build/after_patch.xml`。运行 `DinoRegionSearch*.*` 46 项、`RoiSearchTest.*` 11 项、Integral 7 项、票据与顺序 11 项均通过。ROI 交换几何后返回 100，重开后的旧查询会被拒绝。Faiss 依赖 CUDA 12，检索测试在 `build/roi_fixture/bin` 使用当前 DLL，并从 py312 的 torch/lib 补充运行库。未证明 GPU 部署闭合。
+- `pytest tests/python/test_native_vision.py tests/python/test_engine_cache.py --inferrt-build-dir=build` 9 项通过，等长等时间戳替换 ONNX 的结果由 2、2、9 变为 2、9、9。工具与评估器定向 pytest 61 项通过、3 项跳过。`tools/build_docs.py --check-sync` 和 `tools/quality_gates.py --install-dir build/cpu-package --build-dir build/cpu-vision` 通过。
+- 本地 `build/bench-snapshot/match.json` 保留四方法各 50 条查询。另有 `build/dino-native/results.jsonl` 的 50 次原生 ROI 排除与两个对照。两轮 `paired_gauge.py` 各 1800 次测量，CSV 的 SHA-256 相同。
+
+**下一步**　先验证 GPU 安装依赖并重建匹配工具链的 Faiss，继续 M0 多计划调度、HalfEncoder 容量切换和模型及 Faiss 多文件事务。DINO 新代只验证进程内中止、读取隔离和普通文件替换，未做断电、磁盘满或旧代回收验证。再完成剩余量具诊断、扰动实验、统一任务和模型入口、其余基准、下游迁移及跨平台发布矩阵。
+
+### 2026-12-12 — 切换 TensorRT 11.5.0.63 / CUDA 13.5 / cuDNN 9.29.0 并完成编译部署
+
+1. **目标**：将工具链、依赖清单与构建产物切换至 TensorRT `11.5.0.63`、CUDA `13.5.79`、cuDNN `9.29.0`（保留 CUTLASS `4.4.2`），完成 `full` Release 全量重编并部署至 `E:\Softwares\InferRT`。
+2. **当前状态**：
+   - 已完成：更新 [FindTensorRT.cmake](cmake/FindTensorRT.cmake)、[ConfigTensorRT.cmake](cmake/ConfigTensorRT.cmake)、[ConfigCompiler.cmake](cmake/ConfigCompiler.cmake)（CUDA 13.x CCCL 启用 `-Xcompiler=/Zc:preprocessor`）与 [dependencies.json](tools/dependencies.json)（TensorRT 11.5.0.63、CUDA 13.5 `bin/x64/*.dll`、cuDNN 9.29 `bin/13.5/x64`）；为 [GraphBuilder.cpp](src/model/priv/GraphBuilder.cpp)、[ONNXModel.cpp](src/model/priv/ONNXModel.cpp)、[TensorRTBackend.cpp](src/model/priv/TensorRTBackend.cpp) 与 [PatchEngineBuilder.cpp](src/features/priv/patch/PatchEngineBuilder.cpp) 补充 `#if NV_TENSORRT_MAJOR < 11` 强类型兼容守卫；全量编译、严格安装打包（49 个运行时文件至 `E:\Softwares\InferRT\bin`）与基础门禁均通过。
+   - 未完成：`PatchEngineBuilder::broadcastFirstDim` 的 `SampleMode::kFILL` 导致 `addConcatenation` 返回空指针的缺陷在 TensorRT `11.5.0.63` 下同样存在（`BuildsAndCachesEngineFromWeightsFile`、`StretchFp16`、`LetterboxFp16`、`Fp8Modes` 仍触发 `0xc0000005`），待确认后按 `stride[0]=0` 方案修复；需要外部模型资源的 `model`/`engine`/`search`/`python_api` 全量测试本轮未运行。
+3. **验证证据**：
+   - `cmake --preset full` → `CUDAToolkit 13.5.79`、`Using TRT_ROOT: D:/Software/TensorRT-11.5.0.63`（`nvinfer_11.lib`/`nvinfer_plugin_11.lib`/`nvonnxparser_11.lib`）、`ROI FP8 fused kernels enabled (CUTLASS: D:/Github/CUDA&TensorRT/cutlass, arches: 89)`。
+   - `cmake --build --preset full-release --parallel` → 退出码 0。
+   - `cmake --install build --config Release --prefix E:\Softwares\InferRT` + `INFERRT_PYTHON_ROOT=E:\Softwares\Anaconda3\envs\py312 python tools/package_runtime_dlls.py --build-dir build --config Release --install-dir E:\Softwares\InferRT --strict` → 退出码 0，部署 49 个文件。
+   - `E:\Softwares\InferRT\bin\inferrt_sample_version.exe` → 退出码 0（`0.4.0 - [feat] - (7756c4b60a5f319a3f50cc4a6cb34d7d51792d32)`，构建时间 `2026-12-12 17:54:09 +0800`）；直接从 `E:\Softwares\InferRT\bin` 导入 `inferrt_model_py`、`inferrt_ops_py` 退出码 0。
+   - `pytest tests/tools/test_cmake_metadata.py tests/tools/test_dependency_utils.py tests/tools/test_package_runtime_dlls.py tests/tools/test_quality_gates.py tests/tools/test_dll_dependency_closure.py -q`（`INFERRT_PE_BIN_DIR=E:\Softwares\InferRT\bin`）→ `53 passed, 4 skipped`。
+   - `python tools/quality_gates.py --root . --install-dir E:\Softwares\InferRT --source-dir . --build-dir build` → `"passed": true, "finding_count": 0`；`python -B tools/build_docs.py --check-sync` → 退出码 0。
+   - `ctest --test-dir build -C Release -R "^(inferrt_test_core|inferrt_test_util|inferrt_test_ops|inferrt_test_vision|inferrt_test_cvcuda|inferrt_package_relocation)$"` → 6/6 通过。
+   - `inferrt_test_features.exe --gtest_filter="PatchIndexTest.*:RoiPatchLibraryTest.*"`（`INFERRT_ROI_PATCH_WEIGHTS=...dinov3_vits16.wts`）→ 7 passed（含 `CropFp16`）、2 skipped、4 failed（`0xc0000005`）。
+4. **下一步**：确认并实施 `PatchEngineBuilder::broadcastFirstDim`（改用 `stride[0] = 0` 切片广播并检查空指针）的修复，然后重编并复测 `RoiPatchLibraryTest` 全套用例。
+
+### 2026-12-12 — 拉取构建部署及拆分 Windows cuDNN/配置 CUTLASS 清单
+
+1. **目标**：将本地 `feat` 对齐到 `origin/feat`（`7756c4b`），在 [dependencies.json](tools/dependencies.json) 中配置本机 `cudnn`（`C:/Program Files/NVIDIA/CUDNN/v9.8/bin/12.8`）与 `cutlass`（`D:/Github/CUDA&TensorRT/cutlass`，4.4.2），启用 `INFERRT_ENABLE_ROI_FP8=ON` 完成 `full` Release 构建并部署至 `E:\Softwares\InferRT`。
+2. **当前状态**：
+   - 已完成：分支对齐、`tools/dependencies.json` 更新、`INFERRT_ENABLE_ROI_FP8=ON` 全量 Release 编译与严格模式部署（47 个文件至 `E:\Softwares\InferRT\bin`）；基础 CTest（6/6）、工具合同测试（53 passed, 4 skipped）、质量门禁与 Python 扩展导入均通过。
+   - 未完成 / 异常观察：配合本地 `dinov3_vits16.wts` / `model.safetensors` 运行 `inferrt_test_features.exe` 时，`BuildsAndCachesEngineFromWeightsFile`、`StretchFp16PackedMatchesFp32AndCpuPreprocess`、`LetterboxFp16ShapeWeightDiscriminatesAspectRatio` 与 `Fp8ModesCalibrateSearchReloadAndCluster` 在构建 TensorRT 打包/FP8 引擎阶段触发 SEH `0xc0000005`（`CropFp16HalfEncoderHandlesSquareWideTallExtremeAndPolygon` 及 FP32 标准引擎构建正常）；需要外部模型/权重资源的其余 5 项 CTest（`model`/`engine`/`features`/`search`/`python_api`）未全量运行。
+3. **验证证据**：
+   - `cmake --preset full` → `ROI FP8 fused kernels enabled (CUTLASS: D:/Github/CUDA&TensorRT/cutlass, arches: 89)`；`cmake --build --preset full-release --parallel` → 退出码 0。
+   - `E:\Softwares\InferRT\bin\inferrt_sample_version.exe` → 退出码 0（`0.4.0 - [feat] - (7756c4b60a5f319a3f50cc4a6cb34d7d51792d32)`，构建时间 `2026-12-12 16:08:49 +0800`）。
+   - `python tools/package_runtime_dlls.py --build-dir build --config Release --install-dir E:\Softwares\InferRT --strict` → 退出码 0，打包 47 个文件（含 8 个 cuDNN 9.8 DLL）。
+   - `pytest tests/tools/test_cmake_metadata.py tests/tools/test_dependency_utils.py tests/tools/test_package_runtime_dlls.py tests/tools/test_quality_gates.py tests/tools/test_dll_dependency_closure.py -q`（`INFERRT_PE_BIN_DIR=E:\Softwares\InferRT\bin`）→ `53 passed, 4 skipped`。
+   - `python tools/quality_gates.py --root . --install-dir E:\Softwares\InferRT --source-dir . --build-dir build` → `"passed": true, "finding_count": 0`；`python -B tools/build_docs.py --check-sync` → 退出码 0。
+   - `ctest --test-dir build -C Release -R "^(inferrt_test_core|inferrt_test_util|inferrt_test_ops|inferrt_test_vision|inferrt_test_cvcuda|inferrt_package_relocation)$"` → 6/6 通过；直接从 `E:\Softwares\InferRT\bin` 导入 `inferrt_model_py`、`inferrt_ops_py` 退出码 0。
+   - `inferrt_test_features.exe --gtest_filter="PatchIndexTest.*:RoiPatchLibraryTest.*"`（`INFERRT_ROI_PATCH_WEIGHTS=...dinov3_vits16.wts`）→ 7 passed（含 `CropFp16`）、4 failed（`0xc0000005`）。
+4. **下一步**：使用调试器定位本机 TensorRT `10.16.0.72` + CUTLASS `4.4.2` 下 `PatchEngineBuilder` 构建 FP16 打包 / FP8 融合引擎触发 `0xc0000005` 的调用点（或确认是否需要 TensorRT `10.16.1`）。
+
 ### 2026-12-12 — RoiPatchLibrary 整合拉伸 / Letterbox / Crop 与 FP16/FP8 加速
 
 1. **目标**：将 ROI 相似检索的 Stretch / Letterbox / Crop（保比例切条）三种空间适配方式、FP16 `HalfEncoder`/打包引擎、`StageFrame` AVX2 帧暂存，以及 `ModelPrecision::FP8` 与 SM89+ CUTLASS 融合块 / GPU 原生峰值标定整合至 `irt::features::RoiPatchLibrary`。

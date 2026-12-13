@@ -1,15 +1,4 @@
-#!/usr/bin/env python3
-"""Codex Stop hook that reminds the agent to update WORKLOG.md.
-
-Behavior:
-- If the git working tree contains project changes but WORKLOG.md is untouched,
-  ask Codex to continue once and update the ledger.
-- If WORKLOG.md is already touched, allow the turn to end.
-- Fail open on malformed input, missing git, non-git directories, or unexpected
-  errors so this reminder can never wedge a Codex session.
-- Honor stop_hook_active to avoid continuation loops.
-- Standard library only.
-"""
+"""Advisory root ledger check. A Stop hook cannot attribute existing changes to a turn."""
 
 from __future__ import annotations
 
@@ -24,7 +13,7 @@ WORKLOG_NAME = "WORKLOG.md"
 
 def emit(payload: dict[str, Any] | None = None) -> None:
     """Codex Stop hooks expect JSON on stdout for exit code 0."""
-    print(json.dumps(payload or {}, ensure_ascii=False))
+    print(json.dumps(payload or {}))
 
 
 def run_git(cwd: Path | None, *args: str) -> subprocess.CompletedProcess[str]:
@@ -32,7 +21,7 @@ def run_git(cwd: Path | None, *args: str) -> subprocess.CompletedProcess[str]:
         ["git", *args],
         cwd=cwd,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
         timeout=5,
         check=False,
     )
@@ -67,24 +56,23 @@ def main() -> int:
             return 0
         root = Path(root_text)
 
-        status_result = run_git(root, "status", "--porcelain")
-        if status_result.returncode != 0:
+        status = run_git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+        if status.returncode:
             emit()
             return 0
 
-        changed: set[str] = set()
-        for line in status_result.stdout.splitlines():
-            if len(line) < 4:
-                continue
-            path = line[3:].strip().strip('"')
-            if " -> " in path:  # rename: old -> new
-                path = path.split(" -> ", 1)[1]
-            if path:
-                changed.add(path)
+        records = iter(status.stdout.split("\0"))
+        changed = set()
+        for record in records:
+            if record:
+                changed.add(record[3:])
+                if set(record[:2]) & {"R", "C"}:
+                    source = next(records)
+                    if "R" in record[:2]:
+                        changed.add(source)
 
-        worklog_touched = any(Path(path).name == WORKLOG_NAME for path in changed)
-        project_changed = any(Path(path).name != WORKLOG_NAME for path in changed)
-
+        worklog_touched = WORKLOG_NAME in changed
+        project_changed = any(not name.lower().endswith(".md") for name in changed)
         if project_changed and not worklog_touched and (root / WORKLOG_NAME).is_file():
             # git status omits skip-worktree files; compare the filtered blob to the index.
             indexed = run_git(root, "rev-parse", "--verify", f":{WORKLOG_NAME}")
@@ -96,17 +84,7 @@ def main() -> int:
                 worklog_touched = current.stdout.strip() != indexed.stdout.strip()
 
         if project_changed and not worklog_touched:
-            emit(
-                {
-                    "decision": "block",
-                    "reason": (
-                        "本轮结束前请同步 WORKLOG.md：当前 Git 工作树存在项目文件变更，"
-                        "但 WORKLOG.md 尚未更新。请追加一条简洁日志，记录目标、当前状态、"
-                        "必要的验证证据（执行了什么命令、关键结果是什么）以及下一步。"
-                        "不要写流水账；如果这些变更并非本轮产生，也请根据当前任务判断是否需要记录。"
-                    ),
-                }
-            )
+            emit({"systemMessage": "工作树含非 Markdown 变更。若由本轮产生，请同步根目录 WORKLOG.md，记录目标、状态、验证与下一步。"})
             return 0
 
     except Exception:
