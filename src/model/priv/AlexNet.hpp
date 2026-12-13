@@ -10,6 +10,8 @@ namespace irt::model {
 class AlexNet : public priv::IModelImpl
 {
 public:
+    static std::vector<std::string> commonFeatures() { return {"pool1", "pool2", "pool3", "avgpool", "fc1", "fc2"}; }
+
     /**
      * @brief 返回模型注册 key。
      * @return 小写模型名称 `alexnet`。

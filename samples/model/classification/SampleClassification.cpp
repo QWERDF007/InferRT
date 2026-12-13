@@ -3,6 +3,8 @@
 #include <cuda_runtime_api.h>
 #include <cxxopts.hpp>
 #include <inferrt/core/Exception.hpp>
+#include <inferrt/model/Buffers.hpp>
+#include <inferrt/model/Classifier.hpp>
 #include <inferrt/model/IModel.h>
 #include <inferrt/model/Utils.hpp>
 #include <inferrt/util/File.hpp>
@@ -15,7 +17,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <cmath>
+#include <span>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -32,8 +35,6 @@ using Clock = irt::util::TimingClock;
 using irt::model::checkCuda;
 using irt::model::dataTypeToString;
 using irt::model::dimsToCsv;
-using irt::model::elementCount;
-using irt::model::elementSize;
 using irt::samples::HelpRequested;
 using irt::util::elapsedMs;
 using irt::util::printTimingStats;
@@ -71,43 +72,30 @@ struct IterationTiming
 };
 
 
-/**
- * @brief 判断主输出是否可以按 ImageNet 分类 logits 解释。
- * @param labels 已加载的标签表。
- * @param num_scores 主输出展平后的元素数量。
- * @return 标签数量与输出元素数量一致时返回 true。
- */
-bool isClassificationOutput(const std::vector<std::string> &labels, size_t num_scores)
+void printPredictions(const irt::Classifications &predictions)
 {
-    return !labels.empty() && labels.size() == num_scores;
+    std::cout << "\nTop-" << predictions.size() << " predictions:\n";
+    for (size_t i = 0; i < predictions.size(); ++i)
+    {
+        const auto &item = predictions[i];
+        std::cout << "top: " << (i + 1) << ", score: " << item.score << ", logit: " << item.logit
+                  << ", label[" << item.class_id << "]: " << item.label << '\n';
+    }
 }
 
-/**
- * @brief 打印分类 logits 或 DINO 等特征向量的 Top-K 结果。
- * @param scores 已按分数降序排好前 topk 的输出值与索引。
- * @param topk 需要打印的条数。
- * @param labels ImageNet 标签表；当数量匹配输出维度时用于打印类别名。
- */
-void printTopOutputs(const std::vector<std::pair<float, size_t>> &scores, size_t topk,
-                     const std::vector<std::string> &labels)
+void printFeatures(std::span<const float> row)
 {
-    const bool classification_output = isClassificationOutput(labels, scores.size());
-    std::cout << "\nTop-" << topk << (classification_output ? " predictions:" : " feature values:") << std::endl;
-
+    if (!std::all_of(row.begin(), row.end(), [](float x) { return std::isfinite(x); }))
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Nonfinite feature value");
+    std::vector<size_t> indices(row.size());
+    std::iota(indices.begin(), indices.end(), size_t{0});
+    const auto topk = std::min<size_t>(3, indices.size());
+    std::partial_sort(indices.begin(), indices.begin() + topk, indices.end(), [&](size_t a, size_t b) {
+        return row[a] == row[b] ? a < b : row[a] > row[b];
+    });
+    std::cout << "\nTop-" << topk << " feature values:\n";
     for (size_t i = 0; i < topk; ++i)
-    {
-        const size_t idx   = scores[i].second;
-        const float  value = scores[i].first;
-        if (classification_output)
-        {
-            std::cout << "top: " << (i + 1) << ", confidence: " << value << ", label[" << idx << "]: " << labels[idx]
-                      << std::endl;
-        }
-        else
-        {
-            std::cout << "top: " << (i + 1) << ", value: " << value << ", feature[" << idx << "]" << std::endl;
-        }
-    }
+        std::cout << "top: " << (i + 1) << ", value: " << row[indices[i]] << ", feature[" << indices[i] << "]\n";
 }
 
 /**
@@ -293,59 +281,29 @@ int main(int argc, char *argv[])
                                            uses_tensorrt, stream);
         const auto                   preprocess_end = Clock::now();
 
-        std::vector<std::string>                   output_names;
-        std::vector<irt::Shape>                    output_dims;
-        std::vector<irt::TensorDataType>            output_types;
-        std::vector<size_t>                        output_num_bytes;
-        std::vector<irt::BufferView>               device_outputs;
-        std::vector<std::vector<char>>             host_outputs;
-        std::vector<std::vector<std::max_align_t>> graph_output_storage;
-
-        output_names.reserve(output_tensor_names.size());
-        output_dims.reserve(output_tensor_names.size());
-        output_types.reserve(output_tensor_names.size());
-        output_num_bytes.reserve(output_tensor_names.size());
-        device_outputs.reserve(output_tensor_names.size());
-        host_outputs.reserve(output_tensor_names.size());
-        graph_output_storage.reserve(output_tensor_names.size());
-
-        for (const auto &output_name : output_tensor_names)
+        struct Output
         {
-            const irt::Shape          dims      = model->tensorShape(output_name);
-            const irt::TensorDataType data_type = model->tensorDataType(output_name);
-            const size_t             num_bytes = elementCount(dims) * elementSize(data_type);
-
-            void *device_ptr = nullptr;
-            if (uses_tensorrt)
-            {
-                checkCuda(cudaMalloc(&device_ptr, num_bytes), "cudaMalloc(output)");
-            }
-
-            output_names.push_back(output_name);
-            output_dims.push_back(dims);
-            output_types.push_back(data_type);
-            output_num_bytes.push_back(num_bytes);
-            device_outputs.push_back(uses_tensorrt
-                                        ? irt::BufferView::fromBytes(device_ptr, num_bytes, irt::MemoryKind::DEVICE,
-                                                                     output_name)
-                                        : irt::BufferView{});
-            host_outputs.emplace_back(num_bytes);
-            if (!uses_tensorrt)
-            {
-                const size_t aligned_words = (num_bytes + sizeof(std::max_align_t) - 1) / sizeof(std::max_align_t);
-                graph_output_storage.emplace_back(aligned_words);
-            }
-        }
-
+            irt::Shape shape;
+            irt::model::HostBuffer host;
+            irt::model::DeviceBuffer device;
+        };
+        std::vector<Output> outputs;
+        outputs.reserve(output_tensor_names.size());
         std::vector<irt::BufferView> buffers;
-        buffers.reserve(1 + device_outputs.size());
+        buffers.reserve(1 + output_tensor_names.size());
         buffers.push_back(input.binding(input_tensor_name));
-        for (size_t i = 0; i < output_names.size(); ++i)
+        for (const auto &name : output_tensor_names)
         {
-            buffers.push_back(uses_tensorrt
-                                  ? device_outputs[i]
-                              : irt::BufferView::fromBytes(graph_output_storage[i].data(), output_num_bytes[i],
-                                                               irt::MemoryKind::HOST, output_names[i]));
+            auto &output = outputs.emplace_back();
+            output.shape = model->tensorShape(name);
+            const auto type = model->tensorDataType(name);
+            const auto count = output.shape.elementCount();
+            output.host.resize(count, type);
+            if (uses_tensorrt)
+                output.device.resize(count, type);
+            buffers.push_back(irt::BufferView::fromBytes(
+                uses_tensorrt ? output.device.data() : output.host.data(), output.host.sizeBytes(),
+                uses_tensorrt ? irt::MemoryKind::DEVICE : irt::MemoryKind::HOST, name));
         }
 
         auto run_inference_once = [&]() -> IterationTiming
@@ -368,20 +326,12 @@ int main(int argc, char *argv[])
             const auto d2h_start = Clock::now();
             if (uses_tensorrt)
             {
-                for (size_t i = 0; i < host_outputs.size(); ++i)
+                for (auto &output : outputs)
                 {
-                    checkCuda(cudaMemcpyAsync(host_outputs[i].data(), device_outputs[i].data, output_num_bytes[i],
-                                              cudaMemcpyDeviceToHost, stream),
-                              "cudaMemcpyAsync(D2H output)");
+                    checkCuda(cudaMemcpyAsync(output.host.data(), output.device.data(), output.host.sizeBytes(),
+                                              cudaMemcpyDeviceToHost, stream), "cudaMemcpyAsync(D2H output)");
                 }
                 checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(D2H output)");
-            }
-            else
-            {
-                for (size_t i = 0; i < host_outputs.size(); ++i)
-                {
-                    std::memcpy(host_outputs[i].data(), graph_output_storage[i].data(), output_num_bytes[i]);
-                }
             }
             const auto d2h_end = Clock::now();
             timing.d2h_ms      = elapsedMs(d2h_start, d2h_end);
@@ -420,21 +370,16 @@ int main(int argc, char *argv[])
             labels = irt::model::readImagenetLabels(label_file.string());
         }
 
-        const std::string &primary_output_name = output_names.front();
-        const size_t       primary_index       = 0;
-        if (output_types[primary_index] != irt::TensorDataType::F32)
-        {
+        const auto &primary = outputs.front();
+        if (primary.host.dataType() != irt::TensorDataType::F32 || primary.shape.rank() < 1 ||
+            primary.shape[0] != static_cast<int64_t>(images.size()))
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Classification sample expects float32 primary output");
-        }
-
-        const size_t num_scores   = elementCount(output_dims[primary_index]);
-        const auto  *output_data  = reinterpret_cast<const float *>(host_outputs[primary_index].data());
-        const size_t batch_size   = images.size();
-        const bool   split_output = output_dims[primary_index].rank() >= 1 && output_dims[primary_index][0] > 0
-                               && static_cast<size_t>(output_dims[primary_index][0]) == batch_size
-                               && num_scores % batch_size == 0;
-        const size_t per_sample_scores = split_output ? num_scores / batch_size : num_scores;
+                                 "Expected float32 output with one row per input image");
+        const std::span<const float> values(static_cast<const float *>(primary.host.data()), primary.host.size());
+        const auto width = values.size() / images.size();
+        std::vector<irt::Classifications> predictions;
+        if (primary.shape.rank() == 2 && !labels.empty() && labels.size() == width)
+            predictions = irt::decodeClassifications(values, primary.shape, 3, labels);
         const auto   postprocess_end   = Clock::now();
 
         if (!args.dump_dir.empty())
@@ -462,17 +407,18 @@ int main(int argc, char *argv[])
             }
             manifest << "tensor|input|float32|" << dimsToCsv(input_dims) << "|input.bin\n";
 
-            for (size_t i = 0; i < output_names.size(); ++i)
+            for (size_t i = 0; i < outputs.size(); ++i)
             {
-                const std::string file_name = sanitizeFileStem(output_names[i]) + ".bin";
-                writeBinaryFile(args.dump_dir / file_name, host_outputs[i].data(), output_num_bytes[i]);
-                manifest << "tensor|" << output_names[i] << "|"
-                         << irt::model::dataTypeToString(output_types[i]) << "|"
-                         << dimsToCsv(output_dims[i]) << "|" << file_name << "\n";
+                const auto &name = output_tensor_names[i];
+                const auto &output = outputs[i];
+                const std::string file_name = sanitizeFileStem(name) + ".bin";
+                writeBinaryFile(args.dump_dir / file_name, output.host.data(), output.host.sizeBytes());
+                manifest << "tensor|" << name << "|" << irt::model::dataTypeToString(output.host.dataType())
+                         << "|" << dimsToCsv(output.shape) << "|" << file_name << "\n";
             }
 
             std::cout << "Saved classification dump to: " << fs::absolute(args.dump_dir).string() << std::endl;
-            std::cout << "Primary output tensor: " << primary_output_name << std::endl;
+            std::cout << "Primary output tensor: " << output_tensor_names.front() << std::endl;
         }
 
         const auto h2d_stats        = summarizeTimings(h2d_times_ms);
@@ -488,33 +434,13 @@ int main(int argc, char *argv[])
         std::cout << ", timed_loop_wall=" << elapsedMs(infer_start, infer_end)
                   << " ms, postprocess=" << elapsedMs(postprocess_start, postprocess_end) << " ms" << std::endl;
 
-        const size_t samples_to_print = split_output ? batch_size : 1;
-        for (size_t batch_index = 0; batch_index < samples_to_print; ++batch_index)
+        for (size_t i = 0; i < images.size(); ++i)
         {
-            const auto                           *sample_data = output_data + batch_index * per_sample_scores;
-            std::vector<std::pair<float, size_t>> scores;
-            scores.reserve(per_sample_scores);
-            for (size_t i = 0; i < per_sample_scores; ++i)
-            {
-                scores.push_back({sample_data[i], i});
-            }
-            const size_t topk = std::min<size_t>(3, scores.size());
-            std::partial_sort(scores.begin(), scores.begin() + static_cast<std::ptrdiff_t>(topk), scores.end(),
-                              [](const auto &a, const auto &b) { return a.first > b.first; });
-            if (split_output)
-            {
-                std::cout << "\nBatch " << batch_index << " image: " << image_paths[batch_index].generic_string()
-                          << std::endl;
-            }
-            printTopOutputs(scores, topk, labels);
-        }
-
-        if (uses_tensorrt)
-        {
-            for (const auto &device_buffer : device_outputs)
-            {
-                checkCuda(cudaFree(device_buffer.data), "cudaFree(output)");
-            }
+            std::cout << "\nBatch " << i << " image: " << image_paths[i].generic_string() << '\n';
+            if (!predictions.empty())
+                printPredictions(predictions[i]);
+            else
+                printFeatures(values.subspan(i * width, width));
         }
 
         std::cout << "\nDone!" << std::endl;

@@ -327,8 +327,10 @@ GraphTensor GraphBuilder::softmax(const GraphTensor &x, int axis)
     {
         auto *s = trt_->addSoftMax(*x.native);
         s->setAxes(1U << unsigned(axis));
+#if NV_TENSORRT_MAJOR < 11
         if (!trt_->getFlag(NetworkDefinitionCreationFlag::kSTRONGLY_TYPED))
             s->setPrecision(DataType::kFLOAT);
+#endif
         return outputOf(s, x.dims);
     }
     return node("Softmax",

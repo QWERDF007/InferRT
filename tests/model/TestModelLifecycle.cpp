@@ -5,10 +5,12 @@
 
 #include "priv/BackendRuntime.hpp"
 #include "priv/IModelImpl.hpp"
+#include "priv/Weights.hpp"
 
 #include <cuda_runtime_api.h>
 
 #include <atomic>
+#include <future>
 #include <stdexcept>
 #include <memory>
 #include <span>
@@ -23,6 +25,35 @@
 using test::model::ExpectIrtExceptionCode;
 using test::model::kRegisteredModels;
 using test::model::RegisteredModelsTest;
+
+TEST(TensorRTBuildWeights, ConstantsRequireABuildOwner)
+{
+    EXPECT_THROW(irt::model::ownedScalarWeight(1.f), irt::Exception);
+    EXPECT_THROW(irt::model::ownedInt64Vector({2, 3}), irt::Exception);
+}
+
+TEST(TensorRTBuildWeights, NestedAndConcurrentScopesIsolateStorage)
+{
+    using namespace irt::model;
+    BuildWeights outer;
+    const auto scalar = ownedScalarWeight(7.f);
+    auto worker = std::async(std::launch::async, [] {
+        EXPECT_THROW(ownedScalarWeight(2.f), irt::Exception);
+        BuildWeights local;
+        return ownedInt64Vector({8, 9}).count;
+    });
+    try
+    {
+        BuildWeights nested;
+        ownedScalarWeight(5.f);
+        throw std::runtime_error("abort nested build");
+    }
+    catch (const std::runtime_error &) {}
+    EXPECT_EQ(&BuildWeights::current(), &outer);
+    for (int i = 0; i < 1000; ++i) ownedScalarWeight(float(i));
+    EXPECT_EQ(*static_cast<const float *>(scalar.values), 7.f);
+    EXPECT_EQ(worker.get(), 2);
+}
 
 namespace {
 
@@ -433,26 +464,22 @@ private:
     void *data_{nullptr};
 };
 
-std::vector<irt::BufferView> MakeDeviceBindings(const std::vector<irt::TensorInfo> &inputs,
-                                                const std::vector<irt::TensorInfo> &outputs,
+std::vector<irt::BufferView> MakeDeviceBindings(const auto &runtime,
                                                 std::vector<std::unique_ptr<DeviceAllocation>> &storage)
 {
     std::vector<irt::BufferView> buffers;
-    buffers.reserve(inputs.size() + outputs.size());
     const auto append = [&](const irt::TensorInfo &info)
     {
-        const auto bytes = info.desc.byteSize();
+        auto desc = info.desc;
+        desc.shape = runtime.tensorShape(info.name);
+        const auto bytes = desc.byteSize();
         storage.push_back(std::make_unique<DeviceAllocation>(bytes));
-        buffers.push_back(irt::BufferView{storage.back()->data(), info.desc, bytes, 1, bytes, info.name});
+        buffers.push_back({storage.back()->data(), desc, bytes, 1, bytes, info.name});
     };
-    for (const auto &info : inputs)
-    {
+    for (const auto &info : runtime.inputs())
         append(info);
-    }
-    for (const auto &info : outputs)
-    {
+    for (const auto &info : runtime.outputs())
         append(info);
-    }
     return buffers;
 }
 
@@ -1287,7 +1314,7 @@ TEST(TensorRTBackendLifecycleTest, FailedReloadPreservesActiveEngineAndExecution
     const auto output_type  = backend->tensorDataType(output_names.front());
 
     std::vector<std::unique_ptr<DeviceAllocation>> storage;
-    auto buffers = MakeDeviceBindings(input_infos, output_infos, storage);
+    auto buffers = MakeDeviceBindings(*backend, storage);
     ASSERT_NO_THROW(backend->execute(buffers));
 
     test::model::TempWeightsFile invalid_engine("inferrt_invalid_engine_");
@@ -1320,7 +1347,7 @@ TEST(IModelTensorRTBindingTest, RejectsTypedBufferWithWrongMemoryKind)
     ASSERT_FALSE(input_infos.empty());
     ASSERT_FALSE(output_infos.empty());
     std::vector<std::unique_ptr<DeviceAllocation>> storage;
-    auto buffers = MakeDeviceBindings(input_infos, output_infos, storage);
+    auto buffers = MakeDeviceBindings(*model, storage);
     buffers.front().desc.memory_kind = irt::MemoryKind::HOST;
 
     ExpectIrtExceptionCode([&] { model->infer(buffers); }, irt::Status::ERROR_INVALID_ARGUMENT);
@@ -1343,8 +1370,9 @@ TEST(IModelTensorRTBindingTest, RejectsTypedBufferWithWrongDataType)
     ASSERT_FALSE(input_infos.empty());
     ASSERT_FALSE(output_infos.empty());
     std::vector<std::unique_ptr<DeviceAllocation>> storage;
-    auto buffers = MakeDeviceBindings(input_infos, output_infos, storage);
-    buffers.front().desc.data_type = irt::TensorDataType::F16;
+    auto buffers = MakeDeviceBindings(*model, storage);
+    auto &type = buffers.front().desc.data_type;
+    type = type == irt::TensorDataType::U8 ? irt::TensorDataType::I8 : irt::TensorDataType::U8;
     buffers.front().bytes_per_request = buffers.front().desc.byteSize();
     buffers.front().capacity_bytes     = buffers.front().bytes_per_request;
 
@@ -1367,9 +1395,9 @@ TEST(IModelTensorRTBindingTest, RejectsTypedBufferWithWrongShape)
     const auto output_infos = model->outputs();
     ASSERT_FALSE(input_infos.empty());
     ASSERT_FALSE(output_infos.empty());
-    ASSERT_EQ(input_infos.front().desc.shape, irt::Shape({1, 3, 224, 224}));
+    ASSERT_EQ(model->tensorShape(input_infos.front().name), irt::Shape({1, 3, 224, 224}));
     std::vector<std::unique_ptr<DeviceAllocation>> storage;
-    auto buffers = MakeDeviceBindings(input_infos, output_infos, storage);
+    auto buffers = MakeDeviceBindings(*model, storage);
     buffers.front().desc.shape = irt::Shape{1, 3, 112, 448};
 
     ExpectIrtExceptionCode([&] { model->infer(buffers); }, irt::Status::ERROR_INVALID_ARGUMENT);
@@ -1393,23 +1421,10 @@ TEST(IModelTensorRTBindingTest, AcceptsOpaqueByteViewsWithValidDeviceCapacity)
     ASSERT_FALSE(output_infos.empty());
 
     std::vector<std::unique_ptr<DeviceAllocation>> storage;
-    std::vector<irt::BufferView>                    buffers;
-    buffers.reserve(input_infos.size() + output_infos.size());
-    const auto append = [&](const irt::TensorInfo &info)
-    {
-        const auto bytes = info.desc.byteSize();
-        storage.push_back(std::make_unique<DeviceAllocation>(bytes));
-        buffers.push_back(irt::BufferView::fromBytes(storage.back()->data(), bytes, irt::MemoryKind::DEVICE,
-                                                     info.name));
-    };
-    for (const auto &info : input_infos)
-    {
-        append(info);
-    }
-    for (const auto &info : output_infos)
-    {
-        append(info);
-    }
+    auto buffers = MakeDeviceBindings(*model, storage);
+    for (auto &buffer : buffers)
+        buffer = irt::BufferView::fromBytes(buffer.data, buffer.byteSize(), irt::MemoryKind::DEVICE,
+                                            buffer.tensor_name);
 
     EXPECT_NO_THROW(model->infer(buffers));
 }

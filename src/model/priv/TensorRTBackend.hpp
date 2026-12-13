@@ -10,6 +10,9 @@
 
 namespace irt::model::priv {
 
+void ConfigureDynamicBatchProfile(nvinfer1::IBuilder &builder, nvinfer1::IBuilderConfig &builder_config,
+                                  nvinfer1::INetworkDefinition &network, const IModelConfig &config);
+
 /**
  * @brief TensorRT-specific backend adapter.
  *

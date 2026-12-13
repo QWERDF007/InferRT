@@ -1,4 +1,6 @@
 #include "TRTUtils.hpp"
+#include "TRTLogging.hpp"
+#include "TensorRTLogScope.hpp"
 
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/Tensor.hpp>
@@ -9,6 +11,58 @@
 #include <memory>
 
 namespace irt::model {
+
+namespace internal {
+
+namespace {
+thread_local TensorRTLogScope *current_log = nullptr;
+}
+
+class TensorRTLogScope::Router final : public nvinfer1::ILogger
+{
+public:
+    void log(Severity severity, const char *message) noexcept override
+    {
+        const char *text = message ? message : "";
+        if (current_log && current_log->sink_)
+            return current_log->sink_->log(severity, text);
+        if (current_log && severity <= Severity::kERROR)
+        {
+            try
+            {
+                current_log->error_ = text;
+            }
+            catch (...)
+            {
+                // No exceptions may cross the TensorRT callback boundary.
+            }
+        }
+        else
+            fallback_.log(severity, text);
+    }
+
+private:
+    TRTLogger fallback_{"TensorRT"};
+};
+
+TensorRTLogScope::TensorRTLogScope(nvinfer1::ILogger *sink) noexcept
+    : previous_(current_log), sink_(sink)
+{
+    current_log = this;
+}
+
+TensorRTLogScope::~TensorRTLogScope()
+{
+    current_log = previous_;
+}
+
+nvinfer1::ILogger &TensorRTLogScope::logger()
+{
+    static Router router;
+    return router;
+}
+
+} // namespace internal
 
 namespace priv {
 
@@ -53,7 +107,8 @@ std::shared_ptr<nvinfer1::ICudaEngine> deserializeCudaEngine(const void *data, c
         throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Serialized TensorRT engine is empty");
     }
 
-    auto runtime = std::unique_ptr<nvinfer1::IRuntime>(nvinfer1::createInferRuntime(logger));
+    internal::TensorRTLogScope log(&logger);
+    auto runtime = std::unique_ptr<nvinfer1::IRuntime>(nvinfer1::createInferRuntime(log.logger()));
     if (!runtime)
     {
         throw irt::Exception(Status::ERROR_INTERNAL, "Failed to create InferRuntime");
@@ -64,8 +119,12 @@ std::shared_ptr<nvinfer1::ICudaEngine> deserializeCudaEngine(const void *data, c
     {
         throw irt::Exception(Status::ERROR_INTERNAL, "Failed to deserialize CUDA engine");
     }
-    return std::shared_ptr<nvinfer1::ICudaEngine>(engine,
-                                                  [](nvinfer1::ICudaEngine *value) { delete value; });
+    // Sessions can outlive the model. Destroy the engine before its originating runtime.
+    return std::shared_ptr<nvinfer1::ICudaEngine>(
+        engine, [owner = std::move(runtime)](nvinfer1::ICudaEngine *value) mutable {
+            delete value;
+            owner.reset();
+        });
 }
 
 std::unique_ptr<nvinfer1::IExecutionContext>

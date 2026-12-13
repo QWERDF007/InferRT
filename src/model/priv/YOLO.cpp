@@ -17,11 +17,18 @@ namespace irt::model {
 
 namespace {
 
+constexpr std::array kV5Neck{"yolo.model.17", "yolo.model.20", "yolo.model.23"};
+constexpr std::array kV8Neck{"yolo.model.15", "yolo.model.18", "yolo.model.21"};
+constexpr auto       kV8Head = "model.22";
+
+std::string classFeature(const std::string &prefix, int scale, int layer)
+{
+    return "yolo." + prefix + ".cv3." + std::to_string(scale) + "." + std::to_string(layer);
+}
+
 constexpr int   kDefaultImageSize   = 224;
 constexpr int   kYoloInputSize      = 640;
 constexpr int   kYoloDefaultClasses = 80;
-constexpr int   kYoloDefaultOutputs = 3;
-constexpr int   kYoloV8SegOutputs   = 4;
 constexpr int   kYoloV8RegMax       = 16;
 constexpr int   kYoloV8BoxChannels  = 4 * kYoloV8RegMax;
 constexpr int   kYoloV8MaskChannels = 32;
@@ -371,10 +378,9 @@ DFLHeadOutputs addDFLBoxClassHeads(nvinfer1::INetworkDefinition *network, const 
     auto *cls  = addLinearConv1x1(network, weights_map, *cls1, num_classes, head_prefix + ".cv3." + index + ".2");
     if (named_tensors != nullptr)
     {
-        const std::string diagnostic_prefix = "yolo." + head_prefix;
-        (*named_tensors)[diagnostic_prefix + ".cv3." + index + ".0"] = cls0;
-        (*named_tensors)[diagnostic_prefix + ".cv3." + index + ".1"] = cls1;
-        (*named_tensors)[diagnostic_prefix + ".cv3." + index + ".2"] = cls;
+        (*named_tensors)[classFeature(head_prefix, branch_index, 0)] = cls0;
+        (*named_tensors)[classFeature(head_prefix, branch_index, 1)] = cls1;
+        (*named_tensors)[classFeature(head_prefix, branch_index, 2)] = cls;
     }
 
     auto *box_shuffle = network->addShuffle(*box);
@@ -506,14 +512,28 @@ YOLOv8FeatureMaps addYOLOv8BackboneNeck(nvinfer1::INetworkDefinition *network, c
 
     if (named_tensors != nullptr)
     {
-        (*named_tensors)["yolo.model.15"] = c2f15;
-        (*named_tensors)["yolo.model.18"] = c2f18;
-        (*named_tensors)["yolo.model.21"] = c2f21;
+        (*named_tensors)[kV8Neck[0]] = c2f15;
+        (*named_tensors)[kV8Neck[1]] = c2f18;
+        (*named_tensors)[kV8Neck[2]] = c2f21;
     }
     return YOLOv8FeatureMaps{c2f15, c2f18, c2f21};
 }
 
 } // namespace
+
+std::vector<std::string> YOLOv5Detector::commonFeatures()
+{
+    return {kV5Neck.begin(), kV5Neck.end()};
+}
+
+std::vector<std::string> YOLOv8Detector::commonFeatures()
+{
+    std::vector<std::string> names(kV8Neck.begin(), kV8Neck.end());
+    for (int scale = 0; scale < 3; ++scale)
+        for (int layer = 0; layer < 3; ++layer)
+            names.push_back(classFeature(kV8Head, scale, layer));
+    return names;
+}
 
 void YOLOModelBase::normalizeModelConfig(IModelConfig &config) const
 {
@@ -534,38 +554,43 @@ void YOLOModelBase::normalizeModelConfig(IModelConfig &config) const
         config.setNumClasses(kYoloDefaultClasses);
     }
 
-    if (config.outputTensorNames() == std::vector<std::string>{"output"})
+    if (!config.featureOnly() && config.outputTensorNames() == std::vector<std::string>{"output"})
     {
-        config.setOutputTensorNames({"output0", "output1", "output2"});
+        std::vector<std::string> names{"output0", "output1", "output2"};
+        if (head() == Head::SegmentV8)
+            names.push_back("proto");
+        config.setOutputTensorNames(std::move(names));
     }
 }
 
-void YOLOModelBase::validateDetectionConfig(const bool allow_feature_only) const
+void YOLOModelBase::validateNativeConfig(const IModelConfig &config) const
 {
-    const auto &config = modelConfig();
     if (config.inputShapes().size() != 1)
-    {
-        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "YOLO detection expects exactly one input tensor");
-    }
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "YOLO expects exactly one input tensor");
 
     const auto &shape = config.inputShape();
-    if (shape.rank() != 4 || shape[0] <= 0 || shape[1] != 3 || shape[2] <= 0 || shape[3] <= 0)
-    {
-        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
-                             "YOLO input shape must be NCHW with 3 channels, got [%lld,%lld,%lld,%lld]",
-                             static_cast<long long>(shape[0]), static_cast<long long>(shape[1]),
-                             static_cast<long long>(shape[2]), static_cast<long long>(shape[3]));
-    }
+    if (shape[1] != 3)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "YOLO requires 3 input channels, got %lld",
+                        static_cast<long long>(shape[1]));
     if (shape[2] % 32 != 0 || shape[3] % 32 != 0)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "YOLO input height/width must be divisible by 32, got H=%lld W=%lld",
+                        static_cast<long long>(shape[2]), static_cast<long long>(shape[3]));
+
+    // 最大检测网格的步长为 8，展平后的长度使用 int。
+    (void)checkedSizeToInt(static_cast<size_t>(shape[2] / 8) * (shape[3] / 8), "YOLO grid size");
+    if (config.featureOnly())
     {
-        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
-                             "YOLO input height/width must be divisible by 32, got H=%lld W=%lld",
-                             static_cast<long long>(shape[2]), static_cast<long long>(shape[3]));
+        const auto names = head() == Head::DetectV5 ? YOLOv5Detector::commonFeatures() : YOLOv8Detector::commonFeatures();
+        for (const auto &name : config.featureTensorNames())
+            if (std::find(names.begin(), names.end(), name) == names.end())
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "%s has no feature named %s", this->name().c_str(),
+                                name.c_str());
+        return;
     }
-    if (!allow_feature_only && config.outputTensorNames().size() != kYoloDefaultOutputs)
-    {
-        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "YOLO detection expects exactly 3 output tensor names");
-    }
+    const size_t count = head() == Head::SegmentV8 ? 4 : 3;
+    if (config.outputTensorNames().size() != count)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "YOLO expects exactly %zu output tensors, got %zu", count,
+                        config.outputTensorNames().size());
 }
 
 void YOLOv5Detector::buildNetwork(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map)
@@ -574,7 +599,6 @@ void YOLOv5Detector::buildNetwork(nvinfer1::INetworkDefinition *network, const W
     {
         throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "network must not be null");
     }
-    validateDetectionConfig();
 
     const auto    shape             = priv::ShapeToDims(modelConfig().inputShape());
     const int     classes           = modelConfig().numClasses();
@@ -618,6 +642,12 @@ void YOLOv5Detector::buildNetwork(nvinfer1::INetworkDefinition *network, const W
     auto *c3_23
         = addC3(network, weights_map, *cat22, scaledWidth(1024, width), scaledDepth(3, depth), false, "model.23");
 
+    if (isBuildingFeatureEngine())
+    {
+        markFeatureOutputTensors(network, {{kV5Neck[0], c3_17}, {kV5Neck[1], c3_20}, {kV5Neck[2], c3_23}});
+        return;
+    }
+
     const bool has_dfl_head    = weights_map.find("model.24.cv2.0.0.conv.weight") != weights_map.end();
     const bool has_legacy_head = weights_map.find("model.24.m.0.weight") != weights_map.end();
     if (has_dfl_head)
@@ -641,7 +671,8 @@ void YOLOv5Detector::buildNetwork(nvinfer1::INetworkDefinition *network, const W
                              "YOLOv5 weights must contain either model.24.cv2.* DFL head or model.24.m.* legacy head");
     }
 
-    const int head_channels = anchors_per_scale * (classes + 5);
+    const int head_channels = checkedSizeToInt(anchors_per_scale * (static_cast<size_t>(classes) + 5),
+                                               "YOLOv5 anchor channels");
     auto     *out0          = addLinearConv1x1(network, weights_map, *c3_17, head_channels, "model.24.m.0");
     auto     *out1          = addLinearConv1x1(network, weights_map, *c3_20, head_channels, "model.24.m.1");
     auto     *out2          = addLinearConv1x1(network, weights_map, *c3_23, head_channels, "model.24.m.2");
@@ -654,7 +685,6 @@ void YOLOv8Detector::buildNetwork(nvinfer1::INetworkDefinition *network, const W
     {
         throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "network must not be null");
     }
-    validateDetectionConfig(true);
 
     const auto  shape   = priv::ShapeToDims(modelConfig().inputShape());
     const int   classes = modelConfig().numClasses();
@@ -662,6 +692,8 @@ void YOLOv8Detector::buildNetwork(nvinfer1::INetworkDefinition *network, const W
     auto       *input   = addInputTensor(network);
     priv::IModelImpl::NamedTensorMap named_tensors;
     const auto neck = addYOLOv8BackboneNeck(network, weights_map, *input, spec, &named_tensors);
+    if (isBuildingFeatureEngine() && tryMarkFeatureOutputTensors(network, named_tensors))
+        return;
 
     auto sw = [&spec](int channels)
     {
@@ -671,11 +703,11 @@ void YOLOv8Detector::buildNetwork(nvinfer1::INetworkDefinition *network, const W
     const int box_branch_channels   = spec.width == 1.25F ? 80 : 64;
     const int class_branch_channels = spec.width == 0.25F ? std::max(64, std::min(classes, 100)) : sw(256);
 
-    auto out0 = addDFLBoxClassHeads(network, weights_map, *neck.p3, 0, "model.22", box_branch_channels,
+    auto out0 = addDFLBoxClassHeads(network, weights_map, *neck.p3, 0, kV8Head, box_branch_channels,
                                     class_branch_channels, classes, shape, &named_tensors);
-    auto out1 = addDFLBoxClassHeads(network, weights_map, *neck.p4, 1, "model.22", box_branch_channels,
+    auto out1 = addDFLBoxClassHeads(network, weights_map, *neck.p4, 1, kV8Head, box_branch_channels,
                                     class_branch_channels, classes, shape, &named_tensors);
-    auto out2 = addDFLBoxClassHeads(network, weights_map, *neck.p5, 2, "model.22", box_branch_channels,
+    auto out2 = addDFLBoxClassHeads(network, weights_map, *neck.p5, 2, kV8Head, box_branch_channels,
                                     class_branch_channels, classes, shape, &named_tensors);
 
     if (modelConfig().featureOnly())
@@ -693,31 +725,6 @@ void YOLOv8Detector::buildNetwork(nvinfer1::INetworkDefinition *network, const W
     markOutputTensors(network, outputs);
 }
 
-void YOLOv8Segmenter::normalizeModelConfig(IModelConfig &config) const
-{
-    if (config.inputShapes().size() == 1)
-    {
-        const auto &shape = config.inputShape();
-        const bool  is_default_shape
-            = shape.rank() == 4 && shape[0] == 1 && shape[1] == 3 && shape[2] == kDefaultImageSize
-            && shape[3] == kDefaultImageSize;
-        if (is_default_shape)
-        {
-            config.setInputShape(irt::Shape{1, 3, kYoloInputSize, kYoloInputSize});
-        }
-    }
-
-    if (config.numClasses() == 1000)
-    {
-        config.setNumClasses(kYoloDefaultClasses);
-    }
-
-    if (config.outputTensorNames() == std::vector<std::string>{"output"})
-    {
-        config.setOutputTensorNames({"output0", "output1", "output2", "proto"});
-    }
-}
-
 void YOLOv8Segmenter::buildNetwork(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map)
 {
     if (network == nullptr)
@@ -726,36 +733,15 @@ void YOLOv8Segmenter::buildNetwork(nvinfer1::INetworkDefinition *network, const 
     }
 
     const auto &config = modelConfig();
-    if (config.inputShapes().size() != 1)
-    {
-        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "YOLO segmentation expects exactly one input tensor");
-    }
-
-    const auto &shape = config.inputShape();
-    if (shape.rank() != 4 || shape[0] <= 0 || shape[1] != 3 || shape[2] <= 0 || shape[3] <= 0)
-    {
-        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
-                             "YOLO segmentation input shape must be NCHW with 3 channels, got [%d,%d,%d,%d]",
-                             static_cast<long long>(shape[0]), static_cast<long long>(shape[1]),
-                             static_cast<long long>(shape[2]), static_cast<long long>(shape[3]));
-    }
-    if (shape[2] % 32 != 0 || shape[3] % 32 != 0)
-    {
-        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
-                             "YOLO segmentation input height/width must be divisible by 32, got H=%lld W=%lld",
-                             static_cast<long long>(shape[2]), static_cast<long long>(shape[3]));
-    }
-    if (!config.featureOnly() && config.outputTensorNames().size() != kYoloV8SegOutputs)
-    {
-        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "YOLO segmentation expects exactly 4 output tensor names");
-    }
-
+    const auto &shape  = config.inputShape();
     const int  classes = config.numClasses();
     const auto spec    = this->spec();
     const auto trt_shape = priv::ShapeToDims(shape);
     auto      *input   = addInputTensor(network);
     priv::IModelImpl::NamedTensorMap named_tensors;
     const auto neck = addYOLOv8BackboneNeck(network, weights_map, *input, spec, &named_tensors);
+    if (isBuildingFeatureEngine() && tryMarkFeatureOutputTensors(network, named_tensors))
+        return;
 
     auto sw = [&spec](int channels)
     {
@@ -766,7 +752,7 @@ void YOLOv8Segmenter::buildNetwork(nvinfer1::INetworkDefinition *network, const 
     const int             class_branch_channels = spec.width == 0.25F ? std::max(64, std::min(classes, 100)) : sw(256);
     const int             mask_hidden_channels  = std::max(sw(256) / 4, kYoloV8MaskChannels);
     const int             proto_hidden_channels = sw(256);
-    constexpr const char *head_prefix           = "model.22";
+    constexpr const char *head_prefix           = kV8Head;
 
     auto *out0  = addDFLSegmentBranch(network, weights_map, *neck.p3, 0, head_prefix, box_branch_channels,
                                       class_branch_channels, mask_hidden_channels, classes, trt_shape, &named_tensors);

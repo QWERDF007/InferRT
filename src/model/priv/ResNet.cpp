@@ -215,7 +215,7 @@ void buildResNet(const priv::IModelImpl &impl, nvinfer1::INetworkDefinition *net
         return;
     }
 
-    // 对于固定输入 224x224，layer4 输出空间尺寸为 7x7，可直接做全局平均池化。
+    // 对实际输出的两个空间维度做全局平均池化。
     IReduceLayer *avgpool
         = network->addReduce(*layer4->getOutput(0), ReduceOperation::kAVG, (1U << 2U) | (1U << 3U), true);
     named_tensors["avgpool"] = avgpool->getOutput(0);
@@ -232,20 +232,15 @@ void buildResNet(const priv::IModelImpl &impl, nvinfer1::INetworkDefinition *net
     }
 
     const int fc_in_channels = 512 * expansion;
-    ITensor *fcw = network->addConstant(DimsHW{num_classes, fc_in_channels}, weights_map.at("fc.weight"))->getOutput(0);
-    ITensor *fcb = network->addConstant(DimsHW{1, num_classes}, weights_map.at("fc.bias"))->getOutput(0);
-
-    IMatrixMultiplyLayer *fc0
-        = network->addMatrixMultiply(*flatten, MatrixOperation::kNONE, *fcw, MatrixOperation::kTRANSPOSE);
-    IElementWiseLayer *fc1  = network->addElementWise(*fc0->getOutput(0), *fcb, ElementWiseOperation::kSUM);
-    named_tensors["logits"] = fc1->getOutput(0);
+    auto *logits = addLinear2D(network, weights_map, *flatten, "fc", fc_in_channels, num_classes);
+    named_tensors["logits"] = logits;
     if (feature_only)
     {
         impl.markFeatureOutputTensors(network, named_tensors);
         return;
     }
 
-    impl.markOutputTensors(network, {fc1->getOutput(0)});
+    impl.markOutputTensors(network, {logits});
 }
 
 } // namespace

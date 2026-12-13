@@ -141,6 +141,10 @@ public:
         precision_ = precision;
     }
 
+    /// Require a guaranteed build policy. Currently only native TensorRT FP32 with TF32 off qualifies.
+    void setStrictPrecision(bool enabled) noexcept { strict_precision_ = enabled; }
+    [[nodiscard]] bool strictPrecision() const noexcept { return strict_precision_; }
+
     [[nodiscard]] virtual int numClasses() const noexcept
     {
         return num_classes_;
@@ -271,6 +275,7 @@ protected:
     bool                        feature_only_{false};
     bool                        dynamic_batch_{false};
     bool                        dynamic_batch_range_explicit_{false};
+    bool                        strict_precision_{false};
     int                         min_batch_size_{1};
     int                         opt_batch_size_{1};
     int                         max_batch_size_{1};

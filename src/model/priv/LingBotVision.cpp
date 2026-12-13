@@ -9,6 +9,7 @@ namespace {
     class CLASS_NAME : public BASE_CLASS                                  \
     {                                                                     \
     public:                                                               \
+        using AliasOf = BASE_CLASS;                                       \
         static const char *key() noexcept                                 \
         {                                                                 \
             return KEY_LITERAL;                                           \

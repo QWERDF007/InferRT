@@ -9,6 +9,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -251,6 +252,16 @@ void ExpectIrtExceptionCode(Fn &&fn, irt::Status expected_code)
     {
         EXPECT_EQ(e.code(), expected_code);
     }
+}
+
+inline void ExpectRejectedConfig(irt::model::IModel &model, std::unique_ptr<irt::model::IModelConfig> candidate)
+{
+    const auto previous = model.modelConfig();
+    ExpectIrtExceptionCode([&] { model.setModelConfig(std::move(candidate)); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    EXPECT_EQ(model.modelConfig().inputShapes(), previous.inputShapes());
+    EXPECT_EQ(model.modelConfig().inputTensorNames(), previous.inputTensorNames());
+    EXPECT_EQ(model.modelConfig().outputTensorNames(), previous.outputTensorNames());
+    EXPECT_EQ(model.modelConfig().dynamicBatch(), previous.dynamicBatch());
 }
 
 } // namespace test::model

@@ -90,69 +90,33 @@ void buildVGG(const priv::IModelImpl &impl, nvinfer1::INetworkDefinition *networ
 
     constexpr int fc1_in_features = 512 * 7 * 7;
 
-    ITensor *fc1w = network
-                        ->addConstant(DimsHW{4096, fc1_in_features},
-                                      weights_map.at("classifier." + std::to_string(config.classifier_weight_indices[0])
-                                                     + ".weight"))
-                        ->getOutput(0);
-    ITensor *fc1b = network
-                        ->addConstant(DimsHW{1, 4096},
-                                      weights_map.at("classifier." + std::to_string(config.classifier_weight_indices[0])
-                                                     + ".bias"))
-                        ->getOutput(0);
-    ITensor *fc2w = network
-                        ->addConstant(DimsHW{4096, 4096},
-                                      weights_map.at("classifier." + std::to_string(config.classifier_weight_indices[1])
-                                                     + ".weight"))
-                        ->getOutput(0);
-    ITensor *fc2b = network
-                        ->addConstant(DimsHW{1, 4096},
-                                      weights_map.at("classifier." + std::to_string(config.classifier_weight_indices[1])
-                                                     + ".bias"))
-                        ->getOutput(0);
-    const int num_classes = impl.modelConfig().numClasses();
-    ITensor  *fc3w        = network
-                        ->addConstant(DimsHW{num_classes, 4096},
-                                      weights_map.at("classifier." + std::to_string(config.classifier_weight_indices[2])
-                                                     + ".weight"))
-                        ->getOutput(0);
-    ITensor *fc3b = network
-                        ->addConstant(DimsHW{1, num_classes},
-                                      weights_map.at("classifier." + std::to_string(config.classifier_weight_indices[2])
-                                                     + ".bias"))
-                        ->getOutput(0);
-
-    IMatrixMultiplyLayer *fc1_0
-        = network->addMatrixMultiply(*flatten, MatrixOperation::kNONE, *fc1w, MatrixOperation::kTRANSPOSE);
-    IElementWiseLayer *fc1_1 = network->addElementWise(*fc1_0->getOutput(0), *fc1b, ElementWiseOperation::kSUM);
-    IActivationLayer  *fc1_2 = network->addActivation(*fc1_1->getOutput(0), ActivationType::kRELU);
+    auto prefix = [&](size_t i) { return "classifier." + std::to_string(config.classifier_weight_indices[i]); };
+    auto *fc1 = addLinear2D(network, weights_map, *flatten, prefix(0), fc1_in_features, 4096);
+    IActivationLayer *fc1_2 = network->addActivation(*fc1, ActivationType::kRELU);
     named_tensors["fc1"]     = fc1_2->getOutput(0);
     if (feature_only && impl.tryMarkFeatureOutputTensors(network, named_tensors))
     {
         return;
     }
 
-    IMatrixMultiplyLayer *fc2_0
-        = network->addMatrixMultiply(*fc1_2->getOutput(0), MatrixOperation::kNONE, *fc2w, MatrixOperation::kTRANSPOSE);
-    IElementWiseLayer *fc2_1 = network->addElementWise(*fc2_0->getOutput(0), *fc2b, ElementWiseOperation::kSUM);
-    IActivationLayer  *fc2_2 = network->addActivation(*fc2_1->getOutput(0), ActivationType::kRELU);
+    auto *fc2 = addLinear2D(network, weights_map, *fc1_2->getOutput(0), prefix(1), 4096, 4096);
+    IActivationLayer *fc2_2 = network->addActivation(*fc2, ActivationType::kRELU);
     named_tensors["fc2"]     = fc2_2->getOutput(0);
     if (feature_only && impl.tryMarkFeatureOutputTensors(network, named_tensors))
     {
         return;
     }
 
-    IMatrixMultiplyLayer *fc3_0
-        = network->addMatrixMultiply(*fc2_2->getOutput(0), MatrixOperation::kNONE, *fc3w, MatrixOperation::kTRANSPOSE);
-    IElementWiseLayer *fc3_1 = network->addElementWise(*fc3_0->getOutput(0), *fc3b, ElementWiseOperation::kSUM);
-    named_tensors["logits"]  = fc3_1->getOutput(0);
+    auto *logits = addLinear2D(network, weights_map, *fc2_2->getOutput(0), prefix(2), 4096,
+                               impl.modelConfig().numClasses());
+    named_tensors["logits"] = logits;
     if (feature_only)
     {
         impl.markFeatureOutputTensors(network, named_tensors);
         return;
     }
 
-    impl.markOutputTensors(network, {fc3_1->getOutput(0)});
+    impl.markOutputTensors(network, {logits});
 }
 
 } // namespace

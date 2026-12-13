@@ -11,6 +11,12 @@ SAM/SAM2/SAM3 prompt segmentation has been moved to `samples/model/sam`.
 cmake --build build --config Release --target inferrt_sample_segmentation
 ```
 
+Use [InstanceSegmenter](../../../docs/manual/components/model.md) for direct OpenCV calls
+or the [Python API](../../../docs/manual/components/python.md) for NumPy arrays.
+This sample uses the same decoder and reports the foreground pixel count of each
+instance. It accepts native tensors and exported YOLOv8-Seg ONNX graphs with
+`output0` predictions and `output1` prototypes. The mask threshold is a logit.
+
 ## Export Weights
 
 RF-DETR-Seg accepts its upstream tensor checkpoint directly. To produce a text weight file instead:

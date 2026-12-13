@@ -1,5 +1,7 @@
 #include "BackendRuntime.hpp"
-#include "TensorRTBackend.hpp"
+#if INFERRT_BUILD_TENSORRT
+#    include "TensorRTBackend.hpp"
+#endif
 
 #include <inferrt/core/Exception.hpp>
 
@@ -181,7 +183,12 @@ std::unique_ptr<IBackendRuntime> CreateBackendRuntime(ModelRuntime::Backend back
     switch (backend)
     {
     case ModelRuntime::Backend::TensorRT:
+#if INFERRT_BUILD_TENSORRT
         return std::make_unique<priv::TensorRTBackend>();
+#else
+        throw irt::Exception(Status::ERROR_NOT_IMPLEMENTED,
+                             "TensorRT backend is disabled; configure with -DINFERRT_BUILD_TENSORRT=ON");
+#endif
     case ModelRuntime::Backend::ONNXRuntime:
 #if INFERRT_BUILD_ONNX
         return priv::CreateONNXRuntimeBackend();
@@ -199,6 +206,19 @@ std::unique_ptr<IBackendRuntime> CreateBackendRuntime(ModelRuntime::Backend back
     }
 
     throw irt::Exception(Status::ERROR_NOT_IMPLEMENTED, "Unsupported model backend");
+}
+
+std::unique_ptr<IBackendRuntime> loadGraph(const std::string &file, ModelRuntime runtime)
+{
+    runtime.validate();
+    if (runtime.backend() == ModelRuntime::Backend::TensorRT)
+        throw irt::Exception(Status::ERROR_NOT_IMPLEMENTED, "loadGraph requires ONNX Runtime or OpenVINO");
+
+    IModelConfig config;
+    config.setRuntime(runtime);
+    auto model = CreateBackendRuntime(runtime.backend());
+    model->load(file, config, file);
+    return model;
 }
 
 void SetBackendRuntimeFactoryOverride(

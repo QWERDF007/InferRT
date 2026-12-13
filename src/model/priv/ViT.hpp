@@ -30,6 +30,8 @@ struct VisionTransformerSpec
 class VisionTransformer : public priv::IModelImpl
 {
 public:
+    static std::vector<std::string> commonFeatures() { return {"norm", "cls"}; }
+
     /**
      * @brief 构造 Vision Transformer 基类。
      * @param spec ViT 结构参数。
@@ -61,6 +63,7 @@ protected:
      * @param config 待规整的模型配置。
      */
     void normalizeModelConfig(IModelConfig &config) const override;
+    void validateNativeConfig(const IModelConfig &config) const override;
 
     /**
      * @brief 获取当前变体结构参数。
@@ -81,6 +84,8 @@ private:
 class ViT : public VisionTransformer
 {
 public:
+    static constexpr const char *canonicalKey() { return "vit_base_patch16_224"; }
+
     /**
      * @brief 构造 ViT-Base/16 兼容别名。
      */

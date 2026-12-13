@@ -1,4 +1,7 @@
 #include "ONNXModel.hpp"
+#include "BuildPrecision.hpp"
+#include "TensorRTBackend.hpp"
+#include "TensorRTLogScope.hpp"
 
 #include <NvInfer.h>
 #include <NvOnnxParser.h>
@@ -11,11 +14,8 @@
 
 namespace irt::model {
 
-namespace {
-
-void ValidateConfig(const ONNXModel &model)
+void ONNXModel::validateTensorRTBuild(const IModelConfig &config)
 {
-    const auto &config  = model.modelConfig();
     const auto &shapes  = config.inputShapes();
     const auto &inputs  = config.inputTensorNames();
     const auto &outputs = config.outputTensorNames();
@@ -51,6 +51,9 @@ void ValidateConfig(const ONNXModel &model)
                              shapes.size());
     }
 
+    // Feature extraction selects one existing graph output. Never expose an intermediate layer.
+    if (config.featureOnly() && outputs.size() == 1 && outputs == config.featureTensorNames())
+        return;
     if (!config.featureTensorNames().empty())
     {
         throw irt::Exception(Status::INVALID_OPERATION,
@@ -61,6 +64,44 @@ void ValidateConfig(const ONNXModel &model)
     {
         throw irt::Exception(Status::INVALID_OPERATION, "ONNXModel does not support featureOnly configuration");
     }
+}
+
+namespace {
+
+void configureGraph(nvinfer1::IBuilder &builder, nvinfer1::IBuilderConfig &options,
+                    nvinfer1::INetworkDefinition &network, const IModelConfig &request)
+{
+    if (request.featureOnly())
+    {
+        const auto &name = request.outputTensorNames().front();
+        for (int i = network.getNbOutputs(); i-- > 0;)
+        {
+            auto *output = network.getOutput(i);
+            if (name != output->getName())
+                network.unmarkOutput(*output);
+        }
+        if (network.getNbOutputs() != 1)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "ONNX graph does not export '%s'", name.c_str());
+    }
+    if (!request.dynamicBatch() && !request.featureOnly())
+        return;
+    if (network.getNbInputs() != 1)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "ONNX image encoding requires one input");
+    const auto *input = network.getInput(0);
+    const auto dims = input->getDimensions();
+    if (dims.nbDims != 4 || dims.d[1] <= 0 || dims.d[2] <= 0 || dims.d[3] <= 0)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected ONNX NCHW input with fixed C, H and W");
+    if (dims.d[0] != -1)
+    {
+        if (request.dynamicBatch())
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "ONNX graph has a fixed batch dimension");
+        return;
+    }
+    IModelConfig profile;
+    profile.setInputTensorNames({input->getName()});
+    profile.setInputShape(Shape{request.optBatchSize(), dims.d[1], dims.d[2], dims.d[3]});
+    profile.setDynamicBatchRange(request.minBatchSize(), request.optBatchSize(), request.maxBatchSize());
+    priv::ConfigureDynamicBatchProfile(builder, options, network, profile);
 }
 
 void SyncModelMetadataFromEngine(ONNXModel &model)
@@ -116,6 +157,7 @@ void SyncModelMetadataFromEngine(ONNXModel &model)
     config->setInputShapes(std::move(input_shapes));
     config->setInputTensorNames(std::move(input_names));
     config->setOutputTensorNames(std::move(output_names));
+    config->setFeatureTensorNames(current_config.featureTensorNames());
     config->setFeatureOnly(current_config.featureOnly());
     if (current_config.dynamicBatch())
     {
@@ -146,7 +188,7 @@ void ONNXModel::build(const std::string &onnx_file)
         return;
     }
 
-    ValidateConfig(*this);
+    validateTensorRTBuild(modelConfig());
 
     auto &trt_params = trtParams();
     if (trt_params.logger == nullptr)
@@ -156,7 +198,8 @@ void ONNXModel::build(const std::string &onnx_file)
 
     LOG_INFO(*trt_params.logger) << "Loading ONNX file: " << onnx_file << std::endl;
 
-    auto builder = std::unique_ptr<IBuilder>(createInferBuilder(*trt_params.logger));
+    internal::TensorRTLogScope log(trt_params.logger.get());
+    auto builder = std::unique_ptr<IBuilder>(createInferBuilder(log.logger()));
     if (!builder)
     {
         throw irt::Exception(Status::ERROR_INTERNAL, "Failed to create InferBuilder");
@@ -167,15 +210,19 @@ void ONNXModel::build(const std::string &onnx_file)
         throw irt::Exception(Status::ERROR_NOT_IMPLEMENTED, "ONNXModel does not support uncalibrated FP8 precision");
     }
 
-    const bool use_fp16 = modelConfig().precision() == ModelPrecision::FP16;
+#if NV_TENSORRT_MAJOR < 11
+    const bool use_fp16 = priv::buildPrecisionPolicy(modelConfig(), true) == PrecisionPolicy::AllowFloat16;
     const auto flags    = use_fp16 ? 0U : 1U << static_cast<uint32_t>(NetworkDefinitionCreationFlag::kSTRONGLY_TYPED);
-    auto       network  = std::unique_ptr<INetworkDefinition>(builder->createNetworkV2(flags));
+#else
+    constexpr uint32_t flags = 0U;
+#endif
+    auto network = std::unique_ptr<INetworkDefinition>(builder->createNetworkV2(flags));
     if (!network)
     {
         throw irt::Exception(Status::ERROR_INTERNAL, "Failed to create NetworkDefinition");
     }
 
-    auto parser = std::unique_ptr<nvonnxparser::IParser>(nvonnxparser::createParser(*network, *trt_params.logger));
+    auto parser = std::unique_ptr<nvonnxparser::IParser>(nvonnxparser::createParser(*network, log.logger()));
     if (!parser)
     {
         throw irt::Exception(Status::ERROR_INTERNAL, "Failed to create ONNX parser");
@@ -192,11 +239,14 @@ void ONNXModel::build(const std::string &onnx_file)
         throw irt::Exception(Status::ERROR_INTERNAL, "Failed to create BuilderConfig");
     }
 
+#if NV_TENSORRT_MAJOR < 11
     if (use_fp16)
     {
         config->setFlag(BuilderFlag::kFP16);
     }
+#endif
 
+    configureGraph(*builder, *config, *network, modelConfig());
     LOG_INFO(*trt_params.logger) << "Building TensorRT engine from ONNX..." << std::endl;
     auto buffer = std::unique_ptr<IHostMemory>(builder->buildSerializedNetwork(*network, *config));
     if (!buffer)
@@ -204,8 +254,9 @@ void ONNXModel::build(const std::string &onnx_file)
         throw irt::Exception(Status::ERROR_INTERNAL, "Failed to build serialized network from ONNX");
     }
 
-    trt_params.engine  = priv::deserializeCudaEngine(buffer->data(), buffer->size(), *trt_params.logger);
-    trt_params.context = priv::createTensorRTExecutionContext(trt_params.engine);
+    auto engine = priv::deserializeCudaEngine(buffer->data(), buffer->size(), *trt_params.logger);
+    trt_params.context = priv::createTensorRTExecutionContext(engine);
+    trt_params.engine = std::move(engine);
 
     SyncModelMetadataFromEngine(*this);
 
@@ -232,7 +283,7 @@ void ONNXModel::buildOrLoad(const std::string &onnx_file)
         return;
     }
 
-    ValidateConfig(*this);
+    validateTensorRTBuild(modelConfig());
     priv::IModelImpl::buildOrLoad(onnx_file);
 }
 

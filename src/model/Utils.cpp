@@ -4,6 +4,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -70,7 +71,7 @@ std::vector<std::string> readImagenetLabels(const std::string &label_file)
     std::ifstream            file(label_file);
     if (!file.is_open())
     {
-        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to open weights file: %s", label_file.c_str());
+        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to open label file: %s", label_file.c_str());
     }
 
     std::string line;
@@ -79,16 +80,20 @@ std::vector<std::string> readImagenetLabels(const std::string &label_file)
         size_t colon_pos = line.find(": ");
         if (colon_pos != std::string::npos)
         {
-            int         idx   = std::stoi(line.substr(0, colon_pos));
+            const auto begin = line.find_first_not_of(" \t");
+            if (begin >= colon_pos)
+                continue;
+            int idx{};
+            const auto *end = line.data() + colon_pos;
+            const auto parsed = std::from_chars(line.data() + begin, end, idx);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || idx < 0 || idx >= 1000)
+                continue;
             std::string label = line.substr(colon_pos + 2);
-            if (label.size() >= 2 && label.front() == '\'' && label.back() == ',')
-            {
-                label = label.substr(1, label.size() - 3);
-            }
-            if (idx >= 0 && idx < 1000)
-            {
-                labels[idx] = label;
-            }
+            if (label.ends_with("',"))
+                label.pop_back();
+            if (label.size() >= 2 && label.front() == '\'' && label.back() == '\'')
+                label = label.substr(1, label.size() - 2);
+            labels[idx] = std::move(label);
         }
     }
 

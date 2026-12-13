@@ -91,10 +91,4 @@ nvinfer1::Dims Int64ShapeToDims(const std::vector<int64_t> &shape)
     return dims;
 }
 
-bool IsDefaultOutputConfig(const IModelConfig &config)
-{
-    const auto &outputs = config.outputTensorNames();
-    return outputs.size() == 1 && outputs.front() == "output" && !config.featureOnly();
-}
-
 } // namespace irt::model::priv

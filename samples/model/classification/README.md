@@ -3,6 +3,13 @@
 This directory contains the classification C++ sample under `samples/model`.
 The Python weight exporter lives in `samples/model/python/classification_gen_wts.py`.
 
+For single-label classification in an application, use `irt::Classifier` or
+`inferrt.Classifier` as shown in the [model guide](../../../docs/manual/components/model.md).
+The sample also supports feature extraction and tensor dumps. For a two-dimensional
+output matching the label count, it prints the raw `logit` and the full-row softmax
+`score` separately. Other outputs are displayed as feature values. The dump contains
+the original tensor data.
+
 ## Supported models
 
 The sample uses the runtime model registry, so `--help` prints the full list built into the current binary. Major supported groups are:

@@ -1,0 +1,1 @@
+add_inferrt_sample(graph PRIVATE_LIBS inferrt_model inferrt_vision opencv_imgcodecs)

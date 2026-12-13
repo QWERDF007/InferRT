@@ -6,9 +6,6 @@
 #include <string>
 #include <vector>
 
-using test::model::ExpectIrtExceptionCode;
-using test::model::TempWeightsFile;
-
 /**
  * @brief `vit` 兼容别名应创建 ViT-Base/16 224 结构。
  */
@@ -73,17 +70,14 @@ TEST(ViTModelConfigTest, PreservesExplicitNonDefaultInputShape)
 }
 
 /**
- * @brief ViT 构建期应拒绝不能被 patch size 整除的输入尺寸。
+ * @brief ViT 配置时应拒绝不能被 patch size 整除的输入尺寸。
  */
-TEST(ViTModelBuildTest, BuildRejectsInputShapeNotDivisibleByPatchSize)
+TEST(ViTModelConfigTest, RejectsInputShapeNotDivisibleByPatchSize)
 {
     auto model = irt::model::CreateModel("vit_base_patch16_224");
     ASSERT_NE(model, nullptr);
 
     auto config = std::make_unique<irt::model::IModelConfig>();
     config->setInputShape(irt::Shape{1, 3, 225, 224});
-    model->setModelConfig(std::move(config));
-
-    const TempWeightsFile weights("inferrt_vit_test_");
-    ExpectIrtExceptionCode([&] { model->build(weights.path().string()); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    test::model::ExpectRejectedConfig(*model, std::move(config));
 }

@@ -67,28 +67,37 @@ inline const nvinfer1::Weights &requireWeight(const WeightsMap &weights_map, con
 // 权重生命周期管理
 // ============================================================================
 
-namespace detail {
-
-inline std::vector<std::vector<float>> &weightArena()
+// TensorRT borrows constant bytes while the network is built. Only the current
+// synchronous builder thread may add constants. Nested builds restore their caller.
+class BuildWeights final
 {
-    static std::vector<std::vector<float>> arena;
-    return arena;
-}
+public:
+    BuildWeights() { active_ = this; }
+    ~BuildWeights() { active_ = previous_; }
+    BuildWeights(const BuildWeights &) = delete;
+    BuildWeights &operator=(const BuildWeights &) = delete;
 
-inline std::vector<std::vector<int64_t>> &int64WeightArena()
-{
-    static std::vector<std::vector<int64_t>> arena;
-    return arena;
-}
+    static BuildWeights &current()
+    {
+        if (!active_)
+            throw Exception(Status::INVALID_OPERATION, "No active TensorRT network build");
+        return *active_;
+    }
 
-} // namespace detail
+    std::vector<std::vector<float>> floats;
+    std::vector<std::vector<int64_t>> shapes;
+
+private:
+    static inline thread_local BuildWeights *active_{};
+    BuildWeights *previous_{active_};
+};
 
 /**
  * @brief 构造在建网期间保持有效的标量权重。
  */
 inline nvinfer1::Weights ownedScalarWeight(float value)
 {
-    auto &arena = detail::weightArena();
+    auto &arena = BuildWeights::current().floats;
     arena.push_back({value});
     return nvinfer1::Weights{nvinfer1::DataType::kFLOAT, arena.back().data(), 1};
 }
@@ -98,7 +107,7 @@ inline nvinfer1::Weights ownedScalarWeight(float value)
  */
 inline nvinfer1::Weights ownedFloatVector(std::vector<float> values)
 {
-    auto &arena = detail::weightArena();
+    auto &arena = BuildWeights::current().floats;
     arena.push_back(std::move(values));
     return nvinfer1::Weights{nvinfer1::DataType::kFLOAT, arena.back().data(),
                              static_cast<int64_t>(arena.back().size())};
@@ -109,7 +118,7 @@ inline nvinfer1::Weights ownedFloatVector(std::vector<float> values)
  */
 inline nvinfer1::Weights ownedInt64Vector(std::vector<int64_t> values)
 {
-    auto &arena = detail::int64WeightArena();
+    auto &arena = BuildWeights::current().shapes;
     arena.push_back(std::move(values));
     return nvinfer1::Weights{nvinfer1::DataType::kINT64, arena.back().data(),
                              static_cast<int64_t>(arena.back().size())};

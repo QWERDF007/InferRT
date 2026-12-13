@@ -2,9 +2,10 @@
 
 #include "IModel.hpp"
 
-#include <memory>
-#include <string>
 #include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
 #include <vector>
 
 namespace irt::model {
@@ -24,6 +25,54 @@ struct PatchTokenMetadata
     int channels{0};
 };
 
+/// Topology declared by the model. No runtime loading, hardware probe or artifact validation.
+enum class ModelBuild
+{
+    Undeclared,    ///< Creator registered without a topology declaration.
+    TensorRT,      ///< Native tensor weights to TensorRT.
+    Portable,      ///< Native tensor weights to TensorRT or a portable graph.
+    ExternalGraph, ///< Ports and shapes come from an external graph.
+    Unavailable    ///< Registered name without a native implementation.
+};
+
+struct ModelInfo
+{
+    std::string                       key;
+    std::string                       canonical_key;
+    ModelBuild                        build{ModelBuild::Undeclared};
+    std::optional<bool>               dynamic_batch; ///< Native TensorRT build only. Absent if not applicable.
+    std::optional<PatchTokenMetadata> patch_tokens;
+    std::vector<std::string>          features; ///< Common feature keys, not an exhaustive layer list.
+};
+
+/// Returns an owned snapshot. Unknown names throw ERROR_INVALID_ARGUMENT.
+INFERRT_MODEL_API ModelInfo describeModel(const std::string &name);
+/// Includes aliases in the same order as getRegisteredModelNames().
+INFERRT_MODEL_API std::vector<ModelInfo> listModels();
+
+/// What the builder controls. This does not measure kernel arithmetic or specify port types.
+enum class PrecisionPolicy
+{
+    Float32NoTF32, ///< Native TensorRT floating point graph, TF32 tactics disabled.
+    AllowFloat16,  ///< TensorRT may choose FP16 tactics.
+    GraphTypes,    ///< Precision follows the graph without a builder override.
+    InferenceHint  ///< OpenVINO receives a precision hint.
+};
+
+struct ModelBuildPreview
+{
+    ModelInfo model;
+    ModelRuntime runtime;
+    ModelPrecision requested_precision{ModelPrecision::FP32};
+    PrecisionPolicy precision_policy{PrecisionPolicy::GraphTypes};
+    std::vector<std::string> input_names;
+    std::vector<Shape> input_shapes;
+    std::vector<std::string> output_names;
+};
+
+/// Resolve a build request without weights. External graph ports remain empty until the graph is read.
+INFERRT_MODEL_API ModelBuildPreview previewModelBuild(const std::string &name, const IModelConfig &config = {});
+
 /**
  * @brief 模型注册器。
  *
@@ -39,6 +88,7 @@ public:
      * @param patch_tokens 静态 patch-token 输出规格；未提供表示不支持该输出。
      */
     ModelRegistrar(const std::string &name, ModelCreator creator, PatchTokenMetadata patch_tokens = {});
+    ModelRegistrar(ModelInfo info, ModelCreator creator);
 };
 
 /**
@@ -49,7 +99,7 @@ public:
  * @return 注册成功返回 true；名称重复或创建函数无效时返回 false。
  */
 INFERRT_MODEL_API bool RegisterModel(const std::string &name, ModelCreator creator,
-                                    PatchTokenMetadata patch_tokens = {});
+                                     PatchTokenMetadata patch_tokens = {});
 
 /**
  * @brief 查询模型名称是否已注册。

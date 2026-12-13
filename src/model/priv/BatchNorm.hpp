@@ -1,6 +1,7 @@
 ﻿#pragma once
 
 #include <inferrt/model/Utils.hpp>
+#include "Weights.hpp"
 
 namespace irt::model {
 
@@ -26,48 +27,29 @@ namespace irt::model {
 inline nvinfer1::IScaleLayer *addBatchNorm2d(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map,
                                              nvinfer1::ITensor &input, std::string lname, float eps)
 {
-    // 从权重表中读取 BatchNorm 的四个参数
-    float *gamma = (float *)weights_map.at(lname + ".weight").values;       // 缩放因子 (γ)
-    float *beta  = (float *)weights_map.at(lname + ".bias").values;         // 偏移量 (β)
-    float *mean  = (float *)weights_map.at(lname + ".running_mean").values; // 运行均值 (μ)
-    float *var   = (float *)weights_map.at(lname + ".running_var").values;  // 运行方差 (var)
-
-    // 通道数
-    const int64_t len = weights_map.at(lname + ".running_var").count;
-    // std::cout << "len " << len << std::endl;
-
-    // 计算 scale: γ / sqrt(var + eps)
-    float *scval = reinterpret_cast<float *>(malloc(sizeof(float) * len));
-    for (int i = 0; i < len; i++)
+    const auto count = requireWeight(weights_map, lname + ".running_var", "BatchNorm").count;
+    if (count <= 0)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Empty BatchNorm channels");
+    const auto data = [&](const char *suffix) {
+        const auto &w = requireWeight(weights_map, lname + suffix, "BatchNorm", count);
+        if (w.type != nvinfer1::DataType::kFLOAT || !w.values)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected float BatchNorm weights");
+        return static_cast<const float *>(w.values);
+    };
+    const auto *gamma = data(".weight"), *beta = data(".bias");
+    const auto *mean = data(".running_mean"), *var = data(".running_var");
+    std::vector<float> scale(count), shift(count);
+    for (int64_t i = 0; i < count; ++i)
     {
-        scval[i] = gamma[i] / sqrt(var[i] + eps);
+        const auto denominator = std::sqrt(var[i] + eps);
+        scale[i] = gamma[i] / denominator;
+        shift[i] = beta[i] - mean[i] * gamma[i] / denominator;
     }
-    nvinfer1::Weights scale{nvinfer1::DataType::kFLOAT, scval, len};
-
-    // 计算 shift: β - mean * γ / sqrt(var + eps)
-    float *shval = reinterpret_cast<float *>(malloc(sizeof(float) * len));
-    for (int i = 0; i < len; i++)
-    {
-        shval[i] = beta[i] - mean[i] * gamma[i] / sqrt(var[i] + eps);
-    }
-    nvinfer1::Weights shift{nvinfer1::DataType::kFLOAT, shval, len};
-
-    // power 全部为 1.0，即 y = scale * x^1 + shift
-    float *pval = reinterpret_cast<float *>(malloc(sizeof(float) * len));
-    for (int i = 0; i < len; i++)
-    {
-        pval[i] = 1.0;
-    }
-    nvinfer1::Weights power{nvinfer1::DataType::kFLOAT, pval, len};
-
-    // weights_map[lname + ".scale"] = scale;
-    // weights_map[lname + ".shift"] = shift;
-    // weights_map[lname + ".power"] = power;
-
-    // 添加逐通道 Scale 层: y = shift + scale * (x ^ power)
-    nvinfer1::IScaleLayer *scale_1 = network->addScale(input, nvinfer1::ScaleMode::kCHANNEL, shift, scale, power);
-    assert(scale_1);
-    return scale_1;
+    auto *layer = network->addScale(input, nvinfer1::ScaleMode::kCHANNEL, ownedFloatVector(std::move(shift)),
+                                    ownedFloatVector(std::move(scale)), ownedFloatVector(std::vector<float>(count, 1.F)));
+    if (!layer)
+        throw Exception(Status::ERROR_INTERNAL, "Cannot create BatchNorm layer %s", lname.c_str());
+    return layer;
 }
 
 } // namespace irt::model

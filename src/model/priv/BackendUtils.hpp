@@ -52,40 +52,4 @@ inline nvinfer1::Dims ShapeToDims(const irt::Shape &shape)
     return Int64ShapeToDims(shape.dims);
 }
 
-/**
- * @brief 判断模型配置是否仍为默认主输出设置。
- * @param config 待检查的模型配置。
- * @return 输出名为单元素 ``"output"`` 且未启用 ``featureOnly`` 时返回 true。
- */
-bool IsDefaultOutputConfig(const IModelConfig &config);
-
-/**
- * @brief 将已解析的输入 batch 维同步到动态 batch 输出。
- *
- * ONNX Runtime / OpenVINO 的图元数据会把符号 batch 读成 ``-1``。调用方在运行时通过
- * ``setTensorShape`` 解析输入形状后，输出的第 0 维也需要同步，否则自动分配输出缓冲区时
- * 仍会看到未解析维度。
- *
- * @tparam TensorInfoMap value 类型需包含 ``shape`` 与 ``dynamic_batch`` 字段。
- * @param output_info 输出张量元数据表。
- * @param input_shape 已解析的输入张量形状。
- */
-template<typename TensorInfoMap>
-void PropagateResolvedBatchDimToDynamicOutputs(TensorInfoMap &output_info, const irt::Shape &input_shape)
-{
-    if (input_shape.empty() || input_shape[0] <= 0)
-    {
-        return;
-    }
-
-    for (auto &entry : output_info)
-    {
-        auto &info = entry.second;
-        if (info.dynamic_batch && !info.shape.empty())
-        {
-            info.shape[0] = input_shape[0];
-        }
-    }
-}
-
 } // namespace irt::model::priv

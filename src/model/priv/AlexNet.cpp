@@ -118,7 +118,7 @@ void AlexNet::buildNetwork(nvinfer1::INetworkDefinition *network, const WeightsM
         return;
     }
 
-    const auto fc1_in_features = static_cast<int>(weights_map.at("classifier.1.weight").count / 4096);
+    const auto fc1_in_features = static_cast<int>(requireWeight(weights_map, "classifier.1.weight", "AlexNet").count / 4096);
     if (fc1_in_features <= 0 || fc1_in_features % 256 != 0)
     {
         throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Unexpected AlexNet classifier.1.weight shape");
@@ -147,49 +147,34 @@ void AlexNet::buildNetwork(nvinfer1::INetworkDefinition *network, const WeightsM
     }
 
     // classifier
-    ITensor *fc1w
-        = network->addConstant(DimsHW{4096, fc1_in_features}, weights_map.at("classifier.1.weight"))->getOutput(0);
-    ITensor  *fc1b = network->addConstant(DimsHW{1, 4096}, weights_map.at("classifier.1.bias"))->getOutput(0);
-    ITensor  *fc2w = network->addConstant(DimsHW{4096, 4096}, weights_map.at("classifier.4.weight"))->getOutput(0);
-    ITensor  *fc2b = network->addConstant(DimsHW{1, 4096}, weights_map.at("classifier.4.bias"))->getOutput(0);
-    const int num_classes = modelConfig().numClasses();
-    ITensor  *fc3w
-        = network->addConstant(DimsHW{num_classes, 4096}, weights_map.at("classifier.6.weight"))->getOutput(0);
-    ITensor *fc3b = network->addConstant(DimsHW{1, num_classes}, weights_map.at("classifier.6.bias"))->getOutput(0);
-
-    IMatrixMultiplyLayer *fc1_0
-        = network->addMatrixMultiply(*flatten, MatrixOperation::kNONE, *fc1w, MatrixOperation::kTRANSPOSE);
-    IElementWiseLayer *fc1_1 = network->addElementWise(*fc1_0->getOutput(0), *fc1b, ElementWiseOperation::kSUM);
-    IActivationLayer  *relu6 = network->addActivation(*fc1_1->getOutput(0), ActivationType::kRELU);
-    named_tensors["fc1"]     = fc1_1->getOutput(0);
+    auto *fc1 = addLinear2D(network, weights_map, *flatten, "classifier.1", fc1_in_features, 4096);
+    IActivationLayer *relu6 = network->addActivation(*fc1, ActivationType::kRELU);
+    named_tensors["fc1"]     = fc1;
     named_tensors["relu6"]   = relu6->getOutput(0);
     if (feature_only && tryMarkFeatureOutputTensors(network, named_tensors))
     {
         return;
     }
 
-    IMatrixMultiplyLayer *fc2_0
-        = network->addMatrixMultiply(*relu6->getOutput(0), MatrixOperation::kNONE, *fc2w, MatrixOperation::kTRANSPOSE);
-    IElementWiseLayer *fc2_1 = network->addElementWise(*fc2_0->getOutput(0), *fc2b, ElementWiseOperation::kSUM);
-    IActivationLayer  *relu7 = network->addActivation(*fc2_1->getOutput(0), ActivationType::kRELU);
-    named_tensors["fc2"]     = fc2_1->getOutput(0);
+    auto *fc2 = addLinear2D(network, weights_map, *relu6->getOutput(0), "classifier.4", 4096, 4096);
+    IActivationLayer *relu7 = network->addActivation(*fc2, ActivationType::kRELU);
+    named_tensors["fc2"]     = fc2;
     named_tensors["relu7"]   = relu7->getOutput(0);
     if (feature_only && tryMarkFeatureOutputTensors(network, named_tensors))
     {
         return;
     }
 
-    IMatrixMultiplyLayer *fc3_0
-        = network->addMatrixMultiply(*relu7->getOutput(0), MatrixOperation::kNONE, *fc3w, MatrixOperation::kTRANSPOSE);
-    IElementWiseLayer *fc3_1 = network->addElementWise(*fc3_0->getOutput(0), *fc3b, ElementWiseOperation::kSUM);
-    named_tensors["logits"]  = fc3_1->getOutput(0);
+    auto *logits = addLinear2D(network, weights_map, *relu7->getOutput(0), "classifier.6", 4096,
+                               modelConfig().numClasses());
+    named_tensors["logits"] = logits;
     if (feature_only)
     {
         markFeatureOutputTensors(network, named_tensors);
         return;
     }
 
-    markOutputTensors(network, {fc3_1->getOutput(0)});
+    markOutputTensors(network, {logits});
 }
 
 } // namespace irt::model

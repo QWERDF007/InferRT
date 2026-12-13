@@ -191,7 +191,7 @@ TEST(LoadWeightsTest, EmptyFileThrowsInvalidArgument)
  */
 TEST(ReadImagenetLabelsTest, ParsesIndexedLabelsCorrectly)
 {
-    TempTextFile tmp(".txt", "0: 'tench',\n1: 'goldfish',\n999: 'toilet tissue',\n");
+    TempTextFile tmp(".txt", "0: 'tench',\n1: 'goldfish',\n999: 'toilet tissue'\n");
 
     auto labels = irt::model::readImagenetLabels(tmp.path().string());
 
@@ -219,7 +219,8 @@ TEST(ReadImagenetLabelsTest, IgnoresOutOfRangeIndices)
  */
 TEST(ReadImagenetLabelsTest, IgnoresMalformedLines)
 {
-    TempTextFile tmp(".txt", "bad line\n0: 'tench',\n1 goldfish\n2: 'great white shark',\n");
+    TempTextFile tmp(".txt", "bad line\nname: 'bad',\n1x: 'bad',\n999999999999: 'bad',\n"
+                             "0: 'tench',\n1 goldfish\n2: 'great white shark',\n");
 
     auto labels = irt::model::readImagenetLabels(tmp.path().string());
 

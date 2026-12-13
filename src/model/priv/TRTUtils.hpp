@@ -35,7 +35,7 @@ std::vector<char> readBinaryFile(const std::string &file);
  * @param data 序列化 engine 数据。
  * @param byte_count 数据字节数。
  * @param logger TensorRT 日志对象。
- * @return 由共享指针持有的 TensorRT engine。
+ * @return 共享引擎。最后一个所有者先销毁引擎，再释放创建它的运行时。
  * @throws irt::Exception 数据无效、runtime 创建失败或反序列化失败时抛出。
  */
 std::shared_ptr<nvinfer1::ICudaEngine>

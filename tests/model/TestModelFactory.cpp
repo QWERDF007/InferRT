@@ -2,6 +2,7 @@
 
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/model/IModel.h>
+#include <inferrt/model/ModelFeatures.hpp>
 
 #include <algorithm>
 #include <string>
@@ -33,6 +34,90 @@ std::unique_ptr<irt::model::IModel> NullReturningCreator()
 } // namespace
 
 INSTANTIATE_TEST_SUITE_P(KnownModels, ModelFactoryRegisteredModelsTest, ::testing::ValuesIn(kRegisteredModels));
+
+TEST(IModelRegisterTest, FeaturesFollowTheRegisteredVariantAndItsAliases)
+{
+    using irt::model::modelFeatureNames;
+    const auto plain = modelFeatureNames("dinov2_vits14");
+    EXPECT_NE(std::find(plain.begin(), plain.end(), "x_norm_patchtokens"), plain.end());
+    EXPECT_EQ(std::find(plain.begin(), plain.end(), "x_norm_regtokens"), plain.end());
+    EXPECT_EQ(modelFeatureNames("  VIT_SMALL_PATCH14_DINOV2 "), plain);
+    const auto reg = modelFeatureNames("vit_small_patch14_reg4_dinov2");
+    EXPECT_NE(std::find(reg.begin(), reg.end(), "x_norm_regtokens"), reg.end());
+    EXPECT_EQ(reg, modelFeatureNames("dinov2_vits14_reg4"));
+    const auto ling = modelFeatureNames("lingbot-vision-vit-small");
+    EXPECT_NE(std::find(ling.begin(), ling.end(), "x_storage_tokens"), ling.end());
+    EXPECT_EQ(ling, modelFeatureNames("lingbot_vision_vits16"));
+    EXPECT_TRUE(modelFeatureNames("resnet_missing").empty());
+    const auto small = modelFeatureNames("mobilenet_v3_small");
+    EXPECT_EQ(std::find(small.begin(), small.end(), "features.16"), small.end());
+}
+
+TEST(IModelRegisterTest, DescribingAnExternalCreatorNeverConstructsIt)
+{
+    using namespace irt::model;
+    ASSERT_TRUE(RegisterModel("  TestCatalogCreator  ", &NullReturningCreator, {8, 32}));
+    auto info = describeModel("TESTCATALOGCREATOR");
+    EXPECT_EQ(info.key, "testcatalogcreator");
+    EXPECT_EQ(info.canonical_key, info.key);
+    EXPECT_EQ(info.build, ModelBuild::Undeclared);
+    EXPECT_FALSE(info.dynamic_batch.has_value());
+    ASSERT_TRUE(info.patch_tokens);
+    EXPECT_EQ(info.patch_tokens->patch_size, 8);
+    EXPECT_FALSE(RegisterModel(info.key, &MinimalCreator, {16, 64}));
+    EXPECT_EQ(describePatchTokens(info.key).channels, 32);
+    info.features.push_back("invented");
+    EXPECT_TRUE(modelFeatureNames(info.key).empty());
+}
+
+TEST(IModelRegisterTest, BuildPreviewMatchesCreatedNativeModelPorts)
+{
+    using namespace irt::model;
+    for (const auto &info : listModels())
+    {
+        SCOPED_TRACE(info.key);
+        if (info.build == ModelBuild::Unavailable || info.build == ModelBuild::Undeclared)
+        {
+            EXPECT_THROW(previewModelBuild(info.key), irt::Exception);
+            continue;
+        }
+        const auto preview = previewModelBuild(info.key);
+        if (info.build == ModelBuild::ExternalGraph)
+        {
+            EXPECT_TRUE(preview.input_shapes.empty());
+            EXPECT_TRUE(preview.output_names.empty());
+            continue;
+        }
+        const auto model = CreateModel(info.key, std::make_unique<IModelConfig>());
+        ASSERT_NE(model, nullptr);
+        EXPECT_EQ(preview.input_names, model->modelConfig().inputTensorNames());
+        EXPECT_EQ(preview.input_shapes, model->modelConfig().inputShapes());
+        EXPECT_EQ(preview.output_names, model->modelConfig().outputTensorNames());
+        EXPECT_EQ(preview.precision_policy, PrecisionPolicy::Float32NoTF32);
+    }
+}
+
+TEST(IModelRegisterTest, DeclaredTensorRTBatchSupportMatchesConfigurationValidation)
+{
+    using namespace irt::model;
+    for (const auto &info : listModels())
+    {
+        SCOPED_TRACE(info.key);
+        if (info.build != ModelBuild::TensorRT && info.build != ModelBuild::Portable)
+            continue;
+        ASSERT_TRUE(info.dynamic_batch.has_value());
+        auto config = std::make_unique<IModelConfig>();
+        config->setDynamicBatchRange(1, 1, 2);
+        if (*info.dynamic_batch)
+        {
+            EXPECT_NE(CreateModel(info.key, std::move(config)), nullptr);
+        }
+        else
+        {
+            EXPECT_THROW(CreateModel(info.key, std::move(config)), irt::Exception);
+        }
+    }
+}
 
 /**
  * @brief 未知模型名应返回空指针

@@ -1,5 +1,7 @@
 #include "TestModelCommon.hpp"
 
+#include <inferrt/model/ModelFeatures.hpp>
+
 #include <memory>
 #include <vector>
 
@@ -26,8 +28,10 @@ class ModelFeaturesRegisteredModelsTest : public RegisteredModelsTest
 std::unique_ptr<irt::model::IModel> createFeatureConfiguredModel(const std::string &model_name, bool feature_only)
 {
     auto config = std::make_unique<irt::model::IModelConfig>();
-    config->setFeatureTensorNames({"feature_for_runtime_guard"});
-    config->setOutputTensorNames({"feature_for_runtime_guard"});
+    const auto features = irt::model::modelFeatureNames(model_name);
+    config->setFeatureTensorNames({features.empty() ? "feature_for_runtime_guard" : features.front()});
+    if (feature_only)
+        config->setOutputTensorNames({"feature_for_runtime_guard"});
     config->setFeatureOnly(feature_only);
     return irt::model::CreateModel(model_name, std::move(config));
 }

@@ -83,6 +83,9 @@ void IModel::save(const std::string &weights_file)
 void IModel::load(const std::string &weights_file)
 {
     ensureValid(impl_);
+    if (impl_->modelConfig().strictPrecision())
+        throw Exception(Status::INVALID_OPERATION,
+                        "A bare engine cannot prove strict precision. Use buildOrLoad with the original weights");
     impl_->load(weights_file);
 }
 

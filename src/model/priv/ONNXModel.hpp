@@ -12,6 +12,11 @@ namespace irt::model {
 class ONNXModel : public priv::IModelImpl
 {
 public:
+    static constexpr ModelBuild buildPath = ModelBuild::ExternalGraph;
+    bool usesExternalGraph() const noexcept override { return true; }
+    bool supportsDynamicBatch() const noexcept override { return true; }
+    static void validateTensorRTBuild(const IModelConfig &config);
+
     /**
      * @brief 返回模型注册 key。
      * @return 小写模型名称 `onnx`。

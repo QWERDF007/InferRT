@@ -677,6 +677,7 @@ public:
     class CLASS_NAME : public BASE_CLASS                              \
     {                                                                 \
     public:                                                           \
+        using AliasOf = BASE_CLASS;                                   \
         static const char *key() noexcept                             \
         {                                                             \
             return KEY_LITERAL;                                       \
@@ -825,6 +826,15 @@ public:
 
 void DINOTransformer::normalizeModelConfig(IModelConfig &config) const
 {
+    if (config.featureOnly())
+    {
+        const auto features = commonFeatures(spec_);
+        for (const auto &key : config.featureTensorNames())
+            if (std::find(features.begin(), features.end(), key) == features.end())
+                throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "%s does not expose feature '%s'",
+                                     spec_.display_name, key.c_str());
+    }
+
     constexpr int kDefaultImageSize = 224;
     if (spec_.image_size == kDefaultImageSize || config.inputShapes().size() != 1)
     {

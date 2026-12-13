@@ -179,15 +179,7 @@ PoolFlatten addGlobalAvgFlatten(nvinfer1::INetworkDefinition *network, nvinfer1:
 nvinfer1::ITensor *addClassifier(const priv::IModelImpl &impl, nvinfer1::INetworkDefinition *network,
                                  const WeightsMap &weights_map, nvinfer1::ITensor &input)
 {
-    using namespace nvinfer1;
-
-    constexpr int fc_in_features = 1024;
-    const int     num_classes    = impl.modelConfig().numClasses();
-
-    auto *fcw = network->addConstant(DimsHW{num_classes, fc_in_features}, weights_map.at("fc.weight"))->getOutput(0);
-    auto *fcb = network->addConstant(DimsHW{1, num_classes}, weights_map.at("fc.bias"))->getOutput(0);
-    auto *mm  = network->addMatrixMultiply(input, MatrixOperation::kNONE, *fcw, MatrixOperation::kTRANSPOSE);
-    return network->addElementWise(*mm->getOutput(0), *fcb, ElementWiseOperation::kSUM)->getOutput(0);
+    return addLinear2D(network, weights_map, input, "fc", 1024, impl.modelConfig().numClasses());
 }
 
 } // namespace

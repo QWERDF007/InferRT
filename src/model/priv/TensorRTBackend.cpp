@@ -1,8 +1,11 @@
 #include "TensorRTBackend.hpp"
 #include "BackendUtils.hpp"
+#include "BuildPrecision.hpp"
+#include "Weights.hpp"
 
 #include <inferrt/core/Exception.hpp>
 #include "TRTUtils.hpp"
+#include "TensorRTLogScope.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -71,6 +74,8 @@ void SaveEngineToFile(const std::string &engine_file, const std::shared_ptr<nvin
 
     file.write(static_cast<const char *>(serialized->data()), serialized->size());
     file.close();
+    if (!file)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Incomplete TensorRT engine write: %s", engine_file.c_str());
 }
 
 bool HasDynamicDimension(const nvinfer1::Dims &dims)
@@ -209,6 +214,8 @@ nvinfer1::Dims MakeProfileDims(const irt::Shape &shape, int batch)
     return MakeProfileDims(dims, batch);
 }
 
+} // namespace
+
 void ConfigureDynamicBatchProfile(nvinfer1::IBuilder &builder, nvinfer1::IBuilderConfig &builder_config,
                                   nvinfer1::INetworkDefinition &network, const IModelConfig &config)
 {
@@ -261,6 +268,7 @@ void ConfigureDynamicBatchProfile(nvinfer1::IBuilder &builder, nvinfer1::IBuilde
     }
 }
 
+namespace {
 void SetConfiguredInputShapes(nvinfer1::ICudaEngine &engine, nvinfer1::IExecutionContext &context,
                               const IModelConfig &config)
 {
@@ -286,6 +294,13 @@ void SetConfiguredInputShapes(nvinfer1::ICudaEngine &engine, nvinfer1::IExecutio
         {
             dims.d[0] = config.optBatchSize();
         }
+
+        // A serialized engine already fixes its static axes. The generic loader's
+        // default image size must not override them when resolving a dynamic batch.
+        if (dims.nbDims == engine_dims.nbDims)
+            for (int32_t axis = 0; axis < dims.nbDims; ++axis)
+                if (engine_dims.d[axis] >= 0)
+                    dims.d[axis] = engine_dims.d[axis];
 
         if (!context.setInputShape(tensor_name, dims))
         {
@@ -480,8 +495,8 @@ class TensorRTSession final : public irt::ITensorRuntimeSession
 {
 public:
     TensorRTSession(std::shared_ptr<nvinfer1::ICudaEngine> engine, std::unique_ptr<nvinfer1::IExecutionContext> context,
-                    const int device_id)
-        : engine_(std::move(engine)), context_(std::move(context)), device_id_(device_id)
+                    const int device_id, std::shared_ptr<TRTLogger> logger)
+        : engine_(std::move(engine)), context_(std::move(context)), device_id_(device_id), logger_(std::move(logger))
     {
         if (!engine_ || !context_)
         {
@@ -529,6 +544,7 @@ public:
 
     void execute(std::span<const irt::BufferView> buffers, irt::ExecuteOptions options) override
     {
+        internal::TensorRTLogScope log(logger_.get());
         executeTensorRT(*context_, *engine_, buffers, options.stream, options.non_blocking, false, device_id_);
     }
 
@@ -536,6 +552,7 @@ private:
     std::shared_ptr<nvinfer1::ICudaEngine> engine_;
     std::unique_ptr<nvinfer1::IExecutionContext> context_;
     int device_id_{0};
+    std::shared_ptr<TRTLogger> logger_;
 };
 
 } // namespace
@@ -707,6 +724,7 @@ void TensorRTBackend::executeNormalized(std::span<const irt::BufferView> buffers
         params_.context = std::move(context);
         direct_workspace_ready_ = true;
     }
+    internal::TensorRTLogScope log(params_.logger.get());
     executeTensorRT(*params_.context, *params_.engine, buffers, stream, options.non_blocking, params_.feature_only,
                     device_id_);
 }
@@ -718,7 +736,7 @@ std::unique_ptr<irt::ITensorRuntimeSession> TensorRTBackend::createSession() con
         throw irt::Exception(Status::INVALID_OPERATION, "Engine is not initialized");
     }
     auto context = createTensorRTExecutionContext(params_.engine);
-    return std::make_unique<TensorRTSession>(params_.engine, std::move(context), device_id_);
+    return std::make_unique<TensorRTSession>(params_.engine, std::move(context), device_id_, params_.logger);
 }
 
 void TensorRTBackend::setStream(const std::uintptr_t stream)
@@ -803,8 +821,10 @@ void TensorRTBackend::buildFromNetwork(const std::string &source_file, const std
     setCudaDevice(requested_device_id);
     auto new_logger = ResolveLogger(previous.params_, model_name);
 
+    internal::TensorRTLogScope log(new_logger.get());
+    BuildWeights constants;
     std::unique_ptr<ITimingCache> timings;
-    auto                          builder = std::unique_ptr<IBuilder>(createInferBuilder(*new_logger));
+    auto                          builder = std::unique_ptr<IBuilder>(createInferBuilder(log.logger()));
     if (!builder)
     {
         throw irt::Exception(Status::ERROR_INTERNAL, "Failed to create InferBuilder");
@@ -818,10 +838,14 @@ void TensorRTBackend::buildFromNetwork(const std::string &source_file, const std
 
     // FP32 使用 strong typing，确保现有网络的 float32 类型推导保持不变。
     // TensorRT 10.x 已将 kFP16 标记为 deprecated，但对于非 strong-typed
-    // 网络它仍是启用 FP16 layer tactic 的兼容入口；模型 I/O 仍保持 float32。
-    const bool use_fp16 = model_config.precision() == ModelPrecision::FP16;
+    // 网络它仍是启用 FP16 layer tactic 的兼容入口；TensorRT 11+ 仅保留强类型网络。
+    const bool use_fp16 = buildPrecisionPolicy(model_config, false) == PrecisionPolicy::AllowFloat16;
+#if NV_TENSORRT_MAJOR < 11
     const auto flags    = use_fp16 ? 0U : 1U << static_cast<uint32_t>(NetworkDefinitionCreationFlag::kSTRONGLY_TYPED);
-    auto       network = std::unique_ptr<INetworkDefinition>(builder->createNetworkV2(flags));
+#else
+    constexpr uint32_t flags    = 0U;
+#endif
+    auto network = std::unique_ptr<INetworkDefinition>(builder->createNetworkV2(flags));
     if (!network)
     {
         throw irt::Exception(Status::ERROR_INTERNAL, "Failed to create NetworkDefinition");
@@ -841,8 +865,10 @@ void TensorRTBackend::buildFromNetwork(const std::string &source_file, const std
 
     if (use_fp16)
     {
+#if NV_TENSORRT_MAJOR < 11
         builder_config->setFlag(BuilderFlag::kFP16);
         builder_config->setFlag(BuilderFlag::kPREFER_PRECISION_CONSTRAINTS);
+#endif
     }
     else
     {

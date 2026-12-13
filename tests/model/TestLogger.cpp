@@ -3,6 +3,9 @@
 #include <inferrt/model/Logging.hpp>
 
 #include "priv/TRTLogging.hpp"
+#include "../../src/internal/TensorRTLogScope.hpp"
+
+#include <future>
 
 #include <sstream>
 #include <string>
@@ -40,8 +43,8 @@ public:
 
 private:
     std::ostream &    target_;
-    std::streambuf *  saved_;
     std::ostringstream buffer_;
+    std::streambuf    *saved_;
 };
 
 /**
@@ -54,6 +57,30 @@ struct CapturedStdStreams
 };
 
 } // namespace
+
+TEST(LoggerTest, TensorRtDiagnosticsAreNestedAndThreadLocal)
+{
+    using irt::model::internal::TensorRTLogScope;
+    TensorRTLogScope outer;
+    auto &router = TensorRTLogScope::logger();
+    router.log(Severity::kERROR, "outer");
+    {
+        TensorRTLogScope inner;
+        EXPECT_STREQ(inner.error(), "");
+        router.log(Severity::kERROR, "inner");
+        auto worker = std::async(std::launch::async, [&] {
+            TensorRTLogScope local;
+            EXPECT_EQ(&TensorRTLogScope::logger(), &router);
+            router.log(Severity::kERROR, "worker");
+            return std::string(local.error());
+        });
+        EXPECT_EQ(worker.get(), "worker");
+        EXPECT_STREQ(inner.error(), "inner");
+    }
+    EXPECT_STREQ(outer.error(), "outer");
+    router.log(Severity::kERROR, "restored");
+    EXPECT_STREQ(outer.error(), "restored");
+}
 
 /**
  * @brief Logger 默认可报告级别应为 WARNING

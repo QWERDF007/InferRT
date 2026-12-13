@@ -6,22 +6,18 @@
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/model/Buffers.hpp>
 #include <inferrt/model/IModel.h>
+#include <inferrt/model/InstanceSegmenter.hpp>
 #include <inferrt/model/Utils.hpp>
 #include <inferrt/util/Path.hpp>
 #include <opencv2/opencv.hpp>
 
 #include <algorithm>
-#include <array>
-#include <cctype>
 #include <chrono>
 #include <cmath>
-#include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
-#include <numeric>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -43,10 +39,8 @@ using irt::util::summarizeTimings;
 using irt::util::TimingStats;
 using irt::util::toLower;
 
-constexpr std::array<int, 3> kYoloStrides{8, 16, 32};
-constexpr int                kYoloMaskChannels = 32;
-const fs::path               kDefaultImagePath{"assets/pics/dog.jpg"};
-const fs::path               kDefaultLabelPath{"assets/coco80.names"};
+const fs::path kDefaultImagePath{"assets/pics/dog.jpg"};
+const fs::path kDefaultLabelPath{"assets/coco80.names"};
 
 enum class SegmentationFamily
 {
@@ -55,7 +49,7 @@ enum class SegmentationFamily
 };
 
 /**
- * @brief RF-DETR-Seg 单图实例分割示例的命令行参数。
+ * @brief 单图实例分割示例的命令行参数。
  */
 struct Arguments
 {
@@ -76,35 +70,6 @@ struct Arguments
     irt::model::ModelRuntime runtime{};
     int                      warmup{0};
     int                      repeat{1};
-};
-
-/**
- * @brief YOLO letterbox 预处理的缩放与填充信息。
- */
-struct LetterboxInfo
-{
-    float scale{1.0F};
-    int   pad_x{0};
-    int   pad_y{0};
-    int   original_w{0};
-    int   original_h{0};
-    int   input_w{0};
-    int   input_h{0};
-};
-
-/**
- * @brief 单个实例分割结果，坐标使用原图像素坐标。
- */
-struct Instance
-{
-    float              x1{0.0F};
-    float              y1{0.0F};
-    float              x2{0.0F};
-    float              y2{0.0F};
-    float              score{0.0F};
-    int                class_id{0};
-    int                query_index{0};
-    std::vector<float> mask_coefficients;
 };
 
 struct IterationTiming
@@ -152,501 +117,45 @@ const char *modelFamilyName(SegmentationFamily family)
     return family == SegmentationFamily::RFDETR ? "RF-DETR-Seg" : "YOLOv8-Seg";
 }
 
-/**
- * @brief 按名称定位 RF-DETR-Seg 输出，避免后处理依赖后端返回顺序。
- */
-size_t requireOutputIndex(const std::vector<std::string> &output_names, const char *required_name)
+void display(const cv::Mat &image, const irt::Instances &instances, const fs::path &path)
 {
-    const auto iter = std::find(output_names.begin(), output_names.end(), required_name);
-    if (iter == output_names.end())
+    std::cout << "\nInstances: " << instances.size() << '\n';
+    cv::Mat visual = image.clone();
+    const auto colorFor = [&](size_t i)
     {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Segmentation output is missing: %s", required_name);
-    }
-    return static_cast<size_t>(std::distance(output_names.begin(), iter));
-}
-
-float sigmoid(float value)
-{
-    if (value >= 0.0F)
-    {
-        const float z = std::exp(-value);
-        return 1.0F / (1.0F + z);
-    }
-    const float z = std::exp(value);
-    return z / (1.0F + z);
-}
-
-float clampFloat(float value, float lower, float upper)
-{
-    return std::max(lower, std::min(value, upper));
-}
-
-std::string className(int class_id, const std::vector<std::string> &labels)
-{
-    if (class_id >= 0 && static_cast<size_t>(class_id) < labels.size())
-    {
-        return labels[static_cast<size_t>(class_id)];
-    }
-    return "class_" + std::to_string(class_id);
-}
-
-/**
- * @brief 使用 YOLO letterbox 规则预处理输入图像。
- */
-irt::PreprocessSpec letterboxSpec(const cv::Mat &bgr_image, int input_w, int input_h, LetterboxInfo &info)
-{
-    irt::PreprocessSpec spec;
-    spec.input_width     = input_w;
-    spec.input_height    = input_h;
-    spec.input_channels  = 3;
-    spec.source_channels = 3;
-    spec.src_color       = irt::ColorFormat::BGR;
-    spec.dst_color       = irt::ColorFormat::RGB;
-    spec.padding_mode    = irt::PaddingMode::Letterbox;
-    spec.pad_value       = 114.0F;
-    spec.mean            = {0.0F, 0.0F, 0.0F};
-    spec.stddev          = {1.0F, 1.0F, 1.0F};
-    spec.scale            = 1.0F / 255.0F;
-
-    const auto geometry = irt::resolvePreprocessGeometry(spec, bgr_image.cols, bgr_image.rows);
-    info.original_w     = geometry.original_width;
-    info.original_h     = geometry.original_height;
-    info.input_w      = input_w;
-    info.input_h      = input_h;
-    info.scale          = geometry.scale;
-    info.pad_x          = geometry.pad_left;
-    info.pad_y          = geometry.pad_top;
-    return spec;
-}
-
-
-float intersectionOverUnion(const Instance &a, const Instance &b)
-{
-    const float x1         = std::max(a.x1, b.x1);
-    const float y1         = std::max(a.y1, b.y1);
-    const float x2         = std::min(a.x2, b.x2);
-    const float y2         = std::min(a.y2, b.y2);
-    const float inter_w    = std::max(0.0F, x2 - x1);
-    const float inter_h    = std::max(0.0F, y2 - y1);
-    const float inter_area = inter_w * inter_h;
-    const float area_a     = std::max(0.0F, a.x2 - a.x1) * std::max(0.0F, a.y2 - a.y1);
-    const float area_b     = std::max(0.0F, b.x2 - b.x1) * std::max(0.0F, b.y2 - b.y1);
-    const float denom      = area_a + area_b - inter_area;
-    return denom <= 0.0F ? 0.0F : inter_area / denom;
-}
-
-std::vector<Instance> nonMaximumSuppression(std::vector<Instance> instances, float threshold, int max_instances)
-{
-    std::sort(instances.begin(), instances.end(),
-              [](const Instance &a, const Instance &b) { return a.score > b.score; });
-
-    std::vector<Instance> kept;
-    std::vector<bool>     removed(instances.size(), false);
-    kept.reserve(std::min<int>(max_instances, static_cast<int>(instances.size())));
-    for (size_t i = 0; i < instances.size() && static_cast<int>(kept.size()) < max_instances; ++i)
-    {
-        if (removed[i])
-        {
-            continue;
-        }
-        kept.push_back(instances[i]);
-        for (size_t j = i + 1; j < instances.size(); ++j)
-        {
-            if (!removed[j] && instances[i].class_id == instances[j].class_id
-                && intersectionOverUnion(instances[i], instances[j]) > threshold)
-            {
-                removed[j] = true;
-            }
-        }
-    }
-    return kept;
-}
-
-/**
- * @brief 解码 RF-DETR-Seg 的 boxes/logits/masks 输出。
- */
-std::vector<Instance> decodeRFDETRSegOutputs(const HostBuffer &boxes_output, const irt::Shape &boxes_dims,
-                                             const HostBuffer &logits_output, const irt::Shape &logits_dims,
-                                             const irt::Shape &masks_dims, const Arguments &args,
-                                             const cv::Size &image_size)
-{
-    if (boxes_dims.rank() != 3 || logits_dims.rank() != 3 || masks_dims.rank() != 4 || boxes_dims[0] != 1
-        || logits_dims[0] != 1 || masks_dims[0] != 1 || boxes_dims[1] != logits_dims[1]
-        || boxes_dims[1] != masks_dims[1] || boxes_dims[2] != 4)
-    {
-        throw irt::Exception(
-            irt::Status::ERROR_INVALID_ARGUMENT, "Unexpected RF-DETR-Seg output shapes: dets=%s labels=%s masks=%s",
-            dimsToCsv(boxes_dims).c_str(), dimsToCsv(logits_dims).c_str(), dimsToCsv(masks_dims).c_str());
-    }
-
-    const auto *boxes   = static_cast<const float *>(boxes_output.data());
-    const auto *logits  = static_cast<const float *>(logits_output.data());
-    const int   queries = static_cast<int>(boxes_dims[1]);
-    const int   classes = static_cast<int>(logits_dims[2]);
-
-    std::vector<Instance> instances;
-    instances.reserve(static_cast<size_t>(queries));
-    for (int q = 0; q < queries; ++q)
-    {
-        int   best_class = 0;
-        float best_logit = logits[q * classes];
-        for (int cls = 1; cls < classes; ++cls)
-        {
-            const float value = logits[q * classes + cls];
-            if (value > best_logit)
-            {
-                best_logit = value;
-                best_class = cls;
-            }
-        }
-
-        const float score = sigmoid(best_logit);
-        if (score < args.conf_threshold)
-        {
-            continue;
-        }
-
-        const float cx = boxes[q * 4 + 0] * static_cast<float>(image_size.width);
-        const float cy = boxes[q * 4 + 1] * static_cast<float>(image_size.height);
-        const float w  = boxes[q * 4 + 2] * static_cast<float>(image_size.width);
-        const float h  = boxes[q * 4 + 3] * static_cast<float>(image_size.height);
-
-        Instance instance;
-        instance.x1          = clampFloat(cx - 0.5F * w, 0.0F, static_cast<float>(image_size.width - 1));
-        instance.y1          = clampFloat(cy - 0.5F * h, 0.0F, static_cast<float>(image_size.height - 1));
-        instance.x2          = clampFloat(cx + 0.5F * w, 0.0F, static_cast<float>(image_size.width - 1));
-        instance.y2          = clampFloat(cy + 0.5F * h, 0.0F, static_cast<float>(image_size.height - 1));
-        instance.score       = score;
-        instance.class_id    = best_class;
-        instance.query_index = q;
-        instances.push_back(instance);
-    }
-
-    return nonMaximumSuppression(std::move(instances), args.nms_threshold, args.max_instances);
-}
-
-void remapToOriginalImage(Instance &instance, const LetterboxInfo &letterbox)
-{
-    instance.x1 = clampFloat((instance.x1 - static_cast<float>(letterbox.pad_x)) / letterbox.scale, 0.0F,
-                             static_cast<float>(letterbox.original_w - 1));
-    instance.y1 = clampFloat((instance.y1 - static_cast<float>(letterbox.pad_y)) / letterbox.scale, 0.0F,
-                             static_cast<float>(letterbox.original_h - 1));
-    instance.x2 = clampFloat((instance.x2 - static_cast<float>(letterbox.pad_x)) / letterbox.scale, 0.0F,
-                             static_cast<float>(letterbox.original_w - 1));
-    instance.y2 = clampFloat((instance.y2 - static_cast<float>(letterbox.pad_y)) / letterbox.scale, 0.0F,
-                             static_cast<float>(letterbox.original_h - 1));
-}
-
-/**
- * @brief 解码 YOLOv8-Seg 的 DFL distance、class logits 和 mask coefficients。
- */
-std::vector<Instance> decodeYoloV8SegOutputs(const std::vector<HostBuffer>     &outputs,
-                                             const std::vector<irt::Shape> &output_dims,
-                                             const std::array<size_t, 3> &branch_indices, const Arguments &args,
-                                             const LetterboxInfo &letterbox)
-{
-    std::vector<Instance> instances;
-    int                   query_index = 0;
-    for (size_t branch = 0; branch < branch_indices.size(); ++branch)
-    {
-        const auto &dims              = output_dims[branch_indices[branch]];
-        const int   stride            = kYoloStrides[branch];
-        const int   grid_h            = letterbox.input_h / stride;
-        const int   grid_w            = letterbox.input_w / stride;
-        const int   grid              = grid_h * grid_w;
-        const int   expected_channels = 4 + args.num_classes + kYoloMaskChannels;
-        if (dims.rank() != 3 || dims[0] != 1 || dims[1] != expected_channels || dims[2] != grid)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Unexpected YOLOv8-Seg output shape for branch %zu: %s", branch,
-                                 dimsToCsv(dims).c_str());
-        }
-
-        const auto *data = static_cast<const float *>(outputs[branch_indices[branch]].data());
-        for (int idx = 0; idx < grid; ++idx)
-        {
-            int   best_class = 0;
-            float best_score = 0.0F;
-            for (int cls = 0; cls < args.num_classes; ++cls)
-            {
-                const float score = sigmoid(data[(4 + cls) * grid + idx]);
-                if (score > best_score)
-                {
-                    best_score = score;
-                    best_class = cls;
-                }
-            }
-            if (best_score < args.conf_threshold)
-            {
-                continue;
-            }
-
-            const int   x        = idx % grid_w;
-            const int   y        = idx / grid_w;
-            const float anchor_x = static_cast<float>(x) + 0.5F;
-            const float anchor_y = static_cast<float>(y) + 0.5F;
-            const float left     = data[0 * grid + idx];
-            const float top      = data[1 * grid + idx];
-            const float right    = data[2 * grid + idx];
-            const float bottom   = data[3 * grid + idx];
-
-            Instance instance;
-            instance.x1          = (anchor_x - left) * static_cast<float>(stride);
-            instance.y1          = (anchor_y - top) * static_cast<float>(stride);
-            instance.x2          = (anchor_x + right) * static_cast<float>(stride);
-            instance.y2          = (anchor_y + bottom) * static_cast<float>(stride);
-            instance.score       = best_score;
-            instance.class_id    = best_class;
-            instance.query_index = query_index++;
-            instance.mask_coefficients.resize(kYoloMaskChannels);
-            for (int c = 0; c < kYoloMaskChannels; ++c)
-            {
-                instance.mask_coefficients[static_cast<size_t>(c)] = data[(4 + args.num_classes + c) * grid + idx];
-            }
-            remapToOriginalImage(instance, letterbox);
-            instances.push_back(std::move(instance));
-        }
-    }
-
-    return nonMaximumSuppression(std::move(instances), args.nms_threshold, args.max_instances);
-}
-
-/**
- * @brief 根据 YOLOv8-Seg proto 和实例 mask coefficients 生成原图尺寸 mask logits。
- */
-std::vector<cv::Mat> buildYoloV8SegMasks(const std::vector<Instance> &instances, const HostBuffer &proto_output,
-                                         const irt::Shape &proto_dims, const LetterboxInfo &letterbox)
-{
-    if (proto_dims.rank() != 4 || proto_dims[0] != 1 || proto_dims[1] != kYoloMaskChannels || proto_dims[2] <= 0
-        || proto_dims[3] <= 0)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unexpected YOLOv8-Seg proto shape: %s",
-                             dimsToCsv(proto_dims).c_str());
-    }
-
-    const auto    *proto     = static_cast<const float *>(proto_output.data());
-    const int      proto_h   = static_cast<int>(proto_dims[2]);
-    const int      proto_w   = static_cast<int>(proto_dims[3]);
-    const int      area      = proto_h * proto_w;
-    const int      resized_w = static_cast<int>(std::round(static_cast<float>(letterbox.original_w) * letterbox.scale));
-    const int      resized_h = static_cast<int>(std::round(static_cast<float>(letterbox.original_h) * letterbox.scale));
-    const cv::Rect content_rect(letterbox.pad_x, letterbox.pad_y, resized_w, resized_h);
-
-    std::vector<cv::Mat> masks;
-    masks.reserve(instances.size());
-    for (const auto &instance : instances)
-    {
-        cv::Mat low_res = cv::Mat::zeros(proto_h, proto_w, CV_32FC1);
-        for (int c = 0; c < kYoloMaskChannels; ++c)
-        {
-            const cv::Mat channel(proto_h, proto_w, CV_32FC1,
-                                  const_cast<float *>(proto + static_cast<size_t>(c) * area));
-            low_res += instance.mask_coefficients[static_cast<size_t>(c)] * channel;
-        }
-
-        const float net_x1 = instance.x1 * letterbox.scale + static_cast<float>(letterbox.pad_x);
-        const float net_y1 = instance.y1 * letterbox.scale + static_cast<float>(letterbox.pad_y);
-        const float net_x2 = instance.x2 * letterbox.scale + static_cast<float>(letterbox.pad_x);
-        const float net_y2 = instance.y2 * letterbox.scale + static_cast<float>(letterbox.pad_y);
-        const int   crop_x1
-            = std::max(0, std::min(proto_w - 1, static_cast<int>(std::floor(net_x1 / letterbox.input_w * proto_w))));
-        const int crop_y1
-            = std::max(0, std::min(proto_h - 1, static_cast<int>(std::floor(net_y1 / letterbox.input_h * proto_h))));
-        const int crop_x2
-            = std::max(0, std::min(proto_w, static_cast<int>(std::ceil(net_x2 / letterbox.input_w * proto_w))));
-        const int crop_y2
-            = std::max(0, std::min(proto_h, static_cast<int>(std::ceil(net_y2 / letterbox.input_h * proto_h))));
-
-        cv::Mat cropped = cv::Mat::zeros(proto_h, proto_w, CV_32FC1);
-        if (crop_x2 > crop_x1 && crop_y2 > crop_y1)
-        {
-            const cv::Rect crop_rect(crop_x1, crop_y1, crop_x2 - crop_x1, crop_y2 - crop_y1);
-            low_res(crop_rect).copyTo(cropped(crop_rect));
-        }
-
-        cv::Mat input_mask;
-        cv::resize(cropped, input_mask, cv::Size(letterbox.input_w, letterbox.input_h), 0.0, 0.0, cv::INTER_LINEAR);
-        cv::Mat original_mask;
-        cv::resize(input_mask(content_rect), original_mask, cv::Size(letterbox.original_w, letterbox.original_h), 0.0,
-                   0.0, cv::INTER_LINEAR);
-        masks.push_back(std::move(original_mask));
-    }
-    return masks;
-}
-
-void printInstances(const std::vector<Instance> &instances, const std::vector<std::string> &labels)
-{
-    std::cout << "\nInstances: " << instances.size() << std::endl;
+        const unsigned seed = unsigned(instances[i].class_id) * 37u + unsigned(i) * 13u;
+        return cv::Scalar((seed * 3 + 80) % 255, (seed * 7 + 120) % 255, (seed * 11 + 160) % 255);
+    };
+    // Draw higher scoring masks last and blend once, before adding outlines and labels.
+    for (size_t i = instances.size(); i > 0; --i)
+        visual.setTo(colorFor(i - 1), instances[i - 1].mask);
+    cv::addWeighted(image, .55, visual, .45, 0, visual);
     for (size_t i = 0; i < instances.size(); ++i)
     {
-        const auto &instance = instances[i];
-        std::cout << std::fixed << std::setprecision(4) << "#" << i << " score=" << instance.score
-                  << " class=" << instance.class_id << " (" << className(instance.class_id, labels) << ") box=["
-                  << instance.x1 << ", " << instance.y1 << ", " << instance.x2 << ", " << instance.y2
-                  << "] query=" << instance.query_index << std::endl;
+        const auto &hit = instances[i];
+        std::cout << std::fixed << std::setprecision(4) << "#" << i << " score=" << hit.score
+                  << " class=" << hit.class_id << " (" << hit.label << ") box=[" << hit.x1 << ", " << hit.y1 << ", "
+                  << hit.x2 << ", " << hit.y2 << "] pixels=" << cv::countNonZero(hit.mask) << '\n';
+        const auto color = colorFor(i);
+        const cv::Point origin(cvRound(hit.x1), cvRound(hit.y1));
+        cv::rectangle(visual, origin, cv::Point(cvRound(hit.x2), cvRound(hit.y2)), color, 2);
+        std::ostringstream text;
+        text << hit.label << ' ' << std::fixed << std::setprecision(2) << hit.score;
+        cv::putText(visual, text.str(), {origin.x, std::max(16, origin.y - 4)}, cv::FONT_HERSHEY_SIMPLEX, .5, color, 2,
+                    cv::LINE_AA);
     }
-}
-
-/**
- * @brief 将实例 mask 叠加到原图，并绘制检测框和类别标签。
- */
-void drawInstances(const cv::Mat &image, const std::vector<Instance> &instances, const HostBuffer &mask_buffer,
-                   const irt::Shape &mask_dims, const std::vector<std::string> &labels, float mask_threshold,
-                   const fs::path &output_path)
-{
-    if (output_path.empty())
-    {
-        return;
-    }
-    if (mask_dims.rank() != 4)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "RF-DETR-Seg masks output must be 4D");
-    }
-
-    const auto *masks  = static_cast<const float *>(mask_buffer.data());
-    const int   mask_h = static_cast<int>(mask_dims[2]);
-    const int   mask_w = static_cast<int>(mask_dims[3]);
-
-    cv::Mat visual;
-    image.convertTo(visual, CV_32FC3);
-
-    for (const auto &instance : instances)
-    {
-        const int       color_seed = instance.class_id * 37 + instance.query_index * 13;
-        const cv::Vec3f color(static_cast<float>((color_seed * 3 + 80) % 255),
-                              static_cast<float>((color_seed * 7 + 120) % 255),
-                              static_cast<float>((color_seed * 11 + 160) % 255));
-        const float    *mask_ptr = masks + static_cast<size_t>(instance.query_index) * mask_h * mask_w;
-        const cv::Mat   low_res(mask_h, mask_w, CV_32FC1, const_cast<float *>(mask_ptr));
-        cv::Mat         resized;
-        cv::resize(low_res, resized, image.size(), 0.0, 0.0, cv::INTER_LINEAR);
-
-        for (int y = 0; y < visual.rows; ++y)
-        {
-            auto       *pixel_row = visual.ptr<cv::Vec3f>(y);
-            const auto *mask_row  = resized.ptr<float>(y);
-            for (int x = 0; x < visual.cols; ++x)
-            {
-                if (mask_row[x] > mask_threshold)
-                {
-                    pixel_row[x] = pixel_row[x] * 0.55F + color * 0.45F;
-                }
-            }
-        }
-    }
-
-    visual.convertTo(visual, CV_8UC3);
-    for (const auto &instance : instances)
-    {
-        const int        color_seed = instance.class_id * 37 + instance.query_index * 13;
-        const cv::Scalar color((color_seed * 3 + 80) % 255, (color_seed * 7 + 120) % 255,
-                               (color_seed * 11 + 160) % 255);
-        cv::rectangle(
-            visual, cv::Point(static_cast<int>(std::round(instance.x1)), static_cast<int>(std::round(instance.y1))),
-            cv::Point(static_cast<int>(std::round(instance.x2)), static_cast<int>(std::round(instance.y2))), color, 2);
-
-        std::ostringstream label;
-        label << className(instance.class_id, labels) << ' ' << std::fixed << std::setprecision(2) << instance.score;
-        int            baseline  = 0;
-        const cv::Size text_size = cv::getTextSize(label.str(), cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &baseline);
-        const int      text_x    = static_cast<int>(std::round(instance.x1));
-        const int      text_y    = std::max(text_size.height + 4, static_cast<int>(std::round(instance.y1)));
-        cv::rectangle(
-            visual,
-            cv::Rect(text_x, text_y - text_size.height - 4, text_size.width + 4, text_size.height + baseline + 4),
-            color, cv::FILLED);
-        cv::putText(visual, label.str(), cv::Point(text_x + 2, text_y - 3), cv::FONT_HERSHEY_SIMPLEX, 0.5,
-                    cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
-    }
-
-    fs::create_directories(output_path.parent_path().empty() ? fs::path{"."} : output_path.parent_path());
-    if (!cv::imwrite(output_path.string(), visual))
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to write output image: %s",
-                             output_path.string().c_str());
-    }
-    std::cout << "Saved segmentation image to: " << fs::absolute(output_path).string() << std::endl;
-}
-
-/**
- * @brief 将 YOLOv8-Seg 已还原到原图尺寸的 mask logits 叠加到图像。
- */
-void drawYoloInstances(const cv::Mat &image, const std::vector<Instance> &instances, const std::vector<cv::Mat> &masks,
-                       const std::vector<std::string> &labels, float mask_threshold, const fs::path &output_path)
-{
-    if (output_path.empty())
-    {
-        return;
-    }
-    if (masks.size() != instances.size())
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "YOLOv8-Seg mask count mismatch: got %zu masks for %zu instances", masks.size(),
-                             instances.size());
-    }
-
-    cv::Mat visual;
-    image.convertTo(visual, CV_32FC3);
-
-    for (size_t i = 0; i < instances.size(); ++i)
-    {
-        const auto     &instance   = instances[i];
-        const int       color_seed = instance.class_id * 37 + instance.query_index * 13;
-        const cv::Vec3f color(static_cast<float>((color_seed * 3 + 80) % 255),
-                              static_cast<float>((color_seed * 7 + 120) % 255),
-                              static_cast<float>((color_seed * 11 + 160) % 255));
-        for (int y = 0; y < visual.rows; ++y)
-        {
-            auto       *pixel_row = visual.ptr<cv::Vec3f>(y);
-            const auto *mask_row  = masks[i].ptr<float>(y);
-            for (int x = 0; x < visual.cols; ++x)
-            {
-                if (mask_row[x] > mask_threshold)
-                {
-                    pixel_row[x] = pixel_row[x] * 0.55F + color * 0.45F;
-                }
-            }
-        }
-    }
-
-    visual.convertTo(visual, CV_8UC3);
-    for (const auto &instance : instances)
-    {
-        const int        color_seed = instance.class_id * 37 + instance.query_index * 13;
-        const cv::Scalar color((color_seed * 3 + 80) % 255, (color_seed * 7 + 120) % 255,
-                               (color_seed * 11 + 160) % 255);
-        cv::rectangle(
-            visual, cv::Point(static_cast<int>(std::round(instance.x1)), static_cast<int>(std::round(instance.y1))),
-            cv::Point(static_cast<int>(std::round(instance.x2)), static_cast<int>(std::round(instance.y2))), color, 2);
-
-        std::ostringstream label;
-        label << className(instance.class_id, labels) << ' ' << std::fixed << std::setprecision(2) << instance.score;
-        int            baseline  = 0;
-        const cv::Size text_size = cv::getTextSize(label.str(), cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &baseline);
-        const int      text_x    = static_cast<int>(std::round(instance.x1));
-        const int      text_y    = std::max(text_size.height + 4, static_cast<int>(std::round(instance.y1)));
-        cv::rectangle(
-            visual,
-            cv::Rect(text_x, text_y - text_size.height - 4, text_size.width + 4, text_size.height + baseline + 4),
-            color, cv::FILLED);
-        cv::putText(visual, label.str(), cv::Point(text_x + 2, text_y - 3), cv::FONT_HERSHEY_SIMPLEX, 0.5,
-                    cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
-    }
-
-    fs::create_directories(output_path.parent_path().empty() ? fs::path{"."} : output_path.parent_path());
-    if (!cv::imwrite(output_path.string(), visual))
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to write output image: %s",
-                             output_path.string().c_str());
-    }
-    std::cout << "Saved segmentation image to: " << fs::absolute(output_path).string() << std::endl;
+    if (!path.parent_path().empty())
+        fs::create_directories(path.parent_path());
+    if (!cv::imwrite(path.string(), visual))
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to write image: %s", path.string().c_str());
+    std::cout << "Saved segmentation image to: " << fs::absolute(path).string() << '\n';
 }
 
 cxxopts::Options makeOptions(const char *program_name)
 {
     cxxopts::Options options(program_name, "Run image-only instance segmentation models");
     options.add_options()("model,m", "Model key, e.g. rfdetr_seg_nano or yolov8n_seg (required)",
-                          cxxopts::value<std::string>())("weights-file,w", "Native weights (.safetensors, .wts or RF-DETR-Seg .pt/.pth)",
+                          cxxopts::value<std::string>())("weights-file,w", "Native weights or ONNX graph",
                                                          cxxopts::value<std::string>())(
         "image-path,i", "Input image path", cxxopts::value<std::string>()->default_value(""))(
         "label-file,l", "Optional class label file", cxxopts::value<std::string>()->default_value(""))(
@@ -659,7 +168,7 @@ cxxopts::Options makeOptions(const char *program_name)
         "nms-threshold", "Class-wise NMS IoU threshold", cxxopts::value<float>()->default_value("0.50"))(
         "max-instances", "Maximum instances to draw", cxxopts::value<int>()->default_value("20"))(
         "runtime", "Model runtime: gpu:0, cuda:0, or backend:gpu-id (e.g. tensorrt:0)",
-         cxxopts::value<std::string>()->default_value("tensorrt:0"));
+        cxxopts::value<std::string>()->default_value("tensorrt:0"));
     irt::samples::addTimingOptions(options, "Timed inference iterations");
     options.add_options()("h,help", "Show help");
     irt::samples::addPreprocessOption(options);
@@ -733,7 +242,8 @@ int main(int argc, char *argv[])
     try
     {
         const Arguments args = parseArguments(argc, argv);
-        std::cout << "Config: runtime=" << args.runtime.toString() << ", preprocess=" << irt::preprocessBackendName(args.preprocess_backend) << '\n';
+        std::cout << "Config: runtime=" << args.runtime.toString()
+                  << ", preprocess=" << irt::preprocessBackendName(args.preprocess_backend) << '\n';
         if (!irt::model::isSupportedModel(args.model_name))
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported model: %s", args.model_name.c_str());
@@ -780,33 +290,10 @@ int main(int argc, char *argv[])
                                  image_path.string().c_str());
         }
 
-        const auto   input_names      = model->ioTensorNames(irt::TensorIOMode::Input);
-        const auto   output_names     = model->ioTensorNames(irt::TensorIOMode::Output);
-        const size_t expected_outputs = args.family == SegmentationFamily::RFDETR ? 3U : 4U;
-        if (input_names.size() != 1 || output_names.size() != expected_outputs)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "%s sample expects one image input and %zu outputs", modelFamilyName(args.family),
-                                 expected_outputs);
-        }
-        size_t                dets_index   = 0;
-        size_t                labels_index = 0;
-        size_t                masks_index  = 0;
-        size_t                proto_index  = 0;
-        std::array<size_t, 3> yolo_branch_indices{0, 1, 2};
-        if (args.family == SegmentationFamily::RFDETR)
-        {
-            dets_index   = requireOutputIndex(output_names, "dets");
-            labels_index = requireOutputIndex(output_names, "labels");
-            masks_index  = requireOutputIndex(output_names, "masks");
-        }
-        else
-        {
-            yolo_branch_indices
-                = {requireOutputIndex(output_names, "output0"), requireOutputIndex(output_names, "output1"),
-                   requireOutputIndex(output_names, "output2")};
-            proto_index = requireOutputIndex(output_names, "proto");
-        }
+        const auto input_names  = model->ioTensorNames(irt::TensorIOMode::Input);
+        const auto output_names = model->ioTensorNames(irt::TensorIOMode::Output);
+        if (input_names.size() != 1)
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Expected one image input");
 
         const auto input_dims       = model->tensorShape(input_names.front());
         const auto preprocess_start = Clock::now();
@@ -815,18 +302,16 @@ int main(int argc, char *argv[])
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "%s expects Nx3xHxW input, got %s",
                                  modelFamilyName(args.family), dimsToCsv(input_dims).c_str());
         }
-        const bool    native = args.runtime.backend() == irt::model::ModelRuntime::Backend::TensorRT;
-        const auto    stream = native ? reinterpret_cast<cudaStream_t>(model->resolveExecutionStream()) : nullptr;
-        LetterboxInfo letterbox;
-        auto          spec = args.family == SegmentationFamily::RFDETR
-                               ? irt::samples::imageNetSpec(input_dims)
-                               : letterboxSpec(image, int(input_dims[3]), int(input_dims[2]), letterbox);
+        const bool native = args.runtime.backend() == irt::model::ModelRuntime::Backend::TensorRT;
+        const auto stream = native ? reinterpret_cast<cudaStream_t>(model->resolveExecutionStream()) : nullptr;
+        const auto spec   = irt::detectionPreprocess({int(input_dims[3]), int(input_dims[2])},
+                                                     args.family == SegmentationFamily::RFDETR);
         irt::samples::PreparedImages input({image}, spec, args.preprocess_backend, native, stream);
         const auto                   preprocess_end = Clock::now();
 
-        std::vector<irt::Shape> output_dims;
-        std::vector<DeviceBuffer>   device_outputs;
-        std::vector<HostBuffer>     host_outputs;
+        std::vector<irt::Shape>   output_dims;
+        std::vector<DeviceBuffer> device_outputs;
+        std::vector<HostBuffer>   host_outputs;
         output_dims.reserve(output_names.size());
         device_outputs.reserve(output_names.size());
         host_outputs.reserve(output_names.size());
@@ -921,32 +406,28 @@ int main(int argc, char *argv[])
         }
         const auto infer_end = Clock::now();
 
-        const auto            post_start = Clock::now();
-        std::vector<Instance> instances;
-        if (args.family == SegmentationFamily::RFDETR)
-        {
-            instances
-                = decodeRFDETRSegOutputs(host_outputs[dets_index], output_dims[dets_index], host_outputs[labels_index],
-                                         output_dims[labels_index], output_dims[masks_index], args, image.size());
-        }
-        else
-        {
-            instances = decodeYoloV8SegOutputs(host_outputs, output_dims, yolo_branch_indices, args, letterbox);
-        }
-        const auto labels = irt::samples::readDetectionLabels(
-            label_path, args.family == SegmentationFamily::RFDETR && output_dims[labels_index][2] == 91);
-        printInstances(instances, labels);
-        if (args.family == SegmentationFamily::RFDETR)
-        {
-            drawInstances(image, instances, host_outputs[masks_index], output_dims[masks_index], labels,
-                          args.mask_threshold, output_path);
-        }
-        else
-        {
-            const auto masks
-                = buildYoloV8SegMasks(instances, host_outputs[proto_index], output_dims[proto_index], letterbox);
-            drawYoloInstances(image, instances, masks, labels, args.mask_threshold, output_path);
-        }
+        const auto                        post_start = Clock::now();
+        std::vector<irt::DetectionTensor> tensors;
+        for (size_t i = 0; i < host_outputs.size(); ++i)
+            tensors.push_back({
+                output_names[i],
+                output_dims[i],
+                {static_cast<const float *>(host_outputs[i].data()), host_outputs[i].size()}
+            });
+        const bool            coco_ids = std::any_of(tensors.begin(), tensors.end(), [](const auto &t)
+                                                     { return t.name == "labels" && t.shape.rank() == 3 && t.shape[2] == 91; });
+        irt::DetectionOptions options{
+            args.conf_threshold,
+            args.nms_threshold,
+            args.max_instances,
+            irt::samples::readDetectionLabels(label_path, coco_ids),
+            {int(input_dims[3]), int(input_dims[2])}
+        };
+        if (args.family == SegmentationFamily::YOLOV8)
+            options.classes = args.num_classes;
+        const cv::Size sizes[]{image.size()};
+        const auto     rows = irt::decodeInstances(tensors, sizes, options, args.mask_threshold);
+        display(image, rows.front(), output_path);
         const auto post_end = Clock::now();
 
         const auto h2d_stats        = summarizeTimings(h2d_times_ms);

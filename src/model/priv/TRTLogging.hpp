@@ -3,6 +3,7 @@
 #include <NvInferRuntime.h>
 #include <NvInferRuntimeCommon.h>
 
+#include <atomic>
 #include <cassert>
 #include <ctime>
 #include <iomanip>
@@ -242,27 +243,7 @@ private:
     Severity mSeverity;
 };
 
-/**
- * @class Logger
- * @brief TensorRT 工具和示例的日志管理类
- * 
- * 该类为 TensorRT 工具和示例提供了一个通用的日志记录接口，支持记录两种类型的消息：
- * 
- * 1. 带有相关严重性级别的调试消息（info、warning、error 或 internal error/fatal）
- * 2. 测试通过/失败消息
- * 
- * 让所有示例使用此类进行日志记录而不是直接输出到 stdout/stderr 的优势在于
- * 控制示例输出的详细程度和格式的逻辑集中在一个位置
- * 
- * 未来，此类可以扩展以支持将测试结果转储到某种标准格式的文件中
- * （例如 JUnit XML），并提供额外的元数据（例如测试运行的持续时间）
- * 
- * TODO: 为了与现有示例向后兼容，此类直接继承自 nvinfer1::ILogger 接口
- * 这是有问题的，因为来自 TensorRT 库的消息和来自示例的消息之间没有清晰的分离
- * 
- * 未来（一旦所有示例都更新为使用 Logger::getTRTLogger() 访问 ILogger）
- * 我们可以重构该类以消除继承，而是将 nvinfer1::ILogger 实现作为 Logger 对象的成员
- */
+/// Model-specific sink used only during a scoped TensorRT call.
 class TRTLogger : public nvinfer1::ILogger
 {
 public:
@@ -293,7 +274,16 @@ public:
      */
     void log(Severity severity, const char *msg) noexcept override
     {
-        LogStreamConsumer(mReportableSeverity, severity) << "[" << mName << "] " << std::string(msg) << std::endl;
+        try
+        {
+            const auto threshold = getReportableSeverity();
+            if (severity <= threshold)
+                LogStreamConsumer(threshold, severity) << "[" << mName << "] " << msg << std::endl;
+        }
+        catch (...)
+        {
+            // Logging must not unwind through TensorRT.
+        }
     }
 
     /**
@@ -302,7 +292,7 @@ public:
      */
     void setReportableSeverity(Severity severity)
     {
-        mReportableSeverity = severity;
+        mReportableSeverity.store(severity, std::memory_order_relaxed);
     }
 
     /**
@@ -311,59 +301,12 @@ public:
      */
     Severity getReportableSeverity() const
     {
-        return mReportableSeverity;
+        return mReportableSeverity.load(std::memory_order_relaxed);
     }
 
 private:
-    /**
-     * @brief 根据严重性级别生成日志前缀。
-     * @param severity 严重性级别。
-     * @return 日志前缀字符串。
-     */
-    static const char *severityPrefix(Severity severity)
-    {
-        switch (severity)
-        {
-        case Severity::kINTERNAL_ERROR:
-            return "[F] ";
-        case Severity::kERROR:
-            return "[E] ";
-        case Severity::kWARNING:
-            return "[W] ";
-        case Severity::kINFO:
-            return "[I] ";
-        case Severity::kVERBOSE:
-            return "[V] ";
-        default:
-            assert(0);
-            return "";
-        }
-    }
-
-    /**
-     * @brief 从 argc 和 argv 生成命令行字符串。
-     * @param argc 参数数量。
-     * @param argv 参数数组。
-     * @return 命令行字符串。
-     */
-    static std::string genCmdlineString(int argc, const char *const *argv)
-    {
-        std::stringstream ss;
-        for (int i = 0; i < argc; i++)
-        {
-            if (i > 0)
-            {
-                ss << " ";
-            }
-            ss << argv[i];
-        }
-        return ss.str();
-    }
-
-    /// 可报告的最低严重性级别。
-    Severity    mReportableSeverity;
-    /// 日志来源名称。
-    std::string mName;
+    std::string           mName;
+    std::atomic<Severity> mReportableSeverity;
 };
 
 namespace {

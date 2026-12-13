@@ -66,9 +66,10 @@ public:
      * @brief RF-DETR 建图中所有 batch 相关 reshape 均使用 TensorRT 动态 batch 语义。
      * @return 始终返回 true。
      */
+    static constexpr bool dynamicBatch = true;
     bool supportsDynamicBatch() const noexcept override
     {
-        return true;
+        return dynamicBatch;
     }
 
     /**
@@ -82,9 +83,10 @@ public:
         return "rfdetr-v6";
     }
 
+    static constexpr ModelBuild buildPath = ModelBuild::Portable;
     bool supportsPortableGraph() const noexcept override
     {
-        return true;
+        return buildPath == ModelBuild::Portable;
     }
 
     void buildGraph(priv::GraphBuilder &, const WeightsMap &) override;

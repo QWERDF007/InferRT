@@ -1,5 +1,4 @@
 #include "BackendRuntime.hpp"
-#include "BackendUtils.hpp"
 
 #include <inferrt/core/Exception.hpp>
 #include <openvino/openvino.hpp>
@@ -305,6 +304,7 @@ private:
     {
         try
         {
+            validateGraphRuntime(config.runtime(), backend());
             if (config.precision() == ModelPrecision::FP8)
             {
                 throw irt::Exception(Status::ERROR_NOT_IMPLEMENTED, "OpenVINO backend does not support FP8 precision");

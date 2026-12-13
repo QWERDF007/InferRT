@@ -4,6 +4,7 @@
 #include "SAMDecoders.hpp"
 #include "SAMEncoders.hpp"
 
+#include <SAMStages.hpp>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/model/ModelFactory.h>
 
@@ -20,6 +21,18 @@ namespace irt::model {
 
 namespace {
 
+using internal::SAMStage;
+
+struct StageConfig final : IModelConfig
+{
+    explicit StageConfig(SAMStage value)
+        : stage(value)
+    {
+    }
+
+    SAMStage stage;
+};
+
 SAMGeometry resolveSAMGeometry(const SAMSpec &spec, const IModelConfig &config)
 {
     const auto &input_shapes = config.inputShapes();
@@ -27,11 +40,6 @@ SAMGeometry resolveSAMGeometry(const SAMSpec &spec, const IModelConfig &config)
     {
         throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "SAM expects %zu input tensors, got %zu",
                              kDefaultInputNames.size(), input_shapes.size());
-    }
-    if (config.inputTensorNames().size() != input_shapes.size())
-    {
-        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
-                             "SAM input tensor name count must match input shape count");
     }
     if (config.outputTensorNames().size() != kDefaultOutputNames.size() && !config.featureOnly())
     {
@@ -103,11 +111,11 @@ SAMGeometry resolveSAMGeometry(const SAMSpec &spec, const IModelConfig &config)
 std::vector<irt::Shape> defaultInputShapes(const SAMSpec &spec)
 {
     return {
-        irt::Shape{1, 3, spec.image_size, spec.image_size},
-        irt::Shape{1, spec.max_points, 2, 1},
-        irt::Shape{1, spec.max_points, 1, 1},
-        irt::Shape{1, 1, spec.mask_size, spec.mask_size},
-        irt::Shape{1, 1, 1, 1},
+        irt::Shape{1,               3, spec.image_size, spec.image_size},
+        irt::Shape{1, spec.max_points,               2,               1},
+        irt::Shape{1, spec.max_points,               1,               1},
+        irt::Shape{1,               1,  spec.mask_size,  spec.mask_size},
+        irt::Shape{1,               1,               1,               1},
     };
 }
 
@@ -204,12 +212,24 @@ SAMSpec makeSAM3Spec(const char *display_name)
 
 } // namespace
 
+std::unique_ptr<IModel> internal::buildSAMStage(const std::filesystem::path &weights, const std::string &model_name,
+                                                ModelRuntime runtime, ModelPrecision precision, SAMStage stage)
+{
+    auto config = std::make_unique<StageConfig>(stage);
+    config->setPrecision(precision);
+    config->setRuntime(runtime);
+    auto model = CreateModel(model_name, std::move(config));
+    if (!model || (stage == SAMStage::Encoder && model->modelConfig().outputTensorNames().front() != "image_embedding"))
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected a registered SAM model");
+    const auto path = weights.u8string();
+    model->build(std::string(path.begin(), path.end()));
+    return model;
+}
+
 SAMSegmentationModel::SAMSegmentationModel(SAMSpec spec)
     : spec_(std::move(spec))
 {
-    auto config = std::make_unique<IModelConfig>();
-    normalizeModelConfig(*config);
-    setModelConfig(std::move(config));
+    setModelConfig(std::make_unique<IModelConfig>());
 }
 
 std::string SAMSegmentationModel::name() const noexcept
@@ -219,6 +239,40 @@ std::string SAMSegmentationModel::name() const noexcept
 
 void SAMSegmentationModel::normalizeModelConfig(IModelConfig &config) const
 {
+    if (const auto *part = dynamic_cast<const StageConfig *>(&config))
+    {
+        if (spec_.family == SAMFamily::SAM3)
+            throw Exception(Status::ERROR_NOT_IMPLEMENTED, "SAM3 has no native split graph");
+        auto                     shapes = defaultInputShapes(spec_);
+        auto                     names  = toStringVector(kDefaultInputNames);
+        std::vector<std::string> features{"image_embedding"};
+        if (spec_.family == SAMFamily::SAM2)
+        {
+            features.push_back("high_res_s0");
+            features.push_back("high_res_s1");
+        }
+        if (part->stage == SAMStage::Encoder)
+        {
+            config.setInputTensorNames({names.front()});
+            config.setInputShapes({shapes.front()});
+            config.setOutputTensorNames(features);
+        }
+        else
+        {
+            names[0]  = features.front();
+            shapes[0] = Shape{1, kSamPromptDim, kSamEmbedGrid, kSamEmbedGrid};
+            if (spec_.family == SAMFamily::SAM2)
+            {
+                names.insert(names.end(), features.begin() + 1, features.end());
+                shapes.emplace_back(Shape{1, kSamPromptDim / 8, kSamEmbedGrid * 4, kSamEmbedGrid * 4});
+                shapes.emplace_back(Shape{1, kSamPromptDim / 4, kSamEmbedGrid * 2, kSamEmbedGrid * 2});
+            }
+            config.setInputTensorNames(std::move(names));
+            config.setInputShapes(std::move(shapes));
+            config.setOutputTensorNames({"low_res_masks", "iou_predictions"});
+        }
+        return;
+    }
     if (config.inputTensorNames() == std::vector<std::string>{"input"})
     {
         config.setInputTensorNames(toStringVector(kDefaultInputNames));
@@ -227,7 +281,7 @@ void SAMSegmentationModel::normalizeModelConfig(IModelConfig &config) const
     {
         config.setInputShapes(defaultInputShapes(spec_));
     }
-    if (config.outputTensorNames() == std::vector<std::string>{"output"})
+    if (!config.featureOnly() && config.outputTensorNames() == std::vector<std::string>{"output"})
     {
         config.setOutputTensorNames(toStringVector(kDefaultOutputNames));
     }
@@ -237,9 +291,20 @@ void SAMSegmentationModel::normalizeModelConfig(IModelConfig &config) const
     }
 }
 
+void SAMSegmentationModel::validateNativeConfig(const IModelConfig &config) const
+{
+    // 分段端口由 normalizeModelConfig 内部生成，不使用完整图的五输入契约。
+    if (!dynamic_cast<const StageConfig *>(&config))
+        (void)resolveSAMGeometry(spec_, config);
+}
+
 void SAMSegmentationModel::buildNetwork(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map)
 {
-    const auto geometry = resolveSAMGeometry(spec_, modelConfig());
+    const auto  *part = dynamic_cast<const StageConfig *>(&modelConfig());
+    IModelConfig full;
+    if (part)
+        normalizeModelConfig(full);
+    const auto geometry = resolveSAMGeometry(spec_, part ? full : modelConfig());
     if (spec_.family == SAMFamily::SAM3)
     {
         throw irt::Exception(Status::ERROR_NOT_IMPLEMENTED,
@@ -248,50 +313,54 @@ void SAMSegmentationModel::buildNetwork(nvinfer1::INetworkDefinition *network, c
                              spec_.display_name);
     }
 
-    NamedTensorMap        named_tensors;
-    nvinfer1::ITensor    *image_embedding = nullptr;
-    nvinfer1::ITensor    *high_res_s0     = nullptr;
-    nvinfer1::ITensor    *high_res_s1     = nullptr;
-    SAMMaskDecoderOptions decoder_options{};
-    if (spec_.family == SAMFamily::SAM)
+    NamedTensorMap     named_tensors;
+    nvinfer1::ITensor *image_embedding = nullptr;
+    nvinfer1::ITensor *high_res_s0     = nullptr;
+    nvinfer1::ITensor *high_res_s1     = nullptr;
+    const bool         hiera           = spec_.family == SAMFamily::SAM2;
+    if (part && part->stage == SAMStage::Decoder)
     {
-        SAMViTSpec vit_spec{spec_.encoder_embed_dim, spec_.encoder_depth, spec_.encoder_num_heads,
-                            spec_.global_attn_indexes};
-        image_embedding = addSAMImageEncoder(*this, network, weights_map, geometry, vit_spec, named_tensors);
-        decoder_options = {
-            {"prompt_encoder", "mask_decoder"},
-            kSamEmbedGrid,
-            false,
-            false,
-            false
-        };
-    }
-    else if (spec_.family == SAMFamily::EdgeSAM)
-    {
-        image_embedding = addEdgeSAMImageEncoder(*this, network, weights_map, geometry, named_tensors);
-        decoder_options = {
-            {"prompt_encoder", "mask_decoder"},
-            kSamEmbedGrid,
-            false,
-            false,
-            false
-        };
+        image_embedding = addInputTensor(network, nvinfer1::DataType::kFLOAT, 0);
+        if (hiera)
+        {
+            high_res_s0 = addInputTensor(network, nvinfer1::DataType::kFLOAT, 5);
+            high_res_s1 = addInputTensor(network, nvinfer1::DataType::kFLOAT, 6);
+        }
     }
     else
     {
-        SAM2HieraSpec hiera_spec{
-            spec_.encoder_embed_dim,   spec_.encoder_num_heads, spec_.hiera_stages,   spec_.hiera_window_spec,
-            spec_.global_attn_indexes, spec_.backbone_channels, spec_.pos_embed_size, spec_.q_pool};
-        image_embedding = addSAM2ImageEncoder(*this, network, weights_map, geometry, hiera_spec, high_res_s0,
-                                              high_res_s1, named_tensors);
-        decoder_options = {
-            {"sam_prompt_encoder", "sam_mask_decoder"},
-            kSamEmbedGrid,
-            true,
-            true,
-            true
-        };
+        if (spec_.family == SAMFamily::SAM)
+        {
+            SAMViTSpec vit_spec{spec_.encoder_embed_dim, spec_.encoder_depth, spec_.encoder_num_heads,
+                                spec_.global_attn_indexes};
+            image_embedding = addSAMImageEncoder(*this, network, weights_map, geometry, vit_spec, named_tensors);
+        }
+        else if (spec_.family == SAMFamily::EdgeSAM)
+            image_embedding = addEdgeSAMImageEncoder(*this, network, weights_map, geometry, named_tensors);
+        else
+        {
+            SAM2HieraSpec hiera_spec{
+                spec_.encoder_embed_dim,   spec_.encoder_num_heads, spec_.hiera_stages,   spec_.hiera_window_spec,
+                spec_.global_attn_indexes, spec_.backbone_channels, spec_.pos_embed_size, spec_.q_pool};
+            image_embedding = addSAM2ImageEncoder(*this, network, weights_map, geometry, hiera_spec, high_res_s0,
+                                                  high_res_s1, named_tensors);
+        }
+        if (part)
+        {
+            std::vector<nvinfer1::ITensor *> features{image_embedding};
+            if (hiera)
+                features.insert(features.end(), {high_res_s0, high_res_s1});
+            markOutputTensors(network, features);
+            return;
+        }
     }
+    const SAMMaskDecoderOptions decoder_options{
+        {hiera ? "sam_prompt_encoder" : "prompt_encoder", hiera ? "sam_mask_decoder" : "mask_decoder"},
+        kSamEmbedGrid,
+        hiera,
+        hiera,
+        hiera
+    };
 
     auto *sparse_prompt = addPointPromptEmbedding(*this, network, weights_map, geometry,
                                                   decoder_options.prefixes.prompt, named_tensors);
@@ -305,6 +374,11 @@ void SAMSegmentationModel::buildNetwork(nvinfer1::INetworkDefinition *network, c
     addSAMMaskDecoder(network, weights_map, *image_embedding, *image_pe, *sparse_prompt, *dense_prompt, decoder_options,
                       high_res_s0, high_res_s1, masks, iou_predictions, named_tensors);
 
+    if (part)
+    {
+        markOutputTensors(network, {masks, iou_predictions});
+        return;
+    }
     if (isBuildingFeatureEngine())
     {
         markFeatureOutputTensors(network, named_tensors);

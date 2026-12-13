@@ -255,8 +255,8 @@ InputGeometry resolveInputGeometry(const VisionTransformerSpec &spec, const IMod
 
     geometry.grid_h      = geometry.height / spec.patch_size;
     geometry.grid_w      = geometry.width / spec.patch_size;
-    geometry.num_patches = geometry.grid_h * geometry.grid_w;
-    geometry.num_tokens  = geometry.num_patches + 1;
+    geometry.num_tokens  = checkedSizeToInt(static_cast<size_t>(geometry.grid_h) * geometry.grid_w + 1, "ViT token count");
+    geometry.num_patches = geometry.num_tokens - 1;
     return geometry;
 }
 
@@ -326,6 +326,15 @@ void VisionTransformer::normalizeModelConfig(IModelConfig &config) const
 
     // 当调用方没有显式设置输入尺寸时，使用变体名携带的默认分辨率，避免 pos_embed 数量不匹配。
     config.setInputShape(irt::Shape{1, 3, spec_.image_size, spec_.image_size});
+}
+
+void VisionTransformer::validateNativeConfig(const IModelConfig &config) const
+{
+    if (config.inputShapes().size() != 1)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "ViT expects exactly one input tensor");
+    if (!config.featureOnly() && config.outputTensorNames().size() != 1)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "ViT expects exactly 1 output tensor");
+    (void)resolveInputGeometry(spec_, config);
 }
 
 void VisionTransformer::buildNetwork(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map)

@@ -10,6 +10,8 @@ namespace irt::model {
 class ResNet : public priv::IModelImpl
 {
 public:
+    static std::vector<std::string> commonFeatures() { return {"layer1", "layer2", "layer3", "layer4", "avgpool"}; }
+
     /**
      * @brief 构造 ResNet 基类实现。
      */
@@ -34,9 +36,10 @@ public:
      * @brief ResNet 主干仅在 batch 维动态，空间尺寸仍由配置固定。
      * @return 始终返回 true。
      */
+    static constexpr bool dynamicBatch = true;
     bool supportsDynamicBatch() const noexcept override
     {
-        return true;
+        return dynamicBatch;
     }
 };
 

@@ -161,9 +161,9 @@ TEST(SAMModelConfigTest, PreservesFeatureOnlyConfig)
 }
 
 /**
- * @brief SAM 构建期应拒绝不符合官方固定输入尺寸的图像。
+ * @brief SAM 配置时应拒绝不符合官方固定输入尺寸的图像。
  */
-TEST(SAMModelBuildTest, BuildRejectsInvalidImageSize)
+TEST(SAMModelConfigTest, RejectsInvalidImageSize)
 {
     auto model = irt::model::CreateModel("sam_vit_b");
     ASSERT_NE(model, nullptr);
@@ -172,16 +172,13 @@ TEST(SAMModelBuildTest, BuildRejectsInvalidImageSize)
     config->setInputTensorNames({"image", "point_coords", "point_labels", "mask_input", "has_mask_input"});
     config->setInputShapes(makeSAMInputShapes(640));
     config->setOutputTensorNames({"masks", "iou_predictions", "low_res_masks"});
-    model->setModelConfig(std::move(config));
-
-    const TempWeightsFile weights("inferrt_sam_test_");
-    ExpectIrtExceptionCode([&] { model->build(weights.path().string()); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    test::model::ExpectRejectedConfig(*model, std::move(config));
 }
 
 /**
- * @brief SAM 构建期应拒绝缺失 prompt 输入的配置，避免运行时绑定顺序不明确。
+ * @brief SAM 配置时应拒绝缺失 prompt 输入的配置，避免运行时绑定顺序不明确。
  */
-TEST(SAMModelBuildTest, BuildRejectsMissingPromptInputs)
+TEST(SAMModelConfigTest, RejectsMissingPromptInputs)
 {
     auto model = irt::model::CreateModel("sam2_hiera_tiny");
     ASSERT_NE(model, nullptr);
@@ -190,16 +187,13 @@ TEST(SAMModelBuildTest, BuildRejectsMissingPromptInputs)
     config->setInputTensorNames({"image"});
     config->setInputShape(irt::Shape{1, 3, 1024, 1024});
     config->setOutputTensorNames({"masks", "iou_predictions", "low_res_masks"});
-    model->setModelConfig(std::move(config));
-
-    const TempWeightsFile weights("inferrt_sam2_test_");
-    ExpectIrtExceptionCode([&] { model->build(weights.path().string()); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    test::model::ExpectRejectedConfig(*model, std::move(config));
 }
 
 /**
  * @brief SAM point 坐标输入必须保持官方 ``1x16x2x1`` 契约，防止 prompt 绑定顺序或布局错误。
  */
-TEST(SAMModelBuildTest, BuildRejectsInvalidPointCoordinateShape)
+TEST(SAMModelConfigTest, RejectsInvalidPointCoordinateShape)
 {
     auto model = irt::model::CreateModel("sam_vit_b");
     ASSERT_NE(model, nullptr);
@@ -211,10 +205,7 @@ TEST(SAMModelBuildTest, BuildRejectsInvalidPointCoordinateShape)
     config->setInputTensorNames({"image", "point_coords", "point_labels", "mask_input", "has_mask_input"});
     config->setInputShapes(shapes);
     config->setOutputTensorNames({"masks", "iou_predictions", "low_res_masks"});
-    model->setModelConfig(std::move(config));
-
-    const TempWeightsFile weights("inferrt_sam_point_shape_");
-    ExpectIrtExceptionCode([&] { model->build(weights.path().string()); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    test::model::ExpectRejectedConfig(*model, std::move(config));
 }
 
 /**
@@ -239,7 +230,7 @@ TEST(SAMModelBuildTest, DynamicBatchConfigIsAccepted)
 /**
  * @brief SAM 动态 batch 要求 prompt、mask 输入与 image 输入保持相同 batch。
  */
-TEST(SAMModelBuildTest, DynamicBatchRejectsMismatchedPromptBatch)
+TEST(SAMModelConfigTest, DynamicBatchRejectsMismatchedPromptBatch)
 {
     auto model = irt::model::CreateModel("sam_vit_b");
     ASSERT_NE(model, nullptr);
@@ -252,16 +243,13 @@ TEST(SAMModelBuildTest, DynamicBatchRejectsMismatchedPromptBatch)
     config->setInputShapes(shapes);
     config->setOutputTensorNames({"masks", "iou_predictions", "low_res_masks"});
     config->setDynamicBatchRange(1, 2, 4);
-    model->setModelConfig(std::move(config));
-
-    const TempWeightsFile weights("inferrt_sam_mismatched_dynamic_batch_");
-    ExpectIrtExceptionCode([&] { model->build(weights.path().string()); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    test::model::ExpectRejectedConfig(*model, std::move(config));
 }
 
 /**
  * @brief 非 feature-only 的 SAM 分割路径固定输出 mask、IoU 与 low-res mask 三个张量。
  */
-TEST(SAMModelBuildTest, BuildRejectsWrongOutputTensorCount)
+TEST(SAMModelConfigTest, RejectsWrongOutputTensorCount)
 {
     auto model = irt::model::CreateModel("sam2_1_hiera_tiny");
     ASSERT_NE(model, nullptr);
@@ -270,10 +258,7 @@ TEST(SAMModelBuildTest, BuildRejectsWrongOutputTensorCount)
     config->setInputTensorNames({"image", "point_coords", "point_labels", "mask_input", "has_mask_input"});
     config->setInputShapes(makeSAMInputShapes(1024));
     config->setOutputTensorNames({"masks", "iou_predictions"});
-    model->setModelConfig(std::move(config));
-
-    const TempWeightsFile weights("inferrt_sam_outputs_");
-    ExpectIrtExceptionCode([&] { model->build(weights.path().string()); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    test::model::ExpectRejectedConfig(*model, std::move(config));
 }
 
 /**

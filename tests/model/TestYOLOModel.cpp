@@ -6,9 +6,6 @@
 #include <string>
 #include <vector>
 
-using test::model::ExpectIrtExceptionCode;
-using test::model::TempWeightsFile;
-
 namespace {
 
 /**
@@ -166,41 +163,35 @@ TEST(YOLOModelConfigTest, PreservesExplicitSegmentationConfig)
 }
 
 /**
- * @brief YOLO 构建期应拒绝不能被 32 整除的输入尺寸。
+ * @brief YOLO 配置时应拒绝不能被 32 整除的输入尺寸。
  */
-TEST(YOLOModelBuildTest, BuildRejectsInputShapeNotDivisibleByStride)
+TEST(YOLOModelConfigTest, RejectsInputShapeNotDivisibleByStride)
 {
     auto model = irt::model::CreateModel("yolov5n");
     ASSERT_NE(model, nullptr);
 
     auto config = std::make_unique<irt::model::IModelConfig>();
     config->setInputShape(irt::Shape{1, 3, 641, 640});
-    model->setModelConfig(std::move(config));
-
-    const TempWeightsFile weights("inferrt_yolov5_test_");
-    ExpectIrtExceptionCode([&] { model->build(weights.path().string()); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    test::model::ExpectRejectedConfig(*model, std::move(config));
 }
 
 /**
- * @brief YOLO 构建期应拒绝非 RGB 输入通道，避免卷积权重形状错误。
+ * @brief YOLO 配置时应拒绝非 RGB 输入通道，避免卷积权重形状错误。
  */
-TEST(YOLOModelBuildTest, BuildRejectsInvalidChannelCount)
+TEST(YOLOModelConfigTest, RejectsInvalidChannelCount)
 {
     auto model = irt::model::CreateModel("yolov8n");
     ASSERT_NE(model, nullptr);
 
     auto config = std::make_unique<irt::model::IModelConfig>();
     config->setInputShape(irt::Shape{1, 1, 640, 640});
-    model->setModelConfig(std::move(config));
-
-    const TempWeightsFile weights("inferrt_yolov8_test_");
-    ExpectIrtExceptionCode([&] { model->build(weights.path().string()); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    test::model::ExpectRejectedConfig(*model, std::move(config));
 }
 
 /**
  * @brief YOLO 检测模型只支持单输入，避免多输入配置进入 TensorRT 构图后才暴露错误。
  */
-TEST(YOLOModelBuildTest, BuildRejectsMultipleInputShapes)
+TEST(YOLOModelConfigTest, RejectsMultipleInputShapes)
 {
     auto model = irt::model::CreateModel("yolov8n");
     ASSERT_NE(model, nullptr);
@@ -212,16 +203,13 @@ TEST(YOLOModelBuildTest, BuildRejectsMultipleInputShapes)
     });
     config->setInputTensorNames({"images", "auxiliary"});
     config->setOutputTensorNames({"output0", "output1", "output2"});
-    model->setModelConfig(std::move(config));
-
-    const TempWeightsFile weights("inferrt_yolov8_multi_input_");
-    ExpectIrtExceptionCode([&] { model->build(weights.path().string()); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    test::model::ExpectRejectedConfig(*model, std::move(config));
 }
 
 /**
- * @brief YOLO 检测头固定导出 3 个尺度输出，输出名数量错误时应在构建前期拒绝。
+ * @brief YOLO 检测头固定导出 3 个尺度输出，输出名数量错误时应在配置时拒绝。
  */
-TEST(YOLOModelBuildTest, BuildRejectsWrongOutputTensorCount)
+TEST(YOLOModelConfigTest, RejectsWrongOutputTensorCount)
 {
     auto model = irt::model::CreateModel("yolov5n");
     ASSERT_NE(model, nullptr);
@@ -229,16 +217,13 @@ TEST(YOLOModelBuildTest, BuildRejectsWrongOutputTensorCount)
     auto config = std::make_unique<irt::model::IModelConfig>();
     config->setInputShape(irt::Shape{1, 3, 640, 640});
     config->setOutputTensorNames({"output0", "output1"});
-    model->setModelConfig(std::move(config));
-
-    const TempWeightsFile weights("inferrt_yolov5_outputs_");
-    ExpectIrtExceptionCode([&] { model->build(weights.path().string()); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    test::model::ExpectRejectedConfig(*model, std::move(config));
 }
 
 /**
  * @brief YOLOv8-Seg 固定导出 3 个检测分支和 1 个 proto，输出名数量错误时应拒绝构建。
  */
-TEST(YOLOModelBuildTest, BuildRejectsWrongSegmentationOutputTensorCount)
+TEST(YOLOModelConfigTest, RejectsWrongSegmentationOutputTensorCount)
 {
     auto model = irt::model::CreateModel("yolov8n_seg");
     ASSERT_NE(model, nullptr);
@@ -246,8 +231,5 @@ TEST(YOLOModelBuildTest, BuildRejectsWrongSegmentationOutputTensorCount)
     auto config = std::make_unique<irt::model::IModelConfig>();
     config->setInputShape(irt::Shape{1, 3, 640, 640});
     config->setOutputTensorNames({"output0", "output1", "output2"});
-    model->setModelConfig(std::move(config));
-
-    const TempWeightsFile weights("inferrt_yolov8_seg_outputs_");
-    ExpectIrtExceptionCode([&] { model->build(weights.path().string()); }, irt::Status::ERROR_INVALID_ARGUMENT);
+    test::model::ExpectRejectedConfig(*model, std::move(config));
 }

@@ -13,6 +13,8 @@ namespace irt::model {
 class GoogLeNet : public priv::IModelImpl
 {
 public:
+    static std::vector<std::string> commonFeatures() { return {"pool2", "pool3", "pool4", "avgpool"}; }
+
     /**
      * @brief 返回模型注册 key。
      * @return 小写模型名称 `googlenet`。
@@ -48,9 +50,10 @@ public:
      * @brief GoogLeNet 主干支持仅 batch 维动态的 TensorRT profile。
      * @return 始终返回 true。
      */
+    static constexpr bool dynamicBatch = true;
     bool supportsDynamicBatch() const noexcept override
     {
-        return true;
+        return dynamicBatch;
     }
 
     /**

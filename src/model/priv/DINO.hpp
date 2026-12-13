@@ -55,6 +55,8 @@ struct DINOTransformerSpec
 class DINOTransformer : public priv::IModelImpl
 {
 public:
+    static std::vector<std::string> commonFeatures(const DINOTransformerSpec &spec);
+
     /**
      * @brief 构造 DINO Transformer 主干。
      * @param spec 结构参数。
@@ -77,9 +79,10 @@ public:
      * @brief DINO 手写 TensorRT 网络的第 0 维使用动态 shape 构建。
      * @return 始终支持 TensorRT 动态 batch。
      */
+    static constexpr bool dynamicBatch = true;
     bool supportsDynamicBatch() const noexcept override
     {
-        return true;
+        return dynamicBatch;
     }
 
     /**
@@ -87,9 +90,10 @@ public:
      * @param network TensorRT 网络定义。
      * @param weights_map 从 `.wts` 读取的权重表。
      */
+    static constexpr ModelBuild buildPath = ModelBuild::Portable;
     bool supportsPortableGraph() const noexcept override
     {
-        return true;
+        return buildPath == ModelBuild::Portable;
     }
 
     void buildGraph(priv::GraphBuilder &graph, const WeightsMap &weights_map) override;

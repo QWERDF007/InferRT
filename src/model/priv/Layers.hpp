@@ -305,6 +305,26 @@ inline nvinfer1::ITensor *addLayerNorm(nvinfer1::INetworkDefinition *network, co
 // 线性层
 // ============================================================================
 
+/** Fully connected layer on [batch, channels], with PyTorch [out, in] weights. */
+inline nvinfer1::ITensor *addLinear2D(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map,
+                                      nvinfer1::ITensor &input, const std::string &prefix, int in_features,
+                                      int out_features)
+{
+    using namespace nvinfer1;
+    const auto count = checkedWeightProduct({out_features, in_features}, "Linear weight");
+    const auto &weight = requireWeight(weights_map, prefix + ".weight", "Linear", count);
+    const auto &bias = requireWeight(weights_map, prefix + ".bias", "Linear", out_features);
+    auto *w = network->addConstant(DimsHW{out_features, in_features}, weight);
+    auto *b = network->addConstant(DimsHW{1, out_features}, bias);
+    if (!w || !b)
+        throw irt::Exception(Status::ERROR_INTERNAL, "Failed to add linear weights: %s", prefix.c_str());
+    auto *mm = network->addMatrixMultiply(input, MatrixOperation::kNONE, *w->getOutput(0), MatrixOperation::kTRANSPOSE);
+    auto *sum = mm ? network->addElementWise(*mm->getOutput(0), *b->getOutput(0), ElementWiseOperation::kSUM) : nullptr;
+    if (!sum)
+        throw irt::Exception(Status::ERROR_INTERNAL, "Failed to add linear layer: %s", prefix.c_str());
+    return sum->getOutput(0);
+}
+
 /**
  * @brief 添加面向 [N, L, C] token 张量的线性层。
  */

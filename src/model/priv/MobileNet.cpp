@@ -63,15 +63,8 @@ nvinfer1::ITensor *addActivation(nvinfer1::INetworkDefinition *network, nvinfer1
     if (act == Act::Relu6)
     {
         auto *relu  = network->addActivation(input, ActivationType::kRELU);
-        auto *shift = reinterpret_cast<float *>(malloc(sizeof(float)));
-        auto *scale = reinterpret_cast<float *>(malloc(sizeof(float)));
-        auto *power = reinterpret_cast<float *>(malloc(sizeof(float)));
-        *shift      = -6.0f;
-        *scale      = 1.0f;
-        *power      = 1.0f;
-
-        auto *minus6 = network->addScale(input, ScaleMode::kUNIFORM, {DataType::kFLOAT, shift, 1},
-                                         {DataType::kFLOAT, scale, 1}, {DataType::kFLOAT, power, 1});
+        const auto one = ownedScalarWeight(1.0F);
+        auto *minus6 = network->addScale(input, ScaleMode::kUNIFORM, ownedScalarWeight(-6.0F), one, one);
         auto *relu6  = network->addActivation(*minus6->getOutput(0), ActivationType::kRELU);
         return network->addElementWise(*relu->getOutput(0), *relu6->getOutput(0), ElementWiseOperation::kSUB)
             ->getOutput(0);
@@ -94,19 +87,6 @@ nvinfer1::ITensor *addConvBnAct(nvinfer1::INetworkDefinition *network, const Wei
 
     auto *bn = addBatchNorm2d(network, weights_map, *conv->getOutput(0), prefix + "1", eps);
     return addActivation(network, *bn->getOutput(0), spec.act);
-}
-
-nvinfer1::ITensor *addLinear(nvinfer1::INetworkDefinition *network, nvinfer1::ITensor &input,
-                             const WeightsMap &weights_map, const std::string &prefix, int out_features,
-                             int in_features)
-{
-    using namespace nvinfer1;
-
-    auto *weight
-        = network->addConstant(DimsHW{out_features, in_features}, weights_map.at(prefix + ".weight"))->getOutput(0);
-    auto *bias = network->addConstant(DimsHW{1, out_features}, weights_map.at(prefix + ".bias"))->getOutput(0);
-    auto *mm   = network->addMatrixMultiply(input, MatrixOperation::kNONE, *weight, MatrixOperation::kTRANSPOSE);
-    return network->addElementWise(*mm->getOutput(0), *bias, ElementWiseOperation::kSUM)->getOutput(0);
 }
 
 nvinfer1::ITensor *addAvgFlatten(nvinfer1::INetworkDefinition *network, nvinfer1::ITensor &input)
@@ -251,7 +231,7 @@ void buildMobileNetV2(const priv::IModelImpl &impl, nvinfer1::INetworkDefinition
     {
         return;
     }
-    x = addLinear(network, *flatten, weights_map, "classifier.1", impl.modelConfig().numClasses(), 1280);
+    x = addLinear2D(network, weights_map, *flatten, "classifier.1", 1280, impl.modelConfig().numClasses());
     named_tensors["logits"] = x;
     if (feature_only)
     {
@@ -302,15 +282,14 @@ void buildMobileNetV3(const priv::IModelImpl &impl, nvinfer1::INetworkDefinition
     {
         return;
     }
-    x                             = addActivation(network,
-                                                  *addLinear(network, *flatten, weights_map, "classifier.0", last_channel, last_conv_channels),
-                                                  Act::HSwish);
+    auto *hidden = addLinear2D(network, weights_map, *flatten, "classifier.0", last_conv_channels, last_channel);
+    x = addActivation(network, *hidden, Act::HSwish);
     named_tensors["classifier.0"] = x;
     if (feature_only && impl.tryMarkFeatureOutputTensors(network, named_tensors))
     {
         return;
     }
-    x = addLinear(network, *x, weights_map, "classifier.3", impl.modelConfig().numClasses(), last_channel);
+    x = addLinear2D(network, weights_map, *x, "classifier.3", last_channel, impl.modelConfig().numClasses());
     named_tensors["logits"] = x;
     if (feature_only)
     {

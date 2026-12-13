@@ -53,6 +53,8 @@ struct SAMSpec
 class SAMSegmentationModel : public priv::IModelImpl
 {
 public:
+    static constexpr bool dynamicBatch = true;
+
     /**
      * @brief 构造 SAM 系列模型。
      * @param spec 模型结构参数。
@@ -95,6 +97,7 @@ public:
      * @param config 待规整配置。
      */
     void normalizeModelConfig(IModelConfig &config) const override;
+    void validateNativeConfig(const IModelConfig &config) const override;
 
 protected:
     SAMSpec spec_; ///< 当前 SAM 变体参数。
@@ -106,6 +109,7 @@ protected:
 class SAM : public SAMSegmentationModel
 {
 public:
+    static constexpr const char *canonicalKey() { return "sam_vit_h"; }
     SAM();
 
     static const char *key() noexcept
@@ -176,6 +180,7 @@ public:
 class SAM2 : public SAMSegmentationModel
 {
 public:
+    static constexpr const char *canonicalKey() { return "sam2_hiera_large"; }
     SAM2();
 
     static const char *key() noexcept
@@ -302,6 +307,8 @@ public:
 class SAM3 : public SAMSegmentationModel
 {
 public:
+    static constexpr ModelBuild buildPath = ModelBuild::Unavailable;
+    static constexpr const char *canonicalKey() { return "sam3_image"; }
     SAM3();
 
     static const char *key() noexcept
@@ -316,6 +323,7 @@ public:
 class SAM3Image : public SAMSegmentationModel
 {
 public:
+    static constexpr ModelBuild buildPath = ModelBuild::Unavailable;
     SAM3Image();
 
     static const char *key() noexcept

@@ -1,8 +1,7 @@
 #include "BackendRuntime.hpp"
-#include "BackendUtils.hpp"
 
 #include <inferrt/core/Exception.hpp>
-#include <inferrt/model/Utils.hpp>
+#define ORT_API_MANUAL_INIT
 #include <onnxruntime_cxx_api.h>
 
 #include <filesystem>
@@ -284,6 +283,7 @@ private:
     {
         try
         {
+            validateGraphRuntime(config.runtime(), backend());
             auto new_env = std::make_shared<Ort::Env>(ORT_LOGGING_LEVEL_WARNING, model_name.c_str());
             auto options     = MakeSessionOptions(config.runtime().isGpu(), config.runtime().deviceId());
             auto new_session = load(*new_env, options);
@@ -494,6 +494,18 @@ private:
 
 std::unique_ptr<irt::model::IBackendRuntime> CreateONNXRuntimeBackend()
 {
+    // A system DLL can precede the SDK on PATH. Never let the C++ wrapper dereference a null API table.
+    static const bool initialized = [] {
+        const auto *base = OrtGetApiBase();
+        const auto *api  = base->GetApi(ORT_API_VERSION);
+        if (!api)
+            throw irt::Exception(Status::INVALID_OPERATION,
+                                 "Loaded ONNX Runtime %s does not support API %d. Deploy the matching runtime beside the executable.",
+                                 base->GetVersionString(), ORT_API_VERSION);
+        Ort::InitApi(api);
+        return true;
+    }();
+    (void)initialized;
     return std::make_unique<ONNXRuntimeBackend>();
 }
 

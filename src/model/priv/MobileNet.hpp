@@ -10,6 +10,8 @@ namespace irt::model {
 class MobileNet : public priv::IModelImpl
 {
 public:
+    static std::vector<std::string> commonFeatures() { return {"features.5", "features.11", "features.16"}; }
+
     /**
      * @brief 构造 MobileNet 基类实现。
      */
@@ -34,9 +36,10 @@ public:
      * @brief MobileNet 主干支持仅 batch 维动态的 TensorRT profile。
      * @return 始终返回 true。
      */
+    static constexpr bool dynamicBatch = true;
     bool supportsDynamicBatch() const noexcept override
     {
-        return true;
+        return dynamicBatch;
     }
 };
 
@@ -110,6 +113,8 @@ public:
 class MobileNetV3Small : public MobileNet
 {
 public:
+    static std::vector<std::string> commonFeatures() { return {"features.5", "features.11", "features.12"}; }
+
     /**
      * @brief 返回模型注册 key。
      * @return 小写模型名称 `mobilenet_v3_small`。

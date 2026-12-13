@@ -7,6 +7,7 @@
 #include <inferrt/model/BackendRuntime.hpp>
 #include <inferrt/model/IModel.hpp>
 #include <inferrt/model/IModelConfig.hpp>
+#include <inferrt/model/ModelFactory.hpp>
 
 #include <cstdint>
 #include <filesystem>
@@ -72,6 +73,9 @@ namespace irt::model::priv {
 class IModelImpl : public IModel::Implementation
 {
 public:
+    static constexpr ModelBuild buildPath = ModelBuild::TensorRT;
+    static constexpr bool dynamicBatch = false;
+
     using BackendRuntimeFactory = std::unique_ptr<irt::model::IBackendRuntime> (*)(ModelRuntime::Backend);
 
     /// 构建期网络名称到 TensorRT 张量指针的映射表。
@@ -396,6 +400,10 @@ public:
     void saveRuntimeToFile(const std::string &engine_file) const;
 
     bool usesTensorRTBackend() const noexcept;
+    virtual bool usesExternalGraph() const noexcept { return false; }
+
+    // 输入形状和端口已通过通用校验。只读取候选配置，提交前 modelConfig() 仍指向旧实例。
+    virtual void validateNativeConfig(const IModelConfig &) const {}
 
     /**
      * @brief 解析本次 enqueue 应使用的 CUDA stream。
@@ -409,7 +417,7 @@ public:
 protected:
     /**
      * @brief 允许派生模型规整外部传入的配置。
-     * @param config 已经设置到模型上的配置对象。
+     * @param config 尚未提交的候选配置。
      *
      * 该 hook 用于补齐模型族的专属默认值，例如不同输入分辨率的 ViT 变体。
      * 默认实现不修改配置，普通模型无需关心。

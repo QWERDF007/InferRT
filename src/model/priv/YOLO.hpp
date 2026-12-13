@@ -28,8 +28,7 @@ struct YOLOv8Spec
 /**
  * @brief YOLO 检测模型公共基类。
  *
- * 该类统一处理检测模型默认配置：COCO 80 类、1x3x640x640 输入以及 3 个检测输出。
- * 具体 YOLOv5/YOLOv8 派生类只需要实现对应的 TensorRT 网络结构。
+ * 共用输入约束和 COCO 默认值，按预测头选择常规输出或校验特征导出。
  */
 class YOLOModelBase : public priv::IModelImpl
 {
@@ -42,28 +41,24 @@ public:
      */
     std::string engineCacheVersion() const noexcept override
     {
-        return "yolo-v2";
+        // 旧的 v5 特征请求可能缓存了三个检测头，不能作为中间特征复用。
+        return head() == Head::DetectV5 && modelConfig().featureOnly() ? "yolo-v3" : "yolo-v2";
     }
 
     /**
      * @brief YOLO 网络仅将 batch 维作为动态维，空间尺寸仍由配置固定。
      */
+    static constexpr bool dynamicBatch = true;
     bool supportsDynamicBatch() const noexcept override
     {
-        return true;
+        return dynamicBatch;
     }
 
 protected:
-    /**
-     * @brief 将默认 ImageNet 分类配置规整为 YOLO 检测配置。
-     * @param config 待规整的模型配置。
-     */
+    enum class Head { DetectV5, DetectV8, SegmentV8 };
+    virtual Head head() const noexcept = 0;
     void normalizeModelConfig(IModelConfig &config) const override;
-
-    /**
-     * @brief 校验 YOLO 检测网络支持的输入/输出配置。
-     */
-    void validateDetectionConfig(bool allow_feature_only = false) const;
+    void validateNativeConfig(const IModelConfig &config) const override;
 };
 
 /**
@@ -72,6 +67,8 @@ protected:
 class YOLOv5Detector : public YOLOModelBase
 {
 public:
+    static std::vector<std::string> commonFeatures();
+
     /**
      * @brief 构造 YOLOv5 检测模型。
      * @param spec 结构缩放参数。
@@ -89,6 +86,7 @@ public:
     void buildNetwork(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map) override;
 
 protected:
+    Head head() const noexcept override { return Head::DetectV5; }
     const YOLOv5Spec &spec() const noexcept
     {
         return spec_;
@@ -104,6 +102,8 @@ private:
 class YOLOv8Detector : public YOLOModelBase
 {
 public:
+    static std::vector<std::string> commonFeatures();
+
     /**
      * @brief 构造 YOLOv8 检测模型。
      * @param spec 结构缩放参数。
@@ -121,6 +121,7 @@ public:
     void buildNetwork(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map) override;
 
 protected:
+    Head head() const noexcept override { return Head::DetectV8; }
     const YOLOv8Spec &spec() const noexcept
     {
         return spec_;
@@ -148,12 +149,13 @@ public:
     void buildNetwork(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map) override;
 
 protected:
-    void normalizeModelConfig(IModelConfig &config) const override;
+    Head head() const noexcept override { return Head::SegmentV8; }
 };
 
 class YOLOv5 : public YOLOv5Detector
 {
 public:
+    static constexpr const char *canonicalKey() { return "yolov5s"; }
     YOLOv5()
         : YOLOv5Detector({"YOLOv5s", 0.33F, 0.50F})
     {
@@ -238,6 +240,7 @@ public:
 class YOLOv8 : public YOLOv8Detector
 {
 public:
+    static constexpr const char *canonicalKey() { return "yolov8n"; }
     YOLOv8()
         : YOLOv8Detector({"YOLOv8n", 0.33F, 0.25F, 1024})
     {
@@ -322,6 +325,7 @@ public:
 class YOLOv8Seg : public YOLOv8Segmenter
 {
 public:
+    static constexpr const char *canonicalKey() { return "yolov8n_seg"; }
     YOLOv8Seg()
         : YOLOv8Segmenter({"YOLOv8nSeg", 0.33F, 0.25F, 1024})
     {
@@ -407,6 +411,7 @@ public:
     class CLASS_NAME : public BASE_CLASS                              \
     {                                                                 \
     public:                                                           \
+        using AliasOf = BASE_CLASS;                                   \
         static const char *key() noexcept                             \
         {                                                             \
             return KEY_LITERAL;                                       \

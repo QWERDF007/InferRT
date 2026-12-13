@@ -105,4 +105,9 @@ protected:
 /** Create the runtime adapter for a backend selected by the model runtime. */
 INFERRT_MODEL_API std::unique_ptr<IBackendRuntime> CreateBackendRuntime(ModelRuntime::Backend backend);
 
+/** Open an external graph with its declared ports using ONNX Runtime or OpenVINO.
+ *  The returned model owns the loaded program. Use one session per concurrent caller.
+ */
+INFERRT_MODEL_API std::unique_ptr<IBackendRuntime> loadGraph(const std::string &file, ModelRuntime runtime);
+
 } // namespace irt::model

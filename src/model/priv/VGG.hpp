@@ -10,6 +10,11 @@ namespace irt::model {
 class VGG : public priv::IModelImpl
 {
 public:
+    static std::vector<std::string> commonFeatures()
+    {
+        return {"block1", "block2", "block3", "block4", "block5", "avgpool", "fc1", "fc2"};
+    }
+
     /**
      * @brief 构造 VGG 基类实现。
      */

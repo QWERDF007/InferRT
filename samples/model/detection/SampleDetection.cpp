@@ -1,10 +1,12 @@
-#include "../CocoLabels.hpp"
+#include <DetectionDisplay.hpp>
+#include <SampleSupport.hpp>
 
 #include <PreparedImages.hpp>
 #include <cuda_runtime_api.h>
 #include <cxxopts.hpp>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/model/Buffers.hpp>
+#include <inferrt/model/Detector.hpp>
 #include <inferrt/model/IModel.h>
 #include <inferrt/model/Utils.hpp>
 #include <inferrt/util/Path.hpp>
@@ -18,7 +20,6 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -44,14 +45,6 @@ using irt::util::summarizeTimings;
 using irt::util::TimingStats;
 using irt::util::toLower;
 
-constexpr std::array<int, 3>                  kYoloStrides{8, 16, 32};
-constexpr std::array<std::array<float, 6>, 3> kDefaultYoloV5Anchors{
-    {
-     {10.0F, 13.0F, 16.0F, 30.0F, 33.0F, 23.0F},
-     {30.0F, 61.0F, 62.0F, 45.0F, 59.0F, 119.0F},
-     {116.0F, 90.0F, 156.0F, 198.0F, 373.0F, 326.0F},
-     }
-};
 const fs::path kDefaultImagePath{"assets/pics/dog.jpg"};
 const fs::path kDefaultLabelPath{"assets/coco80.names"};
 
@@ -89,33 +82,6 @@ struct Arguments
     irt::model::ModelPrecision precision{irt::model::ModelPrecision::FP32};
     int                      warmup{0};
     int                      repeat{1};
-};
-
-/**
- * @brief letterbox 预处理的缩放与填充信息。
- */
-struct LetterboxInfo
-{
-    float scale{1.0F}; ///< 原图缩放到网络输入的比例。
-    int   pad_x{0};    ///< 左侧填充像素。
-    int   pad_y{0};    ///< 顶部填充像素。
-    int   original_w{0};
-    int   original_h{0};
-    int   input_w{0};
-    int   input_h{0};
-};
-
-/**
- * @brief 单个检测框，坐标均为原图像素坐标。
- */
-struct Detection
-{
-    float x1{0.0F};
-    float y1{0.0F};
-    float x2{0.0F};
-    float y2{0.0F};
-    float confidence{0.0F};
-    int   class_id{0};
 };
 
 struct IterationTiming
@@ -164,45 +130,11 @@ const char *modelFamilyName(DetectionFamily family)
     return family == DetectionFamily::RFDETR ? "RF-DETR" : "YOLO";
 }
 
-float sigmoid(float value)
-{
-    if (value >= 0.0F)
-    {
-        const float z = std::exp(-value);
-        return 1.0F / (1.0F + z);
-    }
-    const float z = std::exp(value);
-    return z / (1.0F + z);
-}
-
-float clampFloat(float value, float lower, float upper)
-{
-    return std::max(lower, std::min(value, upper));
-}
-
-/**
- * @brief 将网络输入坐标映射回 letterbox 前的原图坐标。
- */
-void remapToOriginalImage(Detection &det, const LetterboxInfo &info)
-{
-    det.x1 = clampFloat((det.x1 - static_cast<float>(info.pad_x)) / info.scale, 0.0F,
-                        static_cast<float>(info.original_w - 1));
-    det.y1 = clampFloat((det.y1 - static_cast<float>(info.pad_y)) / info.scale, 0.0F,
-                        static_cast<float>(info.original_h - 1));
-    det.x2 = clampFloat((det.x2 - static_cast<float>(info.pad_x)) / info.scale, 0.0F,
-                        static_cast<float>(info.original_w - 1));
-    det.y2 = clampFloat((det.y2 - static_cast<float>(info.pad_y)) / info.scale, 0.0F,
-                        static_cast<float>(info.original_h - 1));
-}
-
-/**
- * @brief 解析旧版 YOLOv5 anchor；未提供时使用 COCO 默认 anchor。
- */
 std::array<std::array<float, 6>, 3> parseLegacyAnchors(const std::string &text)
 {
     if (text.empty())
     {
-        return kDefaultYoloV5Anchors;
+        return irt::DetectionOptions{}.anchors;
     }
 
     std::string normalized = text;
@@ -385,424 +317,10 @@ Arguments parseArguments(int argc, char *argv[])
     return args;
 }
 
-/**
- * @brief 使用 YOLO letterbox 规则预处理输入图像。
- */
-irt::PreprocessSpec letterboxSpec(const cv::Mat &bgr_image, int input_w, int input_h, LetterboxInfo &info)
-{
-    irt::PreprocessSpec spec;
-    spec.input_width     = input_w;
-    spec.input_height    = input_h;
-    spec.input_channels  = 3;
-    spec.source_channels = 3;
-    spec.src_color       = irt::ColorFormat::BGR;
-    spec.dst_color       = irt::ColorFormat::RGB;
-    spec.padding_mode    = irt::PaddingMode::Letterbox;
-    spec.pad_value       = 114.0F;
-    spec.mean            = {0.0F, 0.0F, 0.0F};
-    spec.stddev          = {1.0F, 1.0F, 1.0F};
-    spec.scale            = 1.0F / 255.0F;
-
-    const auto geometry = irt::resolvePreprocessGeometry(spec, bgr_image.cols, bgr_image.rows);
-    info.original_w     = geometry.original_width;
-    info.original_h     = geometry.original_height;
-    info.input_w      = input_w;
-    info.input_h      = input_h;
-    info.scale          = geometry.scale;
-    info.pad_x          = geometry.pad_left;
-    info.pad_y          = geometry.pad_top;
-    return spec;
-}
-
-
-float intersectionOverUnion(const Detection &a, const Detection &b)
-{
-    const float x1         = std::max(a.x1, b.x1);
-    const float y1         = std::max(a.y1, b.y1);
-    const float x2         = std::min(a.x2, b.x2);
-    const float y2         = std::min(a.y2, b.y2);
-    const float inter_w    = std::max(0.0F, x2 - x1);
-    const float inter_h    = std::max(0.0F, y2 - y1);
-    const float inter_area = inter_w * inter_h;
-
-    const float area_a = std::max(0.0F, a.x2 - a.x1) * std::max(0.0F, a.y2 - a.y1);
-    const float area_b = std::max(0.0F, b.x2 - b.x1) * std::max(0.0F, b.y2 - b.y1);
-    const float denom  = area_a + area_b - inter_area;
-    return denom <= 0.0F ? 0.0F : inter_area / denom;
-}
-
-/**
- * @brief 按类别执行 NMS，避免不同类别之间互相抑制。
- */
-std::vector<Detection> nonMaximumSuppression(std::vector<Detection> detections, float threshold, int max_detections)
-{
-    std::sort(detections.begin(), detections.end(),
-              [](const Detection &a, const Detection &b) { return a.confidence > b.confidence; });
-
-    std::vector<Detection> kept;
-    std::vector<bool>      removed(detections.size(), false);
-    kept.reserve(std::min<int>(max_detections, static_cast<int>(detections.size())));
-
-    for (size_t i = 0; i < detections.size() && static_cast<int>(kept.size()) < max_detections; ++i)
-    {
-        if (removed[i])
-        {
-            continue;
-        }
-        kept.push_back(detections[i]);
-        for (size_t j = i + 1; j < detections.size(); ++j)
-        {
-            if (!removed[j] && detections[i].class_id == detections[j].class_id
-                && intersectionOverUnion(detections[i], detections[j]) > threshold)
-            {
-                removed[j] = true;
-            }
-        }
-    }
-    return kept;
-}
-
-/**
- * @brief 判断输出是否为旧版 YOLOv5 raw anchor head。
- */
-bool isLegacyYoloV5Output(const irt::Shape &dims, int num_classes)
-{
-    return dims.rank() == 4 && dims[0] > 0 && dims[1] == 3 * (num_classes + 5) && dims[2] > 0 && dims[3] > 0;
-}
-
-/**
- * @brief 判断输出是否为 YOLOv5u/YOLOv8 DFL head。
- */
-bool isDflOutput(const irt::Shape &dims, int num_classes)
-{
-    return dims.rank() == 3 && dims[0] > 0 && dims[1] == num_classes + 4 && dims[2] > 0;
-}
-
-/**
- * @brief 解码旧版 YOLOv5 raw anchor head。
- */
-void decodeLegacyYoloV5Output(const float *data, const irt::Shape &dims, int branch_index, int num_classes,
-                              float conf_threshold, const LetterboxInfo &letterbox,
-                              const std::array<std::array<float, 6>, 3> &anchors, std::vector<Detection> &detections)
-{
-    const int channels = static_cast<int>(dims[1]);
-    const int grid_h   = static_cast<int>(dims[2]);
-    const int grid_w   = static_cast<int>(dims[3]);
-    const int info_len = num_classes + 5;
-    if (channels != 3 * info_len)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unexpected legacy YOLOv5 output shape: %s",
-                             dimsToCsv(dims).c_str());
-    }
-
-    const float stride_x = static_cast<float>(letterbox.input_w) / static_cast<float>(grid_w);
-    const float stride_y = static_cast<float>(letterbox.input_h) / static_cast<float>(grid_h);
-
-    for (int anchor_idx = 0; anchor_idx < 3; ++anchor_idx)
-    {
-        const float anchor_w = anchors[branch_index][static_cast<size_t>(2 * anchor_idx)];
-        const float anchor_h = anchors[branch_index][static_cast<size_t>(2 * anchor_idx + 1)];
-        for (int b = 0; b < dims[0]; ++b)
-        {
-            const size_t batch_base = static_cast<size_t>(b) * static_cast<size_t>(channels) * grid_h * grid_w;
-            for (int y = 0; y < grid_h; ++y)
-            {
-                for (int x = 0; x < grid_w; ++x)
-                {
-                    const int grid_index = y * grid_w + x;
-                    auto      valueAt    = [&](int attr)
-                    {
-                        const int channel = anchor_idx * info_len + attr;
-                        return data[batch_base + static_cast<size_t>(channel) * grid_h * grid_w + grid_index];
-                    };
-
-                    const float objectness = sigmoid(valueAt(4));
-                    if (objectness < conf_threshold)
-                    {
-                        continue;
-                    }
-
-                    int   best_class = 0;
-                    float best_score = 0.0F;
-                    for (int cls = 0; cls < num_classes; ++cls)
-                    {
-                        const float score = sigmoid(valueAt(5 + cls));
-                        if (score > best_score)
-                        {
-                            best_score = score;
-                            best_class = cls;
-                        }
-                    }
-
-                    const float confidence = objectness * best_score;
-                    if (confidence < conf_threshold)
-                    {
-                        continue;
-                    }
-
-                    const float bx = (static_cast<float>(x) - 0.5F + 2.0F * sigmoid(valueAt(0))) * stride_x;
-                    const float by = (static_cast<float>(y) - 0.5F + 2.0F * sigmoid(valueAt(1))) * stride_y;
-                    const float bw = std::pow(2.0F * sigmoid(valueAt(2)), 2.0F) * anchor_w;
-                    const float bh = std::pow(2.0F * sigmoid(valueAt(3)), 2.0F) * anchor_h;
-
-                    Detection det;
-                    det.x1         = bx - bw * 0.5F;
-                    det.y1         = by - bh * 0.5F;
-                    det.x2         = bx + bw * 0.5F;
-                    det.y2         = by + bh * 0.5F;
-                    det.confidence = confidence;
-                    det.class_id   = best_class;
-                    remapToOriginalImage(det, letterbox);
-                    detections.push_back(det);
-                }
-            }
-        }
-    }
-}
-
-/**
- * @brief 解码 YOLOv5u/YOLOv8 的 DFL distance + class head。
- */
-void decodeDflOutput(const float *data, const irt::Shape &dims, int branch_index, int num_classes,
-                     float conf_threshold, const LetterboxInfo &letterbox, std::vector<Detection> &detections)
-{
-    const int stride = kYoloStrides[static_cast<size_t>(branch_index)];
-    const int grid_h = letterbox.input_h / stride;
-    const int grid_w = letterbox.input_w / stride;
-    const int grid   = grid_h * grid_w;
-    if (dims[2] != grid)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "DFL output grid mismatch for branch %d: expected %d, got %d", branch_index, grid,
-                             dims[2]);
-    }
-
-    for (int b = 0; b < dims[0]; ++b)
-    {
-        const size_t batch_base = static_cast<size_t>(b) * static_cast<size_t>(num_classes + 4) * grid;
-        for (int idx = 0; idx < grid; ++idx)
-        {
-            int   best_class = 0;
-            float best_score = 0.0F;
-            for (int cls = 0; cls < num_classes; ++cls)
-            {
-                const float score = sigmoid(data[batch_base + static_cast<size_t>(4 + cls) * grid + idx]);
-                if (score > best_score)
-                {
-                    best_score = score;
-                    best_class = cls;
-                }
-            }
-            if (best_score < conf_threshold)
-            {
-                continue;
-            }
-
-            const int   x        = idx % grid_w;
-            const int   y        = idx / grid_w;
-            const float anchor_x = static_cast<float>(x) + 0.5F;
-            const float anchor_y = static_cast<float>(y) + 0.5F;
-            const float left     = data[batch_base + 0 * grid + idx];
-            const float top      = data[batch_base + 1 * grid + idx];
-            const float right    = data[batch_base + 2 * grid + idx];
-            const float bottom   = data[batch_base + 3 * grid + idx];
-
-            Detection det;
-            det.x1         = (anchor_x - left) * static_cast<float>(stride);
-            det.y1         = (anchor_y - top) * static_cast<float>(stride);
-            det.x2         = (anchor_x + right) * static_cast<float>(stride);
-            det.y2         = (anchor_y + bottom) * static_cast<float>(stride);
-            det.confidence = best_score;
-            det.class_id   = best_class;
-            remapToOriginalImage(det, letterbox);
-            detections.push_back(det);
-        }
-    }
-}
-
-/**
- * @brief 根据模型输出形态选择 YOLO 后处理路径。
- */
-std::vector<Detection> postprocessYoloOutputs(const std::vector<HostBuffer>     &outputs,
-                                              const std::vector<irt::Shape> &output_dims, const Arguments &args,
-                                              const LetterboxInfo &letterbox)
-{
-    if (outputs.size() != 3 || output_dims.size() != 3)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "YOLO detection sample expects 3 outputs");
-    }
-
-    std::vector<Detection> detections;
-    const bool             dfl_head    = isDflOutput(output_dims.front(), args.num_classes);
-    const bool             legacy_head = isLegacyYoloV5Output(output_dims.front(), args.num_classes);
-    const auto             anchors     = parseLegacyAnchors(args.legacy_anchors);
-
-    for (size_t i = 0; i < outputs.size(); ++i)
-    {
-        const auto *data = static_cast<const float *>(outputs[i].data());
-        if (dfl_head)
-        {
-            if (!isDflOutput(output_dims[i], args.num_classes))
-            {
-                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Mixed YOLO output head types");
-            }
-            decodeDflOutput(data, output_dims[i], static_cast<int>(i), args.num_classes, args.conf_threshold, letterbox,
-                            detections);
-        }
-        else if (legacy_head)
-        {
-            if (!isLegacyYoloV5Output(output_dims[i], args.num_classes))
-            {
-                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Mixed YOLO output head types");
-            }
-            decodeLegacyYoloV5Output(data, output_dims[i], static_cast<int>(i), args.num_classes, args.conf_threshold,
-                                     letterbox, anchors, detections);
-        }
-        else
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Unsupported YOLO output shape: %s. Expected DFL [1,4+classes,grid] or legacy "
-                                 "[1,3*(classes+5),H,W]",
-                                 dimsToCsv(output_dims.front()).c_str());
-        }
-    }
-
-    return nonMaximumSuppression(std::move(detections), args.nms_threshold, args.max_detections);
-}
-
-/**
- * @brief 解码 RF-DETR 原生 TensorRT 输出，boxes 为归一化 cxcywh，logits 为类别分数。
- */
-std::vector<Detection> postprocessRFDETROutputs(const std::vector<HostBuffer>     &outputs,
-                                                const std::vector<irt::Shape> &output_dims, const Arguments &args,
-                                                const cv::Size &image_size)
-{
-    if (outputs.size() < 2 || output_dims.size() < 2)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "RF-DETR detection sample expects dets/labels outputs");
-    }
-
-    const auto &boxes_dims  = output_dims[0];
-    const auto &logits_dims = output_dims[1];
-    if (boxes_dims.rank() != 3 || logits_dims.rank() != 3 || boxes_dims[1] != logits_dims[1]
-        || boxes_dims[2] != 4)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unexpected RF-DETR output shapes: dets=%s labels=%s",
-                             dimsToCsv(boxes_dims).c_str(), dimsToCsv(logits_dims).c_str());
-    }
-
-    const auto *boxes   = static_cast<const float *>(outputs[0].data());
-    const auto *logits  = static_cast<const float *>(outputs[1].data());
-    const int   batch   = static_cast<int>(boxes_dims[0]);
-    const int   queries = static_cast<int>(boxes_dims[1]);
-    const int   classes = static_cast<int>(logits_dims[2]);
-
-    std::vector<Detection> detections;
-    for (int b = 0; b < batch; ++b)
-    {
-        for (int q = 0; q < queries; ++q)
-        {
-            const float cx = boxes[(b * queries + q) * 4 + 0] * static_cast<float>(image_size.width);
-            const float cy = boxes[(b * queries + q) * 4 + 1] * static_cast<float>(image_size.height);
-            const float w  = boxes[(b * queries + q) * 4 + 2] * static_cast<float>(image_size.width);
-            const float h  = boxes[(b * queries + q) * 4 + 3] * static_cast<float>(image_size.height);
-
-            Detection base;
-            base.x1 = clampFloat(cx - 0.5F * w, 0.0F, static_cast<float>(image_size.width - 1));
-            base.y1 = clampFloat(cy - 0.5F * h, 0.0F, static_cast<float>(image_size.height - 1));
-            base.x2 = clampFloat(cx + 0.5F * w, 0.0F, static_cast<float>(image_size.width - 1));
-            base.y2 = clampFloat(cy + 0.5F * h, 0.0F, static_cast<float>(image_size.height - 1));
-
-            for (int cls = 0; cls < classes; ++cls)
-            {
-                const float confidence = sigmoid(logits[(b * queries + q) * classes + cls]);
-                if (confidence < args.conf_threshold)
-                {
-                    continue;
-                }
-
-                auto det       = base;
-                det.confidence = confidence;
-                det.class_id   = cls;
-                detections.push_back(det);
-            }
-        }
-    }
-
-    return nonMaximumSuppression(std::move(detections), args.nms_threshold, args.max_detections);
-}
-
-std::string className(int class_id, const std::vector<std::string> &labels)
-{
-    if (class_id >= 0 && static_cast<size_t>(class_id) < labels.size())
-    {
-        return labels[static_cast<size_t>(class_id)];
-    }
-    return "class_" + std::to_string(class_id);
-}
-
-/**
- * @brief 打印检测结果。
- */
-void printDetections(const std::vector<Detection> &detections, const std::vector<std::string> &labels)
-{
-    std::cout << "\nDetections: " << detections.size() << std::endl;
-    for (size_t i = 0; i < detections.size(); ++i)
-    {
-        const auto &det = detections[i];
-        std::cout << std::fixed << std::setprecision(4) << "#" << i << " confidence=" << det.confidence
-                  << " class=" << det.class_id << " (" << className(det.class_id, labels) << ") box=[" << det.x1 << ", "
-                  << det.y1 << ", " << det.x2 << ", " << det.y2 << "]" << std::endl;
-    }
-}
-
-/**
- * @brief 将检测框绘制到原图并保存。
- */
-void drawDetections(const cv::Mat &image, const std::vector<Detection> &detections,
-                    const std::vector<std::string> &labels, const fs::path &output_path)
-{
-    if (output_path.empty())
-    {
-        return;
-    }
-
-    cv::Mat visual = image.clone();
-    for (const auto &det : detections)
-    {
-        const int  color_seed = det.class_id * 37;
-        cv::Scalar color((color_seed * 3) % 255, (color_seed * 7 + 80) % 255, (color_seed * 11 + 160) % 255);
-        cv::rectangle(visual, cv::Point(static_cast<int>(std::round(det.x1)), static_cast<int>(std::round(det.y1))),
-                      cv::Point(static_cast<int>(std::round(det.x2)), static_cast<int>(std::round(det.y2))), color, 2);
-
-        std::ostringstream label;
-        label << className(det.class_id, labels) << ' ' << std::fixed << std::setprecision(2) << det.confidence;
-        int            baseline  = 0;
-        const cv::Size text_size = cv::getTextSize(label.str(), cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &baseline);
-        const int      text_x    = static_cast<int>(std::round(det.x1));
-        const int      text_y    = std::max(text_size.height + 4, static_cast<int>(std::round(det.y1)));
-        cv::rectangle(
-            visual,
-            cv::Rect(text_x, text_y - text_size.height - 4, text_size.width + 4, text_size.height + baseline + 4),
-            color, cv::FILLED);
-        cv::putText(visual, label.str(), cv::Point(text_x + 2, text_y - 3), cv::FONT_HERSHEY_SIMPLEX, 0.5,
-                    cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
-    }
-
-    fs::create_directories(output_path.parent_path().empty() ? fs::path{"."} : output_path.parent_path());
-    if (!cv::imwrite(output_path.string(), visual))
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to write output image: %s",
-                             output_path.string().c_str());
-    }
-    std::cout << "Saved detection image to: " << fs::absolute(output_path).string() << std::endl;
-}
-
 } // namespace
 
 /**
- * @brief 运行单张图片检测模型，并在 sample 层完成解码与 NMS。
+ * @brief 运行单张图片检测模型，由 SDK 逐图解码与抑制重叠框。
  */
 int main(int argc, char *argv[])
 {
@@ -877,12 +395,12 @@ int main(int argc, char *argv[])
         const auto input_names  = model->ioTensorNames(irt::TensorIOMode::Input);
         const auto output_names = model->ioTensorNames(irt::TensorIOMode::Output);
         const bool output_contract_ok
-            = args.family == DetectionFamily::RFDETR ? output_names.size() >= 2U : output_names.size() == 3U;
+            = args.family == DetectionFamily::RFDETR ? output_names.size() == 2U : (output_names.size() == 3U || output_names.size() == 1U);
         if (input_names.size() != 1 || !output_contract_ok)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                                  "%s detection sample expects one input and %s outputs", modelFamilyName(args.family),
-                                 args.family == DetectionFamily::RFDETR ? "at least two" : "three");
+                                 args.family == DetectionFamily::RFDETR ? "two" : "one or three");
         }
 
         if (args.family == DetectionFamily::YOLO)
@@ -907,10 +425,8 @@ int main(int argc, char *argv[])
         const auto         preprocess_start = Clock::now();
         const bool uses_tensorrt = args.runtime.backend() == irt::model::ModelRuntime::Backend::TensorRT;
         const auto stream        = uses_tensorrt ? reinterpret_cast<cudaStream_t>(model->resolveExecutionStream()) : nullptr;
-        LetterboxInfo      letterbox;
-        auto               spec = args.family == DetectionFamily::RFDETR
-                                    ? irt::samples::imageNetSpec(input_dims)
-                                    : letterboxSpec(image, int(input_dims[3]), int(input_dims[2]), letterbox);
+        auto spec = irt::detectionPreprocess({int(input_dims[3]), int(input_dims[2])},
+                                             args.family == DetectionFamily::RFDETR);
         irt::samples::PreparedImages input(std::vector<cv::Mat>(size_t(input_dims[0]), image), spec,
                                            args.preprocess_backend, uses_tensorrt, stream);
         const auto                   preprocess_end = Clock::now();
@@ -1010,16 +526,27 @@ int main(int argc, char *argv[])
         }
         const auto infer_end = Clock::now();
 
+        auto labels = irt::samples::readLabelNames(label_path);
         const auto postprocess_start = Clock::now();
-        auto       detections        = args.family == DetectionFamily::RFDETR
-                                         ? postprocessRFDETROutputs(host_outputs, output_dims, args, image.size())
-                                         : postprocessYoloOutputs(host_outputs, output_dims, args, letterbox);
-        const auto postprocess_end   = Clock::now();
+        std::vector<irt::DetectionTensor> tensors;
+        for (size_t i = 0; i < output_names.size(); ++i)
+            tensors.push_back({output_names[i], output_dims[i],
+                               {static_cast<const float *>(host_outputs[i].data()), output_dims[i].elementCount()}});
+        irt::DetectionOptions decode;
+        decode.labels = std::move(labels);
+        decode.min_score = args.conf_threshold;
+        decode.nms_threshold = args.nms_threshold;
+        decode.max_detections = args.max_detections;
+        decode.input_size = {int(input_dims[3]), int(input_dims[2])};
+        decode.classes = args.family == DetectionFamily::YOLO ? args.num_classes : 0;
+        decode.anchors = parseLegacyAnchors(args.legacy_anchors);
+        auto batch = irt::decodeDetections(tensors, std::vector<cv::Size>(args.batch_size, image.size()), decode);
+        const auto postprocess_end = Clock::now();
 
-        const auto labels = irt::samples::readDetectionLabels(
-            label_path, args.family == DetectionFamily::RFDETR && output_dims[1][2] == 91);
-        printDetections(detections, labels);
-        drawDetections(image, detections, labels, args.output_image);
+        // The timing batch repeats one image. Display only its first result.
+        const auto &detections = batch.front();
+        irt::samples::printDetections(detections);
+        irt::samples::drawDetections(image, detections, args.output_image);
 
         const auto h2d_stats        = summarizeTimings(h2d_times_ms);
         const auto inference_stats  = summarizeTimings(inference_times_ms);
