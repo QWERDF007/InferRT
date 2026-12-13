@@ -269,8 +269,11 @@ public:
             result.score=o.appearance_weight*result.appearance+o.coverage_weight*result.coverage+o.consistency_weight*result.consistency;}
         return result;
     }
-    std::vector<Located> locate(const FineOptions& o,const DinoRect& hint={},const std::function<bool()>& expired={}) const {
+    std::vector<Located> locate(const FineOptions& o,const DinoRect& hint={},const std::function<bool()>& expired={},
+                                const std::function<bool(const DinoRect&)>& accept={}) const {
         std::vector<Located> beam;
+        // An excluded source must not evict an eligible peak or attract a refinement step.
+        auto trial=[&](const DinoRect& box){return accept && !accept(box) ? Located{} : evaluate(box,o);};
         auto retain=[&](Located p){
             if(p.score<0)return;
             for(const auto& kept:beam) if(iou(kept.box,p.box)>o.nms && kept.score>=p.score)return;
@@ -278,7 +281,7 @@ public:
             beam.push_back(p);std::stable_sort(beam.begin(),beam.end(),[](auto&a,auto&b){return a.score>b.score;});
             if(int(beam.size())>o.peaks)beam.resize(size_t(o.peaks));
         };
-        if(!hint.empty())retain(evaluate(hint,o));
+        if(!hint.empty())retain(trial(hint));
         double ratio=roi_.width()/roi_.height();
         for(int level=0;level<o.max_sizes;++level){
             if(expired && expired())break;
@@ -290,7 +293,7 @@ public:
                 int nx=int(std::ceil(w_-bw)),ny=int(std::ceil(h_-bh));
                 for(int iy=0;iy<=ny;++iy)for(int ix=0;ix<=nx;++ix){
                     double x=std::min(double(ix),w_-bw),y=std::min(double(iy),h_-bh);
-                    retain(evaluate({x,y,x+bw,y+bh},o));
+                    retain(trial({x,y,x+bw,y+bh}));
                 }
             }
         }
@@ -301,7 +304,7 @@ public:
             for(double sy:{.8408964152537145,1.,1.189207115002721})for(double sx:{.8408964152537145,1.,1.189207115002721})
                 for(double dy:{-.5,0.,.5})for(double dx:{-.5,0.,.5}){
                     auto b=centered((base.box.x0+base.box.x1)*.5+dx,(base.box.y0+base.box.y1)*.5+dy,base.box.width()*sx,base.box.height()*sy);
-                    auto candidate=evaluate(b,o);if(candidate.score>p.score)p=candidate;
+                    auto candidate=trial(b);if(candidate.score>p.score)p=candidate;
                 }
             retain(p);
         }

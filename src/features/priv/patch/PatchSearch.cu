@@ -3,6 +3,7 @@
 #include <cub/block/block_radix_sort.cuh>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include <math_constants.h>
 
 #include <cfloat>
 #include <climits>
@@ -127,7 +128,7 @@ __global__ void mergeK(const float *a, int ld, const float *bank_norm, const flo
             if (bank_norm && i < rows)
                 z *= bank_norm[i] * query_norm[b];
             const int q = i < rows ? i + offset : idx[size_t(b) * k + i - rows];
-            if (q >= 0 && (z < prev || (z == prev && q > pid)) && (z > v || (z == v && q < j)))
+            if (q >= 0 && isfinite(z) && (z < prev || (z == prev && q > pid)) && (z > v || (z == v && q < j)))
             {
                 v = z;
                 j = q;
@@ -171,8 +172,9 @@ __global__ void sortTile(const float *scores, int rows, int k, float *best, int 
     for (int j = 0; j < Items; ++j)
     {
         const int i = threadIdx.x * Items + j;
-        values[j]   = i;
-        keys[j]     = i < rows ? scores[size_t(blockIdx.x) * rows + i] : -FLT_MAX;
+        const float score = i < rows ? scores[size_t(blockIdx.x) * rows + i] : -CUDART_INF_F;
+        values[j] = isfinite(score) ? i : -1;
+        keys[j]   = isfinite(score) ? score : -CUDART_INF_F;
     }
     Sort(storage).SortDescendingBlockedToStriped(keys, values);
     if (threadIdx.x < k)
@@ -212,16 +214,16 @@ __global__ void smallClassCls(Vectors q, Vectors lib, int d, int first, int coun
     __syncthreads();
     if (warp)
         return;
-    float v = lane < count ? score[lane] : -FLT_MAX;
+    float v = lane < count && isfinite(score[lane]) ? score[lane] : -CUDART_INF_F;
     for (int j = 0; j < k; ++j)
     {
         float mx = v;
         for (int a = 16; a; a /= 2) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, a));
         const int win = __ffs(__ballot_sync(~0u, v == mx)) - 1;
         if (!lane)
-            ids[b * k + j] = first + win;
+            ids[b * k + j] = isfinite(mx) ? first + win : -1;
         if (lane == win)
-            v = -FLT_MAX;
+            v = -CUDART_INF_F;
     }
 }
 
@@ -255,6 +257,12 @@ __global__ void fineK(Vectors q, Vectors bank, int d, int g, int k, const int *i
                       float alpha, float shape_weight, Hit *res)
 {
     int              t = threadIdx.x, b = blockIdx.y, h = blockIdx.x, id = ids ? ids[b * k + h] : first + h;
+    if (id < 0)
+    {
+        if (!t)
+            res[size_t(b) * k + h] = {-1, -CUDART_INF_F};
+        return;
+    }
     __shared__ float v[196];
     int              cells = g * g;
     for (int j = t / 32; j < cells; j += 4)
@@ -316,7 +324,7 @@ __global__ void fineK(Vectors q, Vectors bank, int d, int g, int k, const int *i
             }
             score *= (1.0f - shape_weight) + shape_weight * float(overlap) / float(max(total, 1));
         }
-        res[size_t(b) * k + h] = {id, score};
+        res[size_t(b) * k + h] = isfinite(fallback) && isfinite(score) ? Hit{id, score} : Hit{-1, -CUDART_INF_F};
     }
 }
 
@@ -329,7 +337,9 @@ __global__ void selectRanks(const Hit *pairs, int k, int take, Hit *results)
     Hit        hit  = row[i];
     int        rank = 0;
     for (int j = 0; j < k; ++j)
-        if (row[j].score > hit.score || (row[j].score == hit.score && row[j].id < hit.id))
+        // Missing candidates share a sentinel. Give each its own output slot.
+        if (row[j].score > hit.score ||
+            (row[j].score == hit.score && (row[j].id < hit.id || (row[j].id == hit.id && j < i))))
         {
             if (++rank >= take)
                 return;

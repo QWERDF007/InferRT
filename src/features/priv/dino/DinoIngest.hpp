@@ -79,7 +79,7 @@ public:
 
     static std::shared_ptr<const DinoCanonicalImage> loadCached(const std::filesystem::path &path,
                                                                DinoImageCache &cache,
-                                                               int64_t image_id = 0);
+                                                               const DinoImageIdentity &expected, size_t &hits);
 };
 
 } // namespace irt::features::priv

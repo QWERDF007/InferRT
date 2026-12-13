@@ -4,7 +4,8 @@
  */
 
 #include "DinoBackbone.hpp"
-#include "DinoPaths.hpp"
+#include "CudaDeviceScope.hpp"
+#include <inferrt/util/FileManifest.hpp>
 #include "DinoProfile.hpp"
 #include "../ModelShapeAdapter.hpp"
 
@@ -24,8 +25,6 @@
 namespace irt::features::priv {
 
 namespace {
-
-constexpr float kMinimumTokenNorm = 1e-8F;
 
 std::string dimsToCsv(const nvinfer1::Dims &dims)
 {
@@ -69,85 +68,10 @@ bool isPatchTokenOutput(const nvinfer1::Dims &dims)
     return dims.nbDims == 3 && dims.d[0] > 0 && dims.d[1] > 0 && dims.d[2] > 0;
 }
 
-struct DinoBackboneCacheKey final
+int executionDevice(const DinoRegionSearchConfig &config)
 {
-    std::string                       model_name{};
-    std::filesystem::path             weights_path{};
-    irt::model::ModelRuntime          model_runtime{};
-    irt::model::ModelPrecision        model_precision{irt::model::ModelPrecision::FP32};
-    irt::PreprocessBackend            preprocess_backend{};
-    int                               encoder_edge{0};
-    size_t                            model_batch_size{0};
-    uintmax_t                         weights_size{0};
-    std::filesystem::file_time_type   weights_mtime{};
-
-    bool same(const DinoBackboneCacheKey &other) const
-    {
-        return preprocess_backend == other.preprocess_backend && model_name == other.model_name
-            && weights_path == other.weights_path && model_runtime == other.model_runtime
-            && model_precision == other.model_precision && encoder_edge == other.encoder_edge
-            && model_batch_size == other.model_batch_size && weights_size == other.weights_size
-            && weights_mtime == other.weights_mtime;
-    }
-};
-
-DinoBackboneCacheKey makeBackboneCacheKey(const DinoRegionSearchConfig &config)
-{
-    DinoBackboneCacheKey key;
-    key.preprocess_backend = config.runtime.preprocess_backend;
-    key.model_name        = config.model.model_name;
-    key.weights_path      = std::filesystem::absolute(config.model.weights_file).lexically_normal();
-    key.model_runtime     = config.runtime.model_runtime;
-    key.model_precision   = config.runtime.model_precision;
-    key.encoder_edge      = config.model.encoder_edge;
-    key.model_batch_size  = config.runtime.model_batch_size;
-    std::error_code error;
-    key.weights_size = std::filesystem::file_size(key.weights_path, error);
-    error.clear();
-    key.weights_mtime = std::filesystem::last_write_time(key.weights_path, error);
-    return key;
-}
-
-class DinoBackboneRegistry final
-{
-public:
-    std::shared_ptr<DinoBackbone> acquire(const DinoRegionSearchConfig &config)
-    {
-        const auto requested = makeBackboneCacheKey(config);
-        std::lock_guard lock(mutex_);
-        if (active_ != nullptr && has_key_ && key_.same(requested))
-        {
-            return active_;
-        }
-
-        auto next = std::make_shared<DinoBackbone>(config);
-        key_       = requested;
-        has_key_   = true;
-        active_    = std::move(next);
-        return active_;
-    }
-
-    void reset()
-    {
-        std::lock_guard lock(mutex_);
-        active_.reset();
-        has_key_ = false;
-        key_     = {};
-    }
-
-private:
-    std::mutex                    mutex_{};
-    DinoBackboneCacheKey          key_{};
-    bool                          has_key_{false};
-    std::shared_ptr<DinoBackbone> active_{};
-};
-
-DinoBackboneRegistry &backboneRegistry()
-{
-    // TensorRT/CUDA DLLs may tear down their runtime before DLL-local statics;
-    // keep the process cache alive so its model is reclaimed by process teardown.
-    static DinoBackboneRegistry *instance = new DinoBackboneRegistry();
-    return *instance;
+    return usesTensorRtRuntime(config) || config.runtime.preprocess_backend == PreprocessBackend::CUDA
+               ? config.runtime.model_runtime.deviceId() : -1;
 }
 
 } // namespace
@@ -160,20 +84,12 @@ DinoBackboneMetadata dinoDescribeBackbone(const DinoRegionSearchConfig &config)
             preprocessDescription(dinoViewPreprocessSpec(encoder_edge, model.patch_size))};
 }
 
-std::string DinoExtractorSignature::cacheKey() const
-{
-    return model_name + "|" + weights_path + "|" + std::to_string(weights_size) + "|"
-         + std::to_string(weights_mtime) + "|" + runtime + "|" + precision + "|" + input_tensor + "|"
-         + input_shape + "|" + output_tensor + "|" + output_shape + "|" + extractor_layer + "|" + preprocess + "|"
-         + revision + "|" + std::to_string(patch_size) + "|" + std::to_string(channels) + "|"
-         + std::to_string(encoder_edge) + "|" + std::to_string(grid_height) + "|" + std::to_string(grid_width);
-}
-
 DinoBackbone::DinoBackbone(const DinoRegionSearchConfig &config)
     : config_(config)
 {
     dinoValidateConfig(config_);
 
+    model::internal::CudaDeviceScope scope(executionDevice(config_));
     const auto metadata = dinoDescribeBackbone(config_);
     const int patch_size = metadata.patch_size;
     const int encoder_edge = metadata.encoder_edge;
@@ -204,8 +120,15 @@ DinoBackbone::DinoBackbone(const DinoRegionSearchConfig &config)
                              config_.model.weights_file.string().c_str());
     }
 
-    const auto weight_identity = makeBackboneCacheKey(config_);
-    model_->buildOrLoad(config_.model.weights_file.string());
+    signature_.weights_checksum = util::fileChecksum(config_.model.weights_file);
+    {
+        // Native model builds may publish the same adjacent engine and manifest.
+        static std::mutex build_mutex;
+        std::lock_guard   lock(build_mutex);
+        model_->buildOrLoad(config_.model.weights_file.string());
+    }
+    if (signature_.weights_checksum != util::fileChecksum(config_.model.weights_file))
+        throw Exception(Status::NOT_READY, "DINO weights changed while loading the backbone");
 
     use_device_buffers_ = usesTensorRtRuntime(config_);
     if (use_device_buffers_ || config_.runtime.preprocess_backend == irt::PreprocessBackend::CUDA)
@@ -270,9 +193,6 @@ DinoBackbone::DinoBackbone(const DinoRegionSearchConfig &config)
     }
 
     signature_.model_name    = config_.model.model_name;
-    signature_.weights_path  = dinoPathToUtf8(std::filesystem::absolute(config_.model.weights_file).lexically_normal());
-    signature_.weights_size  = weight_identity.weights_size;
-    signature_.weights_mtime = static_cast<int64_t>(weight_identity.weights_mtime.time_since_epoch().count());
     signature_.runtime       = config_.runtime.model_runtime.toString();
     signature_.precision     = irt::model::modelPrecisionName(config_.runtime.model_precision);
     signature_.input_tensor  = input_name_;
@@ -301,23 +221,18 @@ DinoBackbone::DinoBackbone(const DinoRegionSearchConfig &config)
 
 DinoBackbone::~DinoBackbone()
 {
-    // 先释放模型上下文，再释放 CUDA 缓冲区，避免后端仍持有执行资源。
+    model::internal::CudaDeviceScope scope(executionDevice(config_), model::internal::CudaDeviceScope::Cleanup{});
     image_preprocessor_.reset();
     model_.reset();
+    device_input_.reset();
+    device_output_.reset();
 }
 
-std::shared_ptr<DinoBackbone> dinoAcquireBackbone(const DinoRegionSearchConfig &config)
+std::vector<DinoFeatureGrid> DinoBackbone::extract(const std::vector<DinoViewRaster> &rasters, size_t *forwards)
 {
-    return backboneRegistry().acquire(config);
-}
-
-void dinoResetBackbones()
-{
-    backboneRegistry().reset();
-}
-
-std::vector<DinoFeatureGrid> DinoBackbone::extract(const std::vector<DinoViewRaster> &rasters)
-{
+    std::lock_guard lock(execution_mutex_);
+    model::internal::CudaDeviceScope scope(executionDevice(config_));
+    const size_t before = forward_count_;
     std::vector<DinoFeatureGrid> grids;
     grids.reserve(rasters.size());
     cv::Mat uploaded_image;
@@ -359,6 +274,8 @@ std::vector<DinoFeatureGrid> DinoBackbone::extract(const std::vector<DinoViewRas
             }
         }
     }
+    if (forwards)
+        *forwards += forward_count_ - before;
     return grids;
 }
 
@@ -476,37 +393,9 @@ std::vector<DinoFeatureGrid> DinoBackbone::extractChunk(const std::vector<DinoVi
     for (size_t index = 0; index < count; ++index)
     {
         const auto &raster = rasters[begin + index];
-        DinoFeatureGrid grid;
-        grid.plan      = raster.plan;
-        grid.channels  = signature_.channels;
-        grid.valid_area = dinoPatchValidArea(raster.plan);
-        grid.tokens.resize(token_count_ * channel_count);
-
-        const float *sample = host_output_.data() + index * token_count_ * channel_count;
-        for (size_t token = 0; token < token_count_; ++token)
-        {
-            const float *source = sample + token * channel_count;
-            float       *target = grid.tokens.data() + token * channel_count;
-            double       norm   = 0.0;
-            for (size_t channel = 0; channel < channel_count; ++channel)
-            {
-                norm += static_cast<double>(source[channel]) * static_cast<double>(source[channel]);
-            }
-            norm = std::sqrt(norm);
-            if (norm < kMinimumTokenNorm)
-            {
-                // 退化描述不参与池化与局部匹配，直接标为无效。
-                std::fill(target, target + channel_count, 0.0F);
-                grid.valid_area[token] = 0.0F;
-                continue;
-            }
-            const float inverse = static_cast<float>(1.0 / norm);
-            for (size_t channel = 0; channel < channel_count; ++channel)
-            {
-                target[channel] = source[channel] * inverse;
-            }
-        }
-        grids.push_back(std::move(grid));
+        const size_t stride = token_count_ * channel_count;
+        grids.push_back(dinoFeatureGrid(raster.plan, signature_.channels,
+                                       {host_output_.data() + index * stride, stride}));
     }
     return grids;
 }

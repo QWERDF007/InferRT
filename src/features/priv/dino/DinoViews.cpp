@@ -250,6 +250,34 @@ irt::PreprocessSpec dinoViewPreprocessSpec(const int encoder_edge, const int pat
     return spec;
 }
 
+DinoFeatureGrid dinoFeatureGrid(const DinoViewPlan &plan, int channels, std::span<const float> values)
+{
+    if (channels <= 0 || values.size() != size_t(plan.patchCount()) * channels)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Unexpected patch-token tensor size");
+    DinoFeatureGrid grid;
+    grid.plan       = plan;
+    grid.channels   = channels;
+    grid.valid_area = dinoPatchValidArea(plan);
+    grid.tokens.resize(values.size());
+    for (size_t i = 0; i < grid.valid_area.size(); ++i)
+    {
+        const auto row = values.subspan(i * channels, channels);
+        double norm = 0;
+        for (float value : row)
+            norm += double(value) * value;
+        norm = std::sqrt(norm);
+        if (!std::isfinite(norm) || norm < 1e-8F)
+        {
+            grid.valid_area[i] = 0;
+            continue;
+        }
+        const float inverse = static_cast<float>(1.0 / norm);
+        std::transform(row.begin(), row.end(), grid.tokens.data() + i * channels,
+                       [inverse](float value) { return value * inverse; });
+    }
+    return grid;
+}
+
 std::vector<float> dinoPatchValidArea(const DinoViewPlan &plan)
 {
     const auto count = static_cast<size_t>(plan.patchCount());

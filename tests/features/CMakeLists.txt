@@ -21,8 +21,11 @@ add_inferrt_test(features
         GTest::gmock
         inferrt_core
         inferrt_features
+        inferrt_index_internal
         inferrt_model
         TensorRT::TensorRT
+        CUDA::cublas
+        CUDA::cublasLt
         opencv_imgproc
         $<BUILD_INTERFACE:inferrt_json_internal>
 )
@@ -40,6 +43,8 @@ target_sources(${PROJECT_NAME_LOWER}_test_features
         ${CMAKE_SOURCE_DIR}/src/features/priv/dino/DinoStorageFormat.cpp
         ${CMAKE_SOURCE_DIR}/src/features/priv/dino/DinoSearchCache.cpp
         ${CMAKE_SOURCE_DIR}/src/features/priv/patch/Crop.cu
+        ${CMAKE_SOURCE_DIR}/src/features/priv/patch/HalfEncoder.cu
+        ${CMAKE_SOURCE_DIR}/src/features/priv/patch/PatchSearch.cu
         ${CMAKE_SOURCE_DIR}/src/features/priv/patch/StageFrame.cpp
         ${CMAKE_SOURCE_DIR}/src/features/priv/patch/StageFrameAvx2.cpp
 )

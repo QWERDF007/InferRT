@@ -33,9 +33,7 @@ DinoQuery dinoBuildQuery(const DinoCanonicalImage &image, const DinoRoi &roi, Di
     {
         rasters.push_back(dinoRenderView(image.image, plan, spec));
     }
-    const auto forward_start = backbone.forwardCount();
-    const auto grids = backbone.extract(rasters);
-    model_forwards += backbone.forwardCount() - forward_start;
+    const auto grids = backbone.extract(rasters, &model_forwards);
     const int  cells = std::max(1, config.query_features.query_local_cells);
     const retrieval::Projection projection(backbone.channels(), config.descriptors.coarse_dimension);
     const auto roi_bbox = roi.boundingBox();
@@ -131,6 +129,13 @@ DinoQuery dinoBuildQuery(const DinoCanonicalImage &image, const DinoRoi &roi, Di
     query.selection_note = "cells=" + std::to_string(query.cells) + ";views=" + std::to_string(query.views.size())
                          + ";tokens=" + std::to_string(total_tokens)
                          + ";valid_cells=" + std::to_string(query.valid_cell_count);
+    if (config.fine_match.fine_verify_k > 0)
+    {
+        const auto crop = dinoExpandRect(roi.boundingBox(), 1.04, image.record.width, image.record.height);
+        const auto plan = planner.makePlan(crop, image.record.width, image.record.height, false, -4);
+        const auto tight = backbone.extract({dinoRenderView(image.image, plan, spec)}, &model_forwards);
+        query.tight = describeTight(tight.at(0), roi);
+    }
     return query;
 }
 

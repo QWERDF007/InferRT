@@ -535,7 +535,9 @@ struct HalfEncoder
                 group = &full[key];
             int hdr[] = {nt, n32, n64};
             checkGpu(cudaMemcpyAsync(header.as<int>(3), hdr, sizeof(hdr), cudaMemcpyHostToDevice, s));
-            checkGpu(cudaMemcpyAsync(stableSeg.as<int2>(std::max(300, nt)), seg, size_t(nt) * sizeof(int2),
+            // Each segment owns at least one row. Tie the captured address to
+            // row capacity, whose growth invalidates all graphs before reuse.
+            checkGpu(cudaMemcpyAsync(stableSeg.as<int2>(capacity), seg, size_t(nt) * sizeof(int2),
                                      cudaMemcpyDeviceToDevice, s));
         }
 

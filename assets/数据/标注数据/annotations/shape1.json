@@ -1,0 +1,44 @@
+{
+  "flags": {},
+  "imageData": null,
+  "imageHeight": 1365,
+  "imagePath": "shape1.jpg",
+  "imageWidth": 2048,
+  "shapes": [
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "长螺丝",
+      "points": [
+        [
+          84.50485436893204,
+          540.8300970873786
+        ],
+        [
+          367.84466019417476,
+          731.3802588996764
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "长螺丝",
+      "points": [
+        [
+          1254.31715210356,
+          843.1856796116506
+        ],
+        [
+          1438.2394822006472,
+          1104.195792880259
+        ]
+      ],
+      "shape_type": "rectangle"
+    }
+  ],
+  "version": "5.0.1"
+}

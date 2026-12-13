@@ -263,6 +263,24 @@ TEST(RoiSemanticTest, RealBackbonePolygonBatchOrderAndClustering)
         ASSERT_EQ(one.size(), static_cast<size_t>(encoder.featureDim()));
         ASSERT_EQ(one.size(), 384U);
         ASSERT_EQ(batch.size(), one.size() * 3);
+        const std::vector<RoiFrame> frames{
+            {image, {{other.roi}, {{0, 0, 0, 1}}, {rectangle.roi}}},
+            {image, {}},
+            {image, {{{}, polygon.polygon}}}};
+        const auto trace = encoder.trace(frames);
+        EXPECT_TRUE(trace.uploaded_frames.empty());
+        EXPECT_EQ(trace.batches.at(0).at(0).region, 0U);
+        EXPECT_EQ(trace.batches.back().back().frame, 2U);
+        const auto &memory = trace.frames;
+        ASSERT_EQ(memory.size(), frames.size());
+        EXPECT_EQ(memory[0].indices, (std::vector<size_t>{0, 2}));
+        EXPECT_TRUE(memory[0].errors.contains(1));
+        EXPECT_TRUE(memory[1].features.empty());
+        EXPECT_EQ(memory[2].indices, (std::vector<size_t>{0}));
+        auto joined = memory[0].features;
+        joined.insert(joined.end(), memory[2].features.begin(), memory[2].features.end());
+        EXPECT_EQ(joined, batch);
+        EXPECT_EQ(encoder.workStats().decoded_images, before_batch.decoded_images + 1);
         fc.preprocess_backend = irt::PreprocessBackend::CUDA;
         RoiFeatureEncoder cuda_encoder(fc, weights);
         const auto        device_batch = cuda_encoder.extractAll({other, rectangle, polygon});

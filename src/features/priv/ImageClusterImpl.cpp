@@ -9,7 +9,6 @@
 #include "ImageFeatureExtractor.hpp"
 
 #include <inferrt/core/Exception.hpp>
-#include <inferrt/model/IModel.h>
 #include <opencv2/core.hpp>
 
 #include <algorithm>
@@ -153,21 +152,21 @@ public:
             return;
         }
 
-        const auto dims = image_extractor_.featureTensorShape();
-        if (dims.nbDims == 4 && dims.d[1] > 0 && dims.d[2] > 0 && dims.d[3] > 0)
+        const auto &dims = image_extractor_.featureTensorShape();
+        if (dims.rank() == 4 && dims[1] > 0 && dims[2] > 0 && dims[3] > 0)
         {
             layout_           = Layout::Nchw;
             local_samples_    = irt::checkedSizeToInt(
-                irt::checkedSizeMul(static_cast<size_t>(dims.d[2]), static_cast<size_t>(dims.d[3]),
+                irt::checkedSizeMul(static_cast<size_t>(dims[2]), static_cast<size_t>(dims[3]),
                                     "ImageCluster local feature samples"),
                 "ImageCluster local feature samples");
-            feature_channels_ = static_cast<int>(dims.d[1]);
+            feature_channels_ = static_cast<int>(dims[1]);
         }
-        else if (dims.nbDims == 3 && dims.d[1] > 0 && dims.d[2] > 0)
+        else if (dims.rank() == 3 && dims[1] > 0 && dims[2] > 0)
         {
             layout_           = Layout::RowsChannels;
-            local_samples_    = static_cast<int>(dims.d[1]);
-            feature_channels_ = static_cast<int>(dims.d[2]);
+            local_samples_    = static_cast<int>(dims[1]);
+            feature_channels_ = static_cast<int>(dims[2]);
         }
         else
         {
@@ -222,7 +221,7 @@ public:
         }
 
         const auto tensor = image_extractor_.extractFeatureTensorBatch(image_paths, begin, count);
-        if (tensor.dims.nbDims <= 0 || tensor.dims.d[0] != static_cast<int32_t>(count))
+        if (tensor.dims.rank() <= 0 || tensor.dims[0] != static_cast<int32_t>(count))
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "ImageCluster feature batch shape mismatch");
         }
@@ -248,10 +247,10 @@ private:
 
     std::vector<float> extractPcaNchwSample(const priv::FeatureTensorBatch &tensor, size_t batch_index) const
     {
-        const int batch    = static_cast<int>(tensor.dims.d[0]);
-        const int channels = static_cast<int>(tensor.dims.d[1]);
-        const int height   = static_cast<int>(tensor.dims.d[2]);
-        const int width    = static_cast<int>(tensor.dims.d[3]);
+        const int batch    = static_cast<int>(tensor.dims[0]);
+        const int channels = static_cast<int>(tensor.dims[1]);
+        const int height   = static_cast<int>(tensor.dims[2]);
+        const int width    = static_cast<int>(tensor.dims[3]);
         const auto sample_count = irt::checkedSizeMul(static_cast<size_t>(height), static_cast<size_t>(width),
                                                       "ImageCluster feature map samples");
         if (batch_index >= static_cast<size_t>(batch) || channels != feature_channels_
@@ -303,9 +302,9 @@ private:
 
     std::vector<float> extractPcaRowsSample(const priv::FeatureTensorBatch &tensor, size_t batch_index) const
     {
-        const int batch    = static_cast<int>(tensor.dims.d[0]);
-        const int rows     = static_cast<int>(tensor.dims.d[1]);
-        const int channels = static_cast<int>(tensor.dims.d[2]);
+        const int batch    = static_cast<int>(tensor.dims[0]);
+        const int rows     = static_cast<int>(tensor.dims[1]);
+        const int channels = static_cast<int>(tensor.dims[2]);
         if (batch_index >= static_cast<size_t>(batch) || rows != local_samples_ || channels != feature_channels_)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
@@ -333,10 +332,6 @@ private:
 ImageCluster::Impl::Impl(ImageClusterConfig config)
     : config_(std::move(config))
 {
-    if (!irt::model::isSupportedModel(config_.model_name))
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported model: %s", config_.model_name.c_str());
-    }
     if (config_.feature_name.empty())
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "feature name must not be empty");

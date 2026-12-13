@@ -5,7 +5,9 @@
 
 #include "priv/ModelShapeAdapter.hpp"
 
+#include <CudaDeviceScope.hpp>
 #include <NvInfer.h>
+#include <SAMStages.hpp>
 #include <cuda_runtime_api.h>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/Tensor.hpp>
@@ -20,9 +22,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <fstream>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <utility>
 
 namespace fs = std::filesystem;
@@ -35,12 +41,6 @@ using irt::model::DeviceBuffer;
 
 constexpr std::array<const char *, 5> kSamInputNames{
     "image", "point_coords", "point_labels", "mask_input", "has_mask_input",
-};
-
-constexpr std::array<const char *, 3> kSamOutputNames{
-    "masks",
-    "iou_predictions",
-    "low_res_masks",
 };
 
 struct PreprocessedSAMImage
@@ -81,8 +81,7 @@ void validateConfig(const SAMImagePredictorConfig &config)
     case irt::model::ModelPrecision::FP16:
         break;
     default:
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "Unsupported SAMImagePredictor model precision");
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported SAMImagePredictor model precision");
     }
 
     switch (config.resize_mode)
@@ -135,7 +134,8 @@ void validateImageInputShape(const nvinfer1::Dims &dims)
     if (dims.d[2] != dims.d[3])
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                              "SAMImagePredictor expects square image input, got %s", priv::tensorDimsToCsv(dims).c_str());
+                             "SAMImagePredictor expects square image input, got %s",
+                             priv::tensorDimsToCsv(dims).c_str());
     }
 }
 
@@ -176,7 +176,6 @@ PreprocessedSAMImage preprocessImage(const cv::Mat &image, int input_height, int
     output.resized_height = geometry.resized_height;
     if (device_model && backend == irt::PreprocessBackend::CUDA)
     {
-        irt::model::setCudaDevice(device);
         preparer.upload(image, stream);
         device_input.resize(size_t(input_height) * input_width * 3, irt::TensorDataType::F32);
         preparer.render(spec, static_cast<float *>(device_input.data()), device_input.size());
@@ -216,8 +215,7 @@ std::vector<float> makePointCoords(const SAMImagePrompt &prompt, const Preproces
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "SAM max point count must be positive");
     }
-    std::vector<float> coords(irt::checkedSizeMul(static_cast<size_t>(max_points), 2U, "SAM point coordinates"),
-                              0.0F);
+    std::vector<float> coords(irt::checkedSizeMul(static_cast<size_t>(max_points), 2U, "SAM point coordinates"), 0.0F);
     int                index = 0;
 
     auto add_point = [&](float x, float y)
@@ -349,22 +347,22 @@ std::vector<float> selectMaskChannels(const std::vector<float> &values, int sour
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "SAM mask plane dimensions must be positive");
     }
-    const size_t plane_size = irt::checkedSizeMul(static_cast<size_t>(height), static_cast<size_t>(width),
-                                                  "SAM mask plane");
-    const size_t expected   = irt::checkedSizeMul(static_cast<size_t>(source_count), plane_size, "SAM mask tensor");
+    const size_t plane_size
+        = irt::checkedSizeMul(static_cast<size_t>(height), static_cast<size_t>(width), "SAM mask plane");
+    const size_t expected = irt::checkedSizeMul(static_cast<size_t>(source_count), plane_size, "SAM mask tensor");
     if (values.size() != expected)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "SAM low_res_masks has %zu values, expected %zu",
                              values.size(), expected);
     }
 
-    const size_t selected_size = irt::checkedSizeMul(static_cast<size_t>(slice.count), plane_size,
-                                                     "SAM selected mask tensor");
+    const size_t selected_size
+        = irt::checkedSizeMul(static_cast<size_t>(slice.count), plane_size, "SAM selected mask tensor");
     std::vector<float> selected(selected_size);
     const auto         first = values.begin()
-                        + static_cast<std::ptrdiff_t>(irt::checkedSizeMul(static_cast<size_t>(slice.offset),
-                                                                          plane_size, "SAM mask offset"));
-    const auto         last = first + static_cast<std::ptrdiff_t>(selected_size);
+                     + static_cast<std::ptrdiff_t>(
+                           irt::checkedSizeMul(static_cast<size_t>(slice.offset), plane_size, "SAM mask offset"));
+    const auto last = first + static_cast<std::ptrdiff_t>(selected_size);
     std::copy(first, last, selected.begin());
     return selected;
 }
@@ -408,27 +406,6 @@ void validateOutputMaskShape(const nvinfer1::Dims &dims, const char *name)
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "SAM output %s must be 1xCxHxW, got %s", name,
                              priv::tensorDimsToCsv(dims).c_str());
     }
-}
-
-/**
- * @brief 查找张量名下标，未找到时使用默认下标。
- * @param names 张量名称列表。
- * @param name 目标张量名称。
- * @param fallback 未找到时使用的默认下标。
- * @return 实际张量下标。
- */
-size_t tensorIndexOrDefault(const std::vector<std::string> &names, const char *name, size_t fallback)
-{
-    const auto it = std::find(names.begin(), names.end(), name);
-    if (it != names.end())
-    {
-        return static_cast<size_t>(std::distance(names.begin(), it));
-    }
-    if (fallback >= names.size())
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "SAM output tensor %s is missing", name);
-    }
-    return fallback;
 }
 
 /**
@@ -513,8 +490,8 @@ void applyLowResMaskCleanup(std::vector<float> &masks, int mask_count, int heigh
         return;
     }
 
-    const size_t plane_size = irt::checkedSizeMul(static_cast<size_t>(height), static_cast<size_t>(width),
-                                                  "SAM cleanup mask plane");
+    const size_t plane_size
+        = irt::checkedSizeMul(static_cast<size_t>(height), static_cast<size_t>(width), "SAM cleanup mask plane");
     for (int mask_index = 0; mask_index < mask_count; ++mask_index)
     {
         auto   *data = masks.data() + static_cast<size_t>(mask_index) * plane_size;
@@ -540,11 +517,10 @@ void applyLowResMaskCleanup(std::vector<float> &masks, int mask_count, int heigh
 std::vector<float> resizeMasks(const std::vector<float> &low_res_masks, int mask_count, int low_res_height,
                                int low_res_width, const SAMMaskPostprocessGeometry &geometry)
 {
-    const size_t       output_plane = irt::checkedSizeMul(static_cast<size_t>(geometry.original_height),
-                                                          static_cast<size_t>(geometry.original_width),
-                                                          "SAM output mask plane");
-    const size_t       output_size = irt::checkedSizeMul(static_cast<size_t>(mask_count), output_plane,
-                                                         "SAM output masks");
+    const size_t output_plane
+        = irt::checkedSizeMul(static_cast<size_t>(geometry.original_height),
+                              static_cast<size_t>(geometry.original_width), "SAM output mask plane");
+    const size_t output_size = irt::checkedSizeMul(static_cast<size_t>(mask_count), output_plane, "SAM output masks");
     std::vector<float> output(output_size);
     const size_t       low_res_plane = irt::checkedSizeMul(static_cast<size_t>(low_res_height),
                                                            static_cast<size_t>(low_res_width), "SAM low-res mask plane");
@@ -585,331 +561,407 @@ std::vector<float> resizeMasks(const std::vector<float> &low_res_masks, int mask
 
 } // namespace
 
-/**
- * @brief SAMImagePredictor 的私有实现，隐藏模型运行时和缓冲区组织细节。
- */
+namespace {
+using irt::model::IModel;
+using irt::model::internal::CudaDeviceScope;
+
+void require(bool condition, const char *message)
+{
+    if (!condition)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "%s", message);
+}
+
+void validatePrompt(const SAMImagePrompt &prompt, const SAMImagePredictOptions &options)
+{
+    validateOptions(options);
+    require(std::isfinite(options.mask_threshold), "Non-finite SAM mask threshold");
+    auto validate = [&](float x, float y)
+    {
+        require(std::isfinite(x) && std::isfinite(y), "Expected finite SAM prompt coordinates");
+        if (prompt.coordinate_mode == SAMPromptCoordinateMode::NormalizedImage)
+            require(x >= 0 && x <= 1 && y >= 0 && y <= 1, "Expected normalized SAM coordinates in [0,1]");
+    };
+    if (prompt.box)
+    {
+        const auto &b = *prompt.box;
+        validate(b.x1, b.y1);
+        validate(b.x2, b.y2);
+        require(b.x1 < b.x2 && b.y1 < b.y2, "Expected a non-empty SAM box");
+    }
+    for (const auto &p : prompt.points)
+    {
+        validate(p.x, p.y);
+        require(p.label == 0 || p.label == 1, "Expected SAM point label 0 or 1");
+    }
+    for (float value : prompt.mask_input) require(std::isfinite(value), "Non-finite SAM mask input");
+}
+
+struct Port
+{
+    std::vector<float> host;
+    DeviceBuffer       device;
+
+    void allocate(size_t count, bool gpu)
+    {
+        host.resize(count);
+        if (gpu)
+            device.resize(count, TensorDataType::F32);
+    }
+
+    BufferView view(const std::string &name)
+    {
+        if (device.size())
+            return BufferView::fromBytes(device.data(), device.sizeBytes(), MemoryKind::DEVICE, name);
+        return BufferView::fromBytes(host.data(), host.size() * sizeof(float), MemoryKind::HOST, name);
+    }
+};
+
+struct EncodedFrame
+{
+    explicit EncodedFrame(int device)
+        : device(device)
+    {
+    }
+
+    ~EncodedFrame()
+    {
+        CudaDeviceScope scope(device, CudaDeviceScope::Cleanup{});
+        features.clear();
+    }
+
+    int                                 device;
+    PreprocessedSAMImage                geometry;
+    std::map<std::string, DeviceBuffer> features;
+    std::vector<BufferView>             feature_views;
+};
+
+class SamPlan
+{
+public:
+    explicit SamPlan(const SAMImagePredictorConfig &config)
+        : config_(config)
+        , device_(config.model_runtime.device() == model::ModelRuntime::Device::GPU
+                          || config.preprocess_backend == PreprocessBackend::CUDA
+                      ? config.model_runtime.deviceId()
+                      : -1)
+        , trt_(usesTensorRt(config.model_runtime))
+    {
+    }
+
+    ~SamPlan()
+    {
+        CudaDeviceScope scope(device_, CudaDeviceScope::Cleanup{});
+        preparer_.reset();
+        ports_.clear();
+        encoder_.reset();
+        model_.reset();
+    }
+
+    void load(const fs::path &path)
+    {
+        CudaDeviceScope scope(device_);
+        require(fs::is_regular_file(path), "SAM model file not found");
+        const auto ext = path.extension();
+        if (model::isModelWeightsFile(path))
+        {
+            require(trt_, "Native SAM stages require TensorRT");
+            using model::internal::SAMStage;
+            auto build = [&](SAMStage stage)
+            {
+                return model::internal::buildSAMStage(path, config_.model_name, config_.model_runtime,
+                                                      config_.model_precision, stage);
+            };
+            encoder_ = build(SAMStage::Encoder);
+            model_   = build(SAMStage::Decoder);
+        }
+        else
+        {
+            auto config = std::make_unique<model::IModelConfig>();
+            config->setRuntime(config_.model_runtime);
+            config->setPrecision(config_.model_precision);
+            model_ = model::CreateModel("onnx", std::move(config));
+            if (ext == ".onnx" && trt_)
+                model_->build(path.string());
+            else if (!trt_ || ext == ".engine")
+                model_->load(path.string());
+            else
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected a SAM engine or ONNX graph");
+        }
+        const auto inputs   = model_->inputs();
+        const auto features = encoder_ ? encoder_->outputs() : std::vector<TensorInfo>{};
+        require(inputs.size() == (encoder_ ? 4 + features.size() : 5), "Wrong SAM input count");
+        auto input = [&](const std::string &name) -> const TensorInfo &
+        {
+            auto it = std::find_if(inputs.begin(), inputs.end(), [&](const auto &in) { return in.name == name; });
+            if (it == inputs.end())
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Missing SAM input %s", name.c_str());
+            return *it;
+        };
+        for (size_t i = encoder_ ? 1 : 0; i < kSamInputNames.size(); ++i) input(kSamInputNames[i]);
+        for (const auto &feature : features)
+        {
+            const auto &port = input(feature.name);
+            require(port.desc.shape == feature.desc.shape && feature.desc.data_type == TensorDataType::F32
+                        && feature.desc.memory_kind == MemoryKind::DEVICE,
+                    "Incompatible SAM decoder feature");
+        }
+        auto shape = [&](const char *name)
+        {
+            return priv::toTensorRtDims(model_->tensorShape(name));
+        };
+        const auto image = priv::toTensorRtDims((encoder_ ? encoder_ : model_)->tensorShape("image"));
+        validateImageInputShape(image);
+        side_ = int(image.d[2]);
+        for (size_t i = 1; i < kSamInputNames.size(); ++i)
+            validatePromptInputShape(shape(kSamInputNames[i]), kSamInputNames[i]);
+        const auto coords = shape("point_coords"), labels = shape("point_labels"), mask = shape("mask_input");
+        require(
+            coords.d[2] == 2 && coords.d[3] == 1 && labels.d[1] == coords.d[1] && labels.d[2] == 1 && labels.d[3] == 1,
+            "Invalid SAM point tensor dimensions");
+        require(mask.d[1] == 1 && priv::tensorElementCount(shape("has_mask_input")) == 1,
+                "Invalid SAM mask input dimensions");
+        mask_elements_     = priv::tensorElementCount(mask);
+        max_points_        = int(coords.d[1]);
+        const auto outputs = model_->outputs();
+        auto       has     = [&](const std::string &name)
+        {
+            return std::any_of(outputs.begin(), outputs.end(), [&](const auto &t) { return t.name == name; });
+        };
+        require(has("iou_predictions") && (has("masks") || has("low_res_masks")), "Missing SAM outputs");
+        mask_name_       = has("low_res_masks") ? "low_res_masks" : "masks";
+        const auto masks = shape(mask_name_.c_str());
+        validateOutputMaskShape(masks, mask_name_.c_str());
+        require(priv::tensorElementCount(shape("iou_predictions")) == size_t(masks.d[1]),
+                "SAM mask and IoU counts differ");
+        (void)resolveMaskChannelSlice(int(masks.d[1]), SAMMaskOutputMode::Single);
+        count_  = int(masks.d[1]);
+        height_ = int(masks.d[2]);
+        width_  = int(masks.d[3]);
+        for (const auto &list : {inputs, outputs})
+            for (const auto &info : list)
+            {
+                require(info.desc.data_type == TensorDataType::F32
+                            && info.desc.memory_kind == (trt_ ? MemoryKind::DEVICE : MemoryKind::HOST),
+                        "Expected matching SAM float32 ports");
+                if (std::none_of(features.begin(), features.end(), [&](const auto &f) { return f.name == info.name; }))
+                    ports_[info.name].allocate(model_->tensorShape(info.name).elementCount(), trt_);
+            }
+        if (encoder_)
+            ports_["image"].device.resize(encoder_->tensorShape("image").elementCount(), TensorDataType::F32);
+    }
+
+    bool canEncode() const noexcept
+    {
+        return bool(encoder_);
+    }
+
+    uint64_t encodingCount() const noexcept
+    {
+        return encodings_.load();
+    }
+
+    std::shared_ptr<EncodedFrame> encode(const cv::Mat &image)
+    {
+        if (!encoder_)
+            throw Exception(Status::INVALID_OPERATION, "This five-input SAM graph cannot encode independently");
+        std::lock_guard lock(mutex_);
+        CudaDeviceScope scope(device_);
+        return prepareLocked(image);
+    }
+
+    SAMImagePrediction predict(const cv::Mat &image, const SAMImagePrompt &prompt,
+                               const SAMImagePredictOptions &options)
+    {
+        checkPrompt(prompt, options);
+        std::lock_guard lock(mutex_);
+        CudaDeviceScope scope(device_);
+        auto            frame = prepareLocked(image);
+        return decodeLocked(*frame, prompt, options);
+    }
+
+    SAMImagePrediction decode(const EncodedFrame &frame, const SAMImagePrompt &prompt,
+                              const SAMImagePredictOptions &options)
+    {
+        checkPrompt(prompt, options);
+        std::lock_guard lock(mutex_);
+        CudaDeviceScope scope(device_);
+        return decodeLocked(frame, prompt, options);
+    }
+
+private:
+    void checkPrompt(const SAMImagePrompt &prompt, const SAMImagePredictOptions &options) const
+    {
+        validatePrompt(prompt, options);
+        require(prompt.points.size() + (prompt.box ? 2 : 0) <= size_t(max_points_), "Too many SAM prompt points");
+        require(prompt.mask_input.empty() || prompt.mask_input.size() == mask_elements_, "Invalid SAM mask input size");
+    }
+
+    std::shared_ptr<EncodedFrame> prepareLocked(const cv::Mat &image)
+    {
+        require(!image.empty() && image.dims == 2 && image.type() == CV_8UC3, "Expected a BGR uint8 image");
+        auto &source = encoder_ ? encoder_ : model_;
+        auto  stream = trt_ ? reinterpret_cast<cudaStream_t>(source->resolveExecutionStream()) : nullptr;
+        auto &pixels = ports_.at("image");
+        auto  result = std::make_shared<EncodedFrame>(device_);
+        std::vector<BufferView> bindings;
+        if (encoder_)
+        {
+            for (const auto &output : encoder_->outputs())
+            {
+                auto &buffer = result->features[output.name];
+                buffer.resize(output.desc.shape.elementCount(), TensorDataType::F32);
+                bindings.push_back(
+                    BufferView::fromBytes(buffer.data(), buffer.sizeBytes(), MemoryKind::DEVICE, output.name));
+            }
+        }
+        try
+        {
+            result->feature_views = bindings;
+            result->geometry
+                = preprocessImage(image, side_, side_, config_.resize_mode, config_.preprocess_backend, preparer_,
+                                  pixels.device, trt_, config_.model_runtime.deviceId(), stream);
+            if (!result->geometry.tensor.empty())
+            {
+                pixels.host = std::move(result->geometry.tensor);
+                if (encoder_)
+                    checkCuda(cudaMemcpyAsync(pixels.device.data(), pixels.host.data(), pixels.device.sizeBytes(),
+                                              cudaMemcpyHostToDevice, stream),
+                              "Upload SAM image");
+            }
+            if (encoder_)
+            {
+                bindings.push_back(pixels.view("image"));
+                encoder_->infer(bindings);
+                ++encodings_;
+            }
+        }
+        catch (...)
+        {
+            if (stream)
+                (void)cudaStreamSynchronize(stream);
+            throw;
+        }
+        return result;
+    }
+
+    SAMImagePrediction decodeLocked(const EncodedFrame &encoded, const SAMImagePrompt &prompt,
+                                    const SAMImagePredictOptions &options)
+    {
+        const auto &frame              = encoded.geometry;
+        ports_.at("point_coords").host = makePointCoords(prompt, frame, max_points_);
+        ports_.at("point_labels").host = makePointLabels(prompt, max_points_);
+        auto &mask                     = ports_.at("mask_input").host;
+        if (prompt.mask_input.empty())
+            std::fill(mask.begin(), mask.end(), 0.f);
+        else
+        {
+            mask = prompt.mask_input;
+        }
+        ports_.at("has_mask_input").host.front() = prompt.mask_input.empty() ? 0.f : 1.f;
+        std::vector<BufferView> bindings;
+        for (auto &[name, port] : ports_)
+            if (!encoder_ || name != "image")
+                bindings.push_back(port.view(name));
+        bindings.insert(bindings.end(), encoded.feature_views.begin(), encoded.feature_views.end());
+        auto stream = trt_ ? reinterpret_cast<cudaStream_t>(model_->resolveExecutionStream()) : nullptr;
+        try
+        {
+            if (trt_)
+                for (const auto *name : kSamInputNames)
+                {
+                    if ((encoder_ || config_.preprocess_backend == PreprocessBackend::CUDA)
+                        && std::string_view(name) == "image")
+                        continue;
+                    auto &p = ports_.at(name);
+                    checkCuda(cudaMemcpyAsync(p.device.data(), p.host.data(), p.device.sizeBytes(),
+                                              cudaMemcpyHostToDevice, stream),
+                              "Upload SAM input");
+                }
+            model_->infer(bindings);
+            if (trt_)
+                for (const auto &name : {mask_name_, std::string("iou_predictions")})
+                {
+                    auto &p = ports_.at(name);
+                    checkCuda(cudaMemcpy(p.host.data(), p.device.data(), p.device.sizeBytes(), cudaMemcpyDeviceToHost),
+                              "Read SAM output");
+                }
+        }
+        catch (...)
+        {
+            if (stream)
+                (void)cudaStreamSynchronize(stream);
+            throw;
+        }
+        SAMMaskPostprocessGeometry geometry{
+            frame.original_width, frame.original_height, side_, side_, frame.resized_width,
+            frame.resized_height, config_.resize_mode};
+        return SAMImagePredictor::postprocessMasks(ports_.at(mask_name_).host, count_, height_, width_,
+                                                   ports_.at("iou_predictions").host, geometry, options);
+    }
+
+    SAMImagePredictorConfig     config_;
+    int                         device_;
+    bool                        trt_;
+    size_t                      mask_elements_{};
+    std::mutex                  mutex_;
+    std::unique_ptr<IModel>     model_, encoder_;
+    std::atomic<uint64_t>       encodings_{0};
+    model::ImagePreprocessor    preparer_;
+    std::map<std::string, Port> ports_;
+    int                         side_{}, max_points_{}, count_{}, height_{}, width_{};
+    std::string                 mask_name_;
+};
+} // namespace
+
 class SAMImagePredictor::Impl
 {
 public:
-    /**
-     * @brief 构造私有实现并校验配置。
-     * @param config 预测器配置。
-     */
     explicit Impl(SAMImagePredictorConfig config)
         : config_(std::move(config))
     {
         validateConfig(config_);
-        if (config_.preprocess_backend == irt::PreprocessBackend::CUDA)
-            irt::model::setCudaDevice(config_.model_runtime.deviceId());
-        resize_mode_ = config_.resize_mode;
     }
 
-    /**
-     * @brief 析构私有实现并先释放模型上下文。
-     */
-    ~Impl()
+    void load(const fs::path &path)
     {
-        preparer_.reset();
-        model_.reset();
+        auto next = std::make_shared<SamPlan>(config_);
+        next->load(path);
+        current_.store(std::move(next));
     }
 
-    /**
-     * @brief 构建或加载 SAM 模型并校验 I/O 契约。
-     * @param weights_file 权重、engine 或图模型文件路径。
-     */
-    void load(const fs::path &weights_file)
+    std::shared_ptr<SamPlan> current() const
     {
-        auto model_config = std::make_unique<irt::model::IModelConfig>();
-        model_config->setRuntime(config_.model_runtime);
-        model_config->setPrecision(config_.model_precision);
-
-        const std::string runtime_model_name = usesTensorRt(config_.model_runtime) ? config_.model_name : "onnx";
-        preparer_.reset();
-        model_                               = irt::model::CreateModel(runtime_model_name, std::move(model_config));
-        if (!model_)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to create SAM model: %s",
-                                 runtime_model_name.c_str());
-        }
-
-        model_->setLogLevel(irt::model::LogLevel::Info);
-        model_->buildOrLoad(weights_file.string());
-
-        input_names_ = model_->ioTensorNames(irt::TensorIOMode::Input);
-        if (input_names_.size() != kSamInputNames.size())
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "SAMImagePredictor expects the 5-input SAM contract");
-        }
-        for (size_t i = 0; i < kSamInputNames.size(); ++i)
-        {
-            if (input_names_[i] != kSamInputNames[i])
-            {
-                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                     "SAMImagePredictor input %zu must be %s, got %s", i, kSamInputNames[i],
-                                     input_names_[i].c_str());
-            }
-        }
-
-        output_names_ = model_->ioTensorNames(irt::TensorIOMode::Output);
-        if (output_names_.size() < 2)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "SAMImagePredictor expects SAM mask and IoU outputs");
-        }
-
-        image_dims_ = priv::toTensorRtDims(model_->tensorShape(input_names_[0]));
-        validateImageInputShape(image_dims_);
-        prompt_coords_dims_ = priv::toTensorRtDims(model_->tensorShape(input_names_[1]));
-        prompt_labels_dims_ = priv::toTensorRtDims(model_->tensorShape(input_names_[2]));
-        mask_input_dims_    = priv::toTensorRtDims(model_->tensorShape(input_names_[3]));
-        has_mask_dims_      = priv::toTensorRtDims(model_->tensorShape(input_names_[4]));
-        validatePromptInputShape(prompt_coords_dims_, input_names_[1].c_str());
-        validatePromptInputShape(prompt_labels_dims_, input_names_[2].c_str());
-        validatePromptInputShape(mask_input_dims_, input_names_[3].c_str());
-        validatePromptInputShape(has_mask_dims_, input_names_[4].c_str());
-        if (prompt_coords_dims_.d[2] != 2)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "SAM point_coords must have XY dimension 2");
-        }
-        if (prompt_labels_dims_.d[1] != prompt_coords_dims_.d[1])
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "SAM point_labels must match point_coords max point count");
-        }
-        if (mask_input_dims_.d[1] != 1)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "SAM mask_input must have one channel");
-        }
-
-        ready_ = true;
+        auto plan = current_.load();
+        if (!plan)
+            throw Exception(Status::INVALID_OPERATION, "Load SAM before prediction");
+        return plan;
     }
 
-    /**
-     * @brief 对单张图像执行模型推理和 mask 后处理。
-     * @param image_path 输入图像路径。
-     * @param prompt 用户 prompt。
-     * @param options mask 后处理选项。
-     * @return SAM 单图预测结果。
-     */
-    SAMImagePrediction predict(const fs::path &image_path, const SAMImagePrompt &prompt,
-                               const SAMImagePredictOptions &options)
-    {
-        validateOptions(options);
-        if (!ready_ || !model_)
-        {
-            throw irt::Exception(irt::Status::INVALID_OPERATION,
-                                 "SAMImagePredictor must be loaded before predict");
-        }
-
-        cv::Mat image = cv::imread(image_path.string(), cv::IMREAD_COLOR);
-        if (image.empty())
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to load image: %s",
-                                 image_path.string().c_str());
-        }
-
-        const int input_height = static_cast<int>(image_dims_.d[2]);
-        const int input_width  = static_cast<int>(image_dims_.d[3]);
-        auto      preprocessed = preprocessImage(
-            image, input_height, input_width, resize_mode_, config_.preprocess_backend, preparer_, device_image_,
-            usesTensorRt(config_.model_runtime), config_.model_runtime.deviceId(),
-            usesTensorRt(config_.model_runtime) ? reinterpret_cast<cudaStream_t>(model_->resolveExecutionStream())
-                                                     : nullptr);
-
-        const int max_points   = static_cast<int>(prompt_coords_dims_.d[1]);
-        auto      point_coords = makePointCoords(prompt, preprocessed, max_points);
-        auto      point_labels = makePointLabels(prompt, max_points);
-
-        const size_t       mask_input_count = priv::tensorElementCount(mask_input_dims_);
-        std::vector<float> mask_input(mask_input_count, 0.0F);
-        std::vector<float> has_mask_input(priv::tensorElementCount(has_mask_dims_),
-                                          prompt.mask_input.empty() ? 0.0F : 1.0F);
-        if (!prompt.mask_input.empty())
-        {
-            if (prompt.mask_input.size() != mask_input_count)
-            {
-                throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "SAM mask_input has %zu values, expected %zu",
-                                     prompt.mask_input.size(), mask_input_count);
-            }
-            mask_input = prompt.mask_input;
-        }
-
-        const std::vector<std::vector<float> *> input_vectors{
-            &preprocessed.tensor, &point_coords, &point_labels, &mask_input, &has_mask_input,
-        };
-
-        std::vector<std::vector<float>> output_vectors(output_names_.size());
-        for (size_t i = 0; i < output_names_.size(); ++i)
-        {
-            output_vectors[i].resize(priv::tensorElementCount(priv::toTensorRtDims(model_->tensorShape(output_names_[i]))));
-        }
-
-        runModel(input_vectors, output_vectors);
-
-        const size_t mask_output_index = tensorIndexOrDefault(output_names_, kSamOutputNames[0], 0);
-        const size_t iou_output_index
-            = tensorIndexOrDefault(output_names_, kSamOutputNames[1], std::min<size_t>(1, output_names_.size() - 1));
-        const size_t low_res_output_index
-            = output_names_.size() > 2 ? tensorIndexOrDefault(output_names_, kSamOutputNames[2], 2) : mask_output_index;
-
-        const auto low_res_dims =
-            priv::toTensorRtDims(model_->tensorShape(output_names_[low_res_output_index]));
-        validateOutputMaskShape(low_res_dims, output_names_[low_res_output_index].c_str());
-        const int mask_count     = static_cast<int>(low_res_dims.d[1]);
-        const int low_res_height = static_cast<int>(low_res_dims.d[2]);
-        const int low_res_width  = static_cast<int>(low_res_dims.d[3]);
-
-        SAMMaskPostprocessGeometry geometry;
-        geometry.original_width  = preprocessed.original_width;
-        geometry.original_height = preprocessed.original_height;
-        geometry.model_width     = input_width;
-        geometry.model_height    = input_height;
-        geometry.resized_width   = preprocessed.resized_width;
-        geometry.resized_height  = preprocessed.resized_height;
-        geometry.resize_mode     = resize_mode_;
-
-        (void)mask_output_index;
-        return SAMImagePredictor::postprocessMasks(output_vectors[low_res_output_index], mask_count, low_res_height,
-                                                   low_res_width, output_vectors[iou_output_index], geometry, options);
-    }
-
-    /**
-     * @brief 查询模型是否已经加载完成。
-     * @return 已加载时返回 true。
-     */
     bool isReady() const noexcept
     {
-        return ready_;
+        return bool(current_.load());
     }
 
-    /**
-     * @brief 获取预测器配置。
-     * @return 配置常量引用。
-     */
+    bool canEncode() const noexcept
+    {
+        auto plan = current_.load();
+        return plan && plan->canEncode();
+    }
+
+    uint64_t encodingCount() const noexcept
+    {
+        auto plan = current_.load();
+        return plan ? plan->encodingCount() : 0;
+    }
+
     const SAMImagePredictorConfig &config() const noexcept
     {
         return config_;
     }
 
 private:
-    /**
-     * @brief 执行一次 SAM 模型推理。
-     * @param input_vectors 主机侧输入数组列表。
-     * @param output_vectors 主机侧输出数组列表，函数会写入推理结果。
-     */
-    void runModel(const std::vector<std::vector<float> *> &input_vectors,
-                  std::vector<std::vector<float>>         &output_vectors)
-    {
-        const auto input_names  = model_->ioTensorNames(irt::TensorIOMode::Input);
-        const auto output_names = model_->ioTensorNames(irt::TensorIOMode::Output);
-        if (input_names.size() != input_vectors.size() || output_names.size() != output_vectors.size())
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "SAM model I/O count does not match predictor bindings");
-        }
-
-        const bool use_trt = usesTensorRt(config_.model_runtime);
-        if (!use_trt)
-        {
-            std::vector<irt::BufferView> buffers;
-            buffers.reserve(input_vectors.size() + output_vectors.size());
-            for (size_t index = 0; index < input_vectors.size(); ++index)
-            {
-                const auto *input = input_vectors[index];
-                buffers.push_back(irt::BufferView::fromBytes(
-                    const_cast<float *>(input->data()),
-                    irt::checkedSizeMul(input->size(), sizeof(float), "SAM host input bytes"),
-                    irt::MemoryKind::HOST, input_names[index]));
-            }
-            for (size_t index = 0; index < output_vectors.size(); ++index)
-            {
-                auto &output = output_vectors[index];
-                buffers.push_back(irt::BufferView::fromBytes(
-                    output.data(), irt::checkedSizeMul(output.size(), sizeof(float), "SAM host output bytes"),
-                    irt::MemoryKind::HOST, output_names[index]));
-            }
-            model_->infer(buffers, 0, false);
-            return;
-        }
-
-        irt::model::setCudaDevice(config_.model_runtime.deviceId());
-        const auto stream_handle = model_->resolveExecutionStream();
-        const auto stream        = reinterpret_cast<cudaStream_t>(stream_handle);
-        if (stream == nullptr)
-        {
-            throw irt::Exception(irt::Status::INVALID_OPERATION,
-                                 "TensorRT SAM prediction requires a valid CUDA stream");
-        }
-        std::vector<DeviceBuffer> device_inputs;
-        std::vector<DeviceBuffer> device_outputs;
-        std::vector<irt::BufferView> buffers;
-        device_inputs.reserve(input_vectors.size());
-        device_outputs.reserve(output_vectors.size());
-        buffers.reserve(input_vectors.size() + output_vectors.size());
-
-        for (size_t index = 0; index < input_vectors.size(); ++index)
-        {
-            const auto *input = input_vectors[index];
-            if (index == 0 && config_.preprocess_backend == irt::PreprocessBackend::CUDA)
-            {
-                device_inputs.emplace_back();
-                buffers.push_back(irt::BufferView::fromBytes(device_image_.data(), device_image_.sizeBytes(),
-                                                             irt::MemoryKind::DEVICE, input_names[index]));
-                continue;
-            }
-            device_inputs.emplace_back(input->size(), irt::TensorDataType::F32);
-            buffers.push_back(irt::BufferView::fromBytes(device_inputs.back().data(), device_inputs.back().sizeBytes(),
-                                                         irt::MemoryKind::DEVICE, input_names[index]));
-        }
-        for (size_t index = 0; index < output_vectors.size(); ++index)
-        {
-            const auto &output = output_vectors[index];
-            device_outputs.emplace_back(output.size(), irt::TensorDataType::F32);
-            buffers.push_back(irt::BufferView::fromBytes(device_outputs.back().data(),
-                                                         device_outputs.back().sizeBytes(), irt::MemoryKind::DEVICE,
-                                                         output_names[index]));
-        }
-
-        for (size_t i = 0; i < input_vectors.size(); ++i)
-        {
-            const auto *input = input_vectors[i];
-            if (i == 0 && config_.preprocess_backend == irt::PreprocessBackend::CUDA)
-                continue;
-            checkCuda(cudaMemcpyAsync(device_inputs[i].data(), input->data(),
-                                      irt::checkedSizeMul(input->size(), sizeof(float), "SAM H2D bytes"),
-                                      cudaMemcpyHostToDevice, stream),
-                      "cudaMemcpyAsync(SAM predictor input)");
-        }
-
-        model_->infer(buffers, stream_handle, true);
-
-        for (size_t i = 0; i < output_vectors.size(); ++i)
-        {
-            auto &output = output_vectors[i];
-            checkCuda(cudaMemcpyAsync(output.data(), device_outputs[i].data(),
-                                      irt::checkedSizeMul(output.size(), sizeof(float), "SAM D2H bytes"),
-                                      cudaMemcpyDeviceToHost, stream),
-                      "cudaMemcpyAsync(SAM predictor output)");
-        }
-        checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(SAM predictor)");
-    }
-
-    irt::model::ImagePreprocessor preparer_;
-    DeviceBuffer                  device_image_;
-    SAMImagePredictorConfig config_{};                                       ///< 预测器配置。
-    SAMImageResizeMode      resize_mode_{SAMImageResizeMode::StretchSquare}; ///< 预处理和后处理几何模式。
-    bool                    ready_{false};                                   ///< 模型是否已经加载完成。
-
-    std::unique_ptr<irt::model::IModel> model_;        ///< SAM 推理模型。
-    std::vector<std::string>            input_names_;  ///< 模型输入张量名称列表。
-    std::vector<std::string>            output_names_; ///< 模型输出张量名称列表。
-
-    nvinfer1::Dims image_dims_{};         ///< 图像输入张量形状。
-    nvinfer1::Dims prompt_coords_dims_{}; ///< point_coords 输入张量形状。
-    nvinfer1::Dims prompt_labels_dims_{}; ///< point_labels 输入张量形状。
-    nvinfer1::Dims mask_input_dims_{};    ///< mask_input 输入张量形状。
-    nvinfer1::Dims has_mask_dims_{};      ///< has_mask_input 输入张量形状。
+    SAMImagePredictorConfig               config_;
+    std::atomic<std::shared_ptr<SamPlan>> current_;
 };
 
 /**
@@ -948,6 +1000,35 @@ void SAMImagePredictor::load(const fs::path &weights_file)
     impl_->load(weights_file);
 }
 
+struct SAMImageSession::Impl
+{
+    std::shared_ptr<SamPlan>      plan;
+    std::shared_ptr<EncodedFrame> frame;
+};
+
+SAMImagePrediction SAMImageSession::predict(const SAMImagePrompt &prompt, const SAMImagePredictOptions &options) const
+{
+    return impl_->plan->decode(*impl_->frame, prompt, options);
+}
+
+bool SAMImagePredictor::canEncode() const noexcept
+{
+    return impl_ && impl_->canEncode();
+}
+
+uint64_t SAMImagePredictor::encodingCount() const noexcept
+{
+    return impl_ ? impl_->encodingCount() : 0;
+}
+
+SAMImageSession SAMImagePredictor::encode(const cv::Mat &image)
+{
+    auto session   = std::make_shared<SAMImageSession::Impl>();
+    session->plan  = impl_->current();
+    session->frame = session->plan->encode(image);
+    return SAMImageSession(std::move(session));
+}
+
 /**
  * @brief 对单张图像执行 prompt 分割预测。
  * @param image_path 输入图像路径。
@@ -958,7 +1039,19 @@ void SAMImagePredictor::load(const fs::path &weights_file)
 SAMImagePrediction SAMImagePredictor::predict(const fs::path &image_path, const SAMImagePrompt &prompt,
                                               const SAMImagePredictOptions &options)
 {
-    return impl_->predict(image_path, prompt, options);
+    std::ifstream input(image_path, std::ios::binary);
+    if (!input)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to open SAM image");
+    std::vector<unsigned char> bytes{std::istreambuf_iterator<char>(input), {}};
+    if (bytes.empty())
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Empty SAM image");
+    return predict(cv::imdecode(bytes, cv::IMREAD_COLOR), prompt, options);
+}
+
+SAMImagePrediction SAMImagePredictor::predict(const cv::Mat &image, const SAMImagePrompt &prompt,
+                                              const SAMImagePredictOptions &options)
+{
+    return impl_->current()->predict(image, prompt, options);
 }
 
 /**

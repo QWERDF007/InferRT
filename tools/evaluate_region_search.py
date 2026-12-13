@@ -27,9 +27,11 @@ def iou(a, b):
 
 
 def same_image(a, b):
-    if 'image_id' in a and 'image_id' in b:
+    if all(type(item.get('image_id')) is int and item['image_id'] >= 0 for item in (a, b)):
         return a['image_id'] == b['image_id']
-    return path_key(a.get('source_path', '')) == path_key(b.get('source_path', ''))
+    if all(isinstance(item.get('source_path'), str) and item['source_path'] for item in (a, b)):
+        return path_key(a['source_path']) == path_key(b['source_path'])
+    raise ValueError('boxes need comparable image IDs or source paths')
 
 
 def percentile(values, p):
@@ -62,6 +64,8 @@ def match_targets(predictions, targets, threshold):
 
 
 def evaluate(annotations, responses, k=20, threshold=0.5):
+    if k < 1 or not 0 < threshold <= 1:
+        raise ValueError('expected positive k and IoU threshold in (0,1]')
     indexed = {}
     for response in responses:
         qid = response['request_id']
@@ -83,9 +87,14 @@ def evaluate(annotations, responses, k=20, threshold=0.5):
             return not (own and same_image(p, own) and iou(p['bbox'], own['bbox']) >= 0.5)
         predictions = [p for p in raw[:k] if eligible(p)]
         found = match_targets(predictions, targets, threshold)
+        effective = [p for p in raw if eligible(p)][:k]
+        effective_hits = match_targets(effective, targets, threshold)
+        effective_first = next((i for i, p in enumerate(effective, 1) if match_targets([p], targets, threshold)), None)
         top3 = [p for p in raw[:3] if eligible(p)]
         first_rank = next((i + 1 for i, p in enumerate(raw[:k]) if eligible(p) and match_targets([p], targets, threshold)), None)
         row = {'request_id': qid, 'tags': query.get('tags', []), 'status': response['status'],
+               'effective_retrieved_pairs': len(effective_hits), 'effective_first_hit_rank': effective_first,
+               'effective_recall_at_k': len(effective_hits) / len(targets) if targets else None,
                'positive_pairs': len(targets), 'retrieved_pairs': len(found), 'first_hit_rank': first_rank,
                'hit_at_3': bool(match_targets(top3, targets, threshold)),
                'decision': response.get('decision', 'unknown'), 'predictions_at_k': len(predictions), 'recall_at_k': len(found) / len(targets) if targets else None}
@@ -125,9 +134,12 @@ def evaluate(annotations, responses, k=20, threshold=0.5):
                 'micro_precision_at_returned_k': sum(x['retrieved_pairs'] for x in precisions) / sum(x['predictions_at_k'] for x in precisions) if precisions else None,
                 'queries': len(items), 'completed': sum(x['status'] == 'completed' for x in items),
                 'positive_pairs': pairs, 'recall_at_k': sum(x['retrieved_pairs'] for x in items) / pairs if pairs else None,
+                'effective_recall_at_k': sum(x['effective_retrieved_pairs'] for x in items) / pairs if pairs else None,
+                'effective_hit_at_k': sum(bool(x['effective_retrieved_pairs']) for x in positives) / len(positives) if positives else None,
                 'query_hit_at_3': sum(x['hit_at_3'] for x in positives) / len(positives) if positives else None,
                 'mrr_at_k': statistics.mean(1 / x['first_hit_rank'] if x['first_hit_rank'] else 0 for x in positives) if positives else None,
                 'wall_p50_ms': percentile(latency, .5), 'wall_p95_ms': percentile(latency, .95),
+                'wall_p99_ms': percentile(latency, .99),
                 'incomplete_or_missing': sum(x['status'] != 'completed' for x in items), **stages}
     tags = sorted({t for row in rows for t in row['tags']})
     return {'measurement': 'provided_response_files', 'k': k, 'iou_threshold': threshold,

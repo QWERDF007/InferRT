@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace irt::features {
@@ -67,7 +68,7 @@ struct RoiPatchConfig
     int                     max_batch{50};                           ///< Max dynamic batch size (1..50).
     model::ModelPrecision   precision{model::ModelPrecision::FP16};  ///< Inference precision (FP32, FP16, or FP8).
     float                   shape_weight{-1.0f};                     ///< Area-IoU penalty weight; <0 selects method default, [0,1] overrides.
-    std::filesystem::path   cache_dir{};                             ///< Optional cache directory; empty places beside weights.
+    std::filesystem::path   cache_dir{};                             ///< Optional cache root overriding the user cache.
     irt::PreprocessBackend  preprocess_backend{irt::PreprocessBackend::CUDA};
     RoiPatchCalibrationMode calibration_mode{RoiPatchCalibrationMode::Sampled}; ///< FP8 calibration sampling mode.
     int                     max_calibration_samples{256};            ///< Max ROIs sampled when calibration_mode is Sampled.
@@ -75,21 +76,42 @@ struct RoiPatchConfig
 
 /** GPU-resident gallery. ROI coordinates refer to the supplied image; paths are ignored.
  *  Accepts a serialized TensorRT engine (Stretch/Letterbox) or model weights
- *  (.wts/.safetensors/.pt/.pth), automatically building and caching the engine or local encoder. Calls are serial. */
+ *  (.wts/.safetensors/.pt/.pth), automatically building and caching the engine or local encoder. Calls on one instance are serialized. */
 class INFERRT_FEATURES_API RoiPatchLibrary
 {
 public:
     explicit RoiPatchLibrary(const std::filesystem::path &model_file, int device = 0);
     RoiPatchLibrary(const std::filesystem::path &weights_file, RoiPatchConfig config, int device = 0);
     ~RoiPatchLibrary();
-    /// Explicitly calibrate FP8 activation scales from representative frames (no-op for FP16/FP32 or cached engines).
-    void                                  calibrate(const std::vector<RoiPatchCalibrationFrame> &frames);
+    /// Calibrate FP8 from weights and representative frames before append. Reject changes to a populated bank.
+    /// FP16/FP32 ignore this request. An engine cache never selects calibration samples.
+    void calibrate(const std::vector<RoiPatchCalibrationFrame> &frames);
     /// Save the independent FP16/FP8 gallery; the TensorRT engine is not embedded.
-    void                                  saveIndex(const std::filesystem::path &path) const;
+    void saveIndex(const std::filesystem::path &path) const;
     /// Replace this gallery only after validating its format, engine fingerprint and payload.
-    void                                  loadIndex(const std::filesystem::path &path);
-    void                                  append(const cv::Mat &image, const std::vector<RoiFeatureItem> &items);
-    /// K=1..50; returns up to K samples per ROI, sorted by score with insertion order breaking ties.
+    void loadIndex(const std::filesystem::path &path);
+    void append(const cv::Mat &image, const std::vector<RoiFeatureItem> &items);
+
+    /// Owns immutable device vectors, independent of the frame, encoder and gallery.
+    class Query
+    {
+        friend class RoiPatchLibrary;
+        struct Data;
+
+        explicit Query(std::shared_ptr<const Data> data)
+            : data_(std::move(data))
+        {
+        }
+
+        std::shared_ptr<const Data> data_;
+    };
+
+    /// Query IDs are ignored. Rows keep input order. An encoder does not need an attached gallery.
+    Query                                 encode(const cv::Mat &image, const std::vector<RoiFeatureItem> &queries);
+    /// Reuse on the same device with compatible descriptors and FP8 scales.
+    std::vector<std::vector<RoiPatchHit>> search(const Query &query, int top_k = 1);
+    /// K=1..50. Returns up to K finite matches per ROI, breaking ties by insertion order.
+    /// A row is empty when no candidate has both finite class and refinement scores.
     std::vector<std::vector<RoiPatchHit>> search(const cv::Mat &image, const std::vector<RoiFeatureItem> &queries,
                                                  int top_k = 1);
     /** Assignments follow append order; distance is one minus the mean of both directional patch scores. */
@@ -97,6 +119,7 @@ public:
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    struct State;
+    std::unique_ptr<State> state_;
 };
 } // namespace irt::features

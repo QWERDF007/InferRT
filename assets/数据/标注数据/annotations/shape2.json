@@ -1,0 +1,316 @@
+{
+  "flags": {},
+  "imageData": null,
+  "imageHeight": 2000,
+  "imagePath": "shape2.jpg",
+  "imageWidth": 3703,
+  "shapes": [
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          949.7176375404531,
+          75.7479773462782
+        ],
+        [
+          1408.0987055016183,
+          237.52953074433645
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          952.7135922330098,
+          243.52144012944973
+        ],
+        [
+          1417.0865695792882,
+          417.2868122977345
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          934.73786407767,
+          452.09580838323353
+        ],
+        [
+          1387.1270226537217,
+          607.7844311377246
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          940.7297734627832,
+          613.7724550898204
+        ],
+        [
+          1393.118932038835,
+          772.4550898203593
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          922.7540453074434,
+          787.4251497005988
+        ],
+        [
+          1378.1391585760518,
+          949.1017964071856
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          892.794498381877,
+          970.0598802395209
+        ],
+        [
+          1348.1796116504854,
+          1125.748502994012
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          916.7621359223301,
+          1131.7365269461077
+        ],
+        [
+          1369.151294498382,
+          1293.4131736526945
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          901.782362459547,
+          1308.3832335329341
+        ],
+        [
+          1360.163430420712,
+          1464.0718562874251
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          919.7580906148868,
+          1473.0538922155688
+        ],
+        [
+          1390.1229773462783,
+          1628.7425149700598
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          922.7540453074434,
+          1640.7185628742513
+        ],
+        [
+          1381.1351132686086,
+          1799.4011976047902
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          2324.3333333333335,
+          446.1598440545809
+        ],
+        [
+          2786.3333333333335,
+          596.4132553606238
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          2342.666666666667,
+          618.401559454191
+        ],
+        [
+          2791.025797580234,
+          775.9844054580897
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          2348.9661202185794,
+          787.2104637336504
+        ],
+        [
+          2762.0612021857924,
+          943.7205707491082
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          2332.2754098360656,
+          956.2413793103449
+        ],
+        [
+          2772.4928961748633,
+          1112.7514863258027
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          2328.102732240437,
+          1121.0986920332937
+        ],
+        [
+          2755.8021857923495,
+          1277.6087990487515
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          2303.0666666666666,
+          1294.3032104637336
+        ],
+        [
+          2780.9477877383556,
+          1450.8133174791915
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          2327.570806100218,
+          1474.5393548387096
+        ],
+        [
+          2787.2068797146376,
+          1630.9264516129033
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "电阻",
+      "points": [
+        [
+          2315.0479302832246,
+          1643.4374193548388
+        ],
+        [
+          2770.045751633987,
+          1803.9948387096774
+        ]
+      ],
+      "shape_type": "rectangle"
+    }
+  ],
+  "version": "5.0.1"
+}

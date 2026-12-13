@@ -1,5 +1,7 @@
 #include "patch/Crop.cuh"
+#include "patch/HalfEncoder.cuh"
 #include "patch/PatchBuffers.hpp"
+#include "patch/PatchIndex.hpp"
 #include "patch/StageFrame.hpp"
 
 #include <cuda_fp16.h>
@@ -11,11 +13,14 @@
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <random>
 
@@ -145,7 +150,11 @@ TEST(RoiPatchLibraryTest, SelectsAcrossGalleryTilesAfterGrowth)
     const char *engine = std::getenv("INFERRT_ROI_PATCH_ENGINE");
     if (!engine)
         GTEST_SKIP();
-    RoiPatchLibrary bank(engine);
+    // Keep the last four copies in the same execution bucket as the first 4096.
+    // Identical pixels alone do not guarantee a tie across different TensorRT GEMMs.
+    RoiPatchConfig config;
+    config.max_batch = 8;
+    RoiPatchLibrary bank(engine, config);
     cv::Mat         image(64, 128, CV_8UC3);
     cv::RNG         rng(13);
     rng.fill(image, cv::RNG::UNIFORM, 0, 255);
@@ -168,7 +177,11 @@ TEST(RoiPatchLibraryTest, SelectsAcrossGalleryTilesAfterGrowth)
     ASSERT_EQ(rows.size(), 2u);
     ASSERT_EQ(rows[0].size(), 50u);
     EXPECT_EQ(rows[1][0].roi_id, 1);
-    for (int j = 0; j < 50; ++j) EXPECT_EQ(rows[0][j].roi_id, copies[j].roi_id);
+    for (int j = 0; j < 50; ++j)
+    {
+        EXPECT_EQ(rows[0][j].score, rows[0][0].score);
+        EXPECT_EQ(rows[0][j].roi_id, copies[j].roi_id);
+    }
 }
 
 TEST(RoiPatchLibraryTest, RejectsInvalidWeightsConfigAndUnsupportedFp8Consumers)
@@ -458,7 +471,7 @@ TEST(RoiPatchLibraryTest, StageFrameProducesBitIdenticalSquareAndLocalOutputs)
     cv::Mat bgr(1200, 1600, CV_8UC3);
     rng.fill(bgr, cv::RNG::UNIFORM, 0, 255);
     std::vector<RoiFeatureItem> sparse_rois{
-        {0, {}, {100.f, 100.f, 180.f, 180.f}, {}},
+        {0, {}, {0.f, 0.f, 64.f, 64.f}, {}},
         {1, {}, {1200.f, 900.f, 1300.f, 1000.f}, {}},
     };
     std::vector<Meta>    metas_staged, metas_direct;
@@ -494,6 +507,62 @@ TEST(RoiPatchLibraryTest, StageFrameProducesBitIdenticalSquareAndLocalOutputs)
     checkGpu(cudaMemcpyAsync(h_o2.data(), o2, out_bytes, cudaMemcpyDeviceToHost, stream.s));
     checkGpu(cudaStreamSynchronize(stream.s));
     EXPECT_EQ(h_o1, h_o2);
+    std::vector<uint8_t> host(out_bytes);
+    cropHost(bgr.data, bgr.cols, bgr.rows, bgr.step, 3, metas_direct.data(), nullptr, 2, 80, 80, host.data(), 1,
+             true, 5, nullptr, false);
+    EXPECT_EQ(host, h_o2);
+}
+
+TEST(RoiPatchLibraryTest, EncodedPatchesOutliveFrameAndEncoderAndMapTargetIds)
+{
+    const auto *weights = resolvePatchWeightsEnv();
+    if (!weights)
+        GTEST_SKIP() << "Requires DINOv3 ViT-S/16 weights";
+    RoiPatchConfig config;
+    config.method    = RoiPatchMethod::Crop;
+    config.max_batch = 2;
+    cv::Mat frame(96, 192, CV_8UC3);
+    cv::RNG(4321).fill(frame, cv::RNG::UNIFORM, 0, 255);
+    std::vector<RoiFeatureItem> items{
+        {11, {},    {0, 0, 64, 96}},
+        {22, {},  {64, 0, 128, 96}},
+        {33, {}, {128, 0, 192, 96}}
+    };
+    auto query = [&]
+    {
+        RoiPatchLibrary encoder(weights, config);
+        auto            copy = frame.clone();
+        auto            rows = items;
+        for (auto &row : rows) row.roi_id = 0;
+        auto encoded = encoder.encode(copy, rows);
+        copy.setTo(0);
+        return encoded;
+    }();
+    config.max_batch = 1;
+    RoiPatchLibrary gallery(weights, config);
+    EXPECT_THROW(gallery.search(query), irt::Exception);
+    gallery.append(frame, items);
+    auto       other     = gallery.encode(frame, {items[1]});
+    auto       direct    = gallery.search(frame, items, 3);
+    const auto sameBatch = gallery.search(gallery.encode(frame, items), 3);
+    auto       first     = gallery.search(query, 1);
+    ASSERT_EQ(first.size(), 3U);
+    EXPECT_EQ(gallery.search(other, 2).at(0).at(0).roi_id, 22);
+    auto again = gallery.search(query, 3);
+    for (size_t i = 0; i < items.size(); ++i)
+    {
+        EXPECT_EQ(first.at(i).at(0).roi_id, items[i].roi_id);
+        ASSERT_EQ(again.at(i).size(), 3U);
+        for (size_t j = 0; j < 3; ++j)
+        {
+            EXPECT_EQ(again[i][j].roi_id, direct.at(i).at(j).roi_id);
+            EXPECT_FLOAT_EQ(sameBatch.at(i).at(j).score, direct[i][j].score);
+            // Different batch sizes can select different half-precision GEMMs.
+            EXPECT_NEAR(again[i][j].score, direct[i][j].score, 5e-4f);
+        }
+    }
+    EXPECT_THROW(gallery.search(query, 51), irt::Exception);
+    EXPECT_TRUE(gallery.search(gallery.encode(frame, {})).empty());
 }
 
 TEST(RoiPatchLibraryTest, BuildsAndCachesEngineFromWeightsFile)
@@ -525,7 +594,9 @@ TEST(RoiPatchLibraryTest, BuildsAndCachesEngineFromWeightsFile)
         items.push_back({10 + i, {}, {x, 0, x + 64, 64}, {}});
     }
 
-    const auto                            index_file = temp_dir / "gallery.index";
+    const auto index_file = temp_dir / "gallery.index";
+    const auto unrelated  = temp_dir / "gallery.index.tmp";
+    std::ofstream(unrelated) << "keep";
     std::vector<std::vector<RoiPatchHit>> first_ranks;
     {
         RoiPatchLibrary bank(local_weights, cfg);
@@ -536,13 +607,22 @@ TEST(RoiPatchLibraryTest, BuildsAndCachesEngineFromWeightsFile)
         EXPECT_EQ(first_ranks[4][0].roi_id, 13);
     }
 
-    size_t engine_count = 0;
-    for (const auto &entry : std::filesystem::directory_iterator(cfg.cache_dir))
+    std::string marker;
+    std::ifstream(unrelated) >> marker;
+    EXPECT_EQ(marker, "keep");
+    size_t                engine_count = 0;
+    std::filesystem::path engine;
+    for (const auto &entry : std::filesystem::recursive_directory_iterator(cfg.cache_dir))
     {
         if (entry.path().extension() == ".engine")
+        {
+            engine = entry.path();
             ++engine_count;
+        }
     }
     EXPECT_EQ(engine_count, 1U);
+    ASSERT_FALSE(engine.empty());
+    const auto stamp = std::filesystem::last_write_time(engine);
 
     {
         RoiPatchLibrary cached(local_weights, cfg);
@@ -566,6 +646,24 @@ TEST(RoiPatchLibraryTest, BuildsAndCachesEngineFromWeightsFile)
         EXPECT_EQ(cl.labels[3], cl.labels[5]);
         EXPECT_NE(cl.labels[0], cl.labels[3]);
     }
+
+    EXPECT_EQ(std::filesystem::last_write_time(engine), stamp);
+    std::ofstream(engine, std::ios::binary | std::ios::trunc).close();
+    RoiPatchLibrary rebuilt(local_weights, cfg);
+    rebuilt.append(image, items);
+    EXPECT_EQ(rebuilt.search(image, items).at(0).at(0).roi_id, 10);
+    EXPECT_EQ(std::filesystem::file_size(engine), 0u);
+    bool replaced = false;
+    for (const auto &entry : std::filesystem::recursive_directory_iterator(cfg.cache_dir))
+        if (entry.path().extension() == ".engine" && entry.path() != engine && entry.file_size() > 0)
+            replaced = true;
+    EXPECT_TRUE(replaced);
+
+    cfg.cache_dir = unrelated; // A regular file prevents cache creation.
+    RoiPatchLibrary uncached(local_weights, cfg);
+    uncached.append(image, items);
+    EXPECT_EQ(uncached.search(image, items).at(0).at(0).roi_id, 10);
+    EXPECT_EQ(std::filesystem::file_size(unrelated), 4u);
 
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);
@@ -686,6 +784,127 @@ TEST(RoiPatchLibraryTest, LetterboxFp16ShapeWeightDiscriminatesAspectRatio)
     std::filesystem::remove_all(temp_dir, ec);
 }
 
+TEST(PatchSearchTest, EmptyAndPartialRowsNeverReadMissingCandidates)
+{
+    using namespace irt::features::patch;
+    PatchStream stream;
+    constexpr int k = 16, rows = 48;
+    PatchDeviceBuffer scores, ids, best, valid, pairs, hits;
+    auto *input = scores.as<float>(rows);
+    auto *keys  = ids.as<int>(k);
+    auto *top   = best.as<float>(k);
+    auto *fine  = pairs.as<Hit>(k);
+    auto *out   = hits.as<Hit>(k);
+    Vectors bank;
+    bank.valid = valid.as<uint8_t>(rows);
+    checkGpu(cudaMemsetAsync(bank.valid, 1, rows, stream.s));
+    // An invalid ID must never index bank.valid or reach a patch read.
+    PatchDeviceBuffer patch;
+    bank.stride = 1;
+    bank.patch = patch.as<__half>(rows);
+    checkGpu(cudaMemsetAsync(bank.patch, 0, rows * sizeof(__half), stream.s));
+    std::vector<float> host(rows, std::numeric_limits<float>::quiet_NaN());
+    std::vector<Hit> result(k);
+    for (int count : {0, 7, 33, rows})
+    {
+        SCOPED_TRACE(count);
+        if (count > 7)
+        {
+            host[0] = std::numeric_limits<float>::infinity();
+            host[1] = -host[0];
+            host[4] = host[6] = 0.5f;
+        }
+        checkGpu(cudaMemcpyAsync(input, host.data(), rows * sizeof(float), cudaMemcpyHostToDevice, stream.s));
+        mergeCandidates(input, rows, nullptr, nullptr, 1, count, 0, k, top, keys, true, stream.s);
+        if (count == rows)
+            mergeCandidates(input + 4, rows, nullptr, nullptr, 1, 1, rows - 1, k, top, keys, false, stream.s);
+        rankPatches(bank, bank, 1, 1, 1, k, keys, top, 0, 0.4f, 0.0f, fine, stream.s);
+        checkGpu(cudaMemsetAsync(out, 0, k * sizeof(Hit), stream.s));
+        selectRanked(fine, 1, k, k, out, stream.s);
+        checkGpu(cudaMemcpyAsync(result.data(), out, k * sizeof(Hit), cudaMemcpyDeviceToHost, stream.s));
+        checkGpu(cudaStreamSynchronize(stream.s));
+        int n = 0;
+        if (count > 7)
+        {
+            EXPECT_EQ(result[n++].id, 4);
+            EXPECT_EQ(result[n++].id, 6);
+        }
+        if (count == rows)
+            EXPECT_EQ(result[n++].id, rows - 1);
+        for (; n < k; ++n)
+            EXPECT_EQ(result[n].id, -1);
+    }
+}
+
+TEST(PatchSearchTest, SmallAndDirectSelectionExcludeNonfiniteScores)
+{
+    using namespace irt::features::patch;
+    PatchStream stream;
+    constexpr int n = 6;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const __half values[n] = {__float2half(1), __float2half(nan), __float2half(-inf),
+                              __float2half(0.5f), __float2half(inf), __float2half(nan)};
+    PatchDeviceBuffer cls, ids, pairs, hits, valid;
+    Vectors bank;
+    bank.stride = 1;
+    bank.cls = cls.as<__half>(n);
+    bank.valid = valid.as<uint8_t>(n);
+    checkGpu(cudaMemcpyAsync(bank.cls, values, sizeof(values), cudaMemcpyHostToDevice, stream.s));
+    checkGpu(cudaMemsetAsync(bank.valid, 0, n, stream.s));
+    auto *keys = ids.as<int>(n);
+    auto *fine = pairs.as<Hit>(n);
+    auto *out  = hits.as<Hit>(n);
+    smallCandidates(bank, bank, 1, 1, 0, n, n - 1, keys, nullptr, stream.s);
+    for (int k : {n - 1, n})
+    {
+        rankPatches(bank, bank, 1, 1, 1, k, k == n ? nullptr : keys, nullptr, 0, 0.4f, 0.0f, fine, stream.s);
+        selectRanked(fine, 1, k, k, out, stream.s);
+        Hit result[n];
+        checkGpu(cudaMemcpyAsync(result, out, k * sizeof(Hit), cudaMemcpyDeviceToHost, stream.s));
+        checkGpu(cudaStreamSynchronize(stream.s));
+        EXPECT_EQ(result[0].id, 0);
+        EXPECT_EQ(result[1].id, 3);
+        EXPECT_FLOAT_EQ(result[1].score, 0.5f);
+        for (int j = 2; j < k; ++j)
+            EXPECT_EQ(result[j].id, -1);
+    }
+}
+
+TEST(HalfEncoderTest, CapturedSegmentsRemainValidWithinRowBucket)
+{
+    using namespace irt::features::patch;
+    // Exercise the encoder directly. The public crop packer splits at 4096 rows.
+    // Both segment counts below select the same 4224-row, 304-tile graph.
+    constexpr int dim = 384;
+    HalfEncoderWeights weights;
+    weights.layers.resize(12 * (12 * dim * dim * sizeof(__half) + 15 * dim * sizeof(float)));
+    weights.patch.resize(dim * ((768 + 1 + 5) * sizeof(__half) + 2 * sizeof(float)));
+    weights.rope.resize(128 * 2 * 64 * sizeof(__half));
+    PatchStream stream;
+    std::unique_ptr<HalfEncoder, decltype(&destroyHalfEncoder)> encoder(
+        createHalfEncoder(dim, stream.s, weights), destroyHalfEncoder);
+    PatchDeviceBuffer segments, pixels, embeddings, cls, patches;
+    auto *table = segments.as<int2>(301);
+    auto *input = pixels.as<__half>(301 * 9 * 768);
+    auto *embedding = embeddings.as<__half>(301 * 9 * dim);
+    auto *output = cls.as<float>(301 * dim);
+    auto *patch = patches.as<float>(301 * 9 * dim);
+    checkGpu(cudaMemsetAsync(input, 0, pixels.capacity(), stream.s));
+    for (int count : {299, 301, 299})
+    {
+        std::vector<int2> host(count);
+        for (int i = 0; i < count; ++i) host[i] = make_int2(i * 14, 14);
+        checkGpu(cudaMemcpyAsync(table, host.data(), count * sizeof(int2), cudaMemcpyHostToDevice, stream.s));
+        checkGpu(cudaMemsetAsync(output, 0xff, cls.capacity(), stream.s));
+        encodeHalf(encoder.get(), count * 14, count, count * 9, count, 0, table, input, embedding, output, patch);
+        std::vector<float> result(count * dim);
+        checkGpu(cudaMemcpyAsync(result.data(), output, result.size() * sizeof(float), cudaMemcpyDeviceToHost, stream.s));
+        checkGpu(cudaStreamSynchronize(stream.s));
+        EXPECT_TRUE(std::all_of(result.begin(), result.end(), [](float x) { return x == 0.0f; })) << count;
+    }
+}
+
 TEST(RoiPatchLibraryTest, CropFp16HalfEncoderHandlesSquareWideTallExtremeAndPolygon)
 {
     const char *weights = resolvePatchWeightsEnv();
@@ -760,9 +979,108 @@ TEST(RoiPatchLibraryTest, CropFp16HalfEncoderHandlesSquareWideTallExtremeAndPoly
     for (size_t i = 0; i < 5; ++i)
         EXPECT_EQ(cl.labels[i], cl.labels[i + 5]);
 
+    // Recompute the checksum with deliberately non-finite FP16 class tokens.
+    // Exercise both the small-gallery shortlist and direct full-gallery ranking.
+    std::array<uint64_t, 8> header{};
+    std::ifstream input(index_file, std::ios::binary);
+    ASSERT_TRUE(input.read(reinterpret_cast<char *>(header.data()), sizeof(header)));
+    input.close();
+    patch::PatchIndex index;
+    index.engine = header[1];
+    index.stride = header[2];
+    index.method = static_cast<uint32_t>(cfg.method);
+    index.flags = patch::PatchIndex::kFlagHasArea;
+    index.shape_weight = 0.25f;
+    index.read(index_file);
+    const size_t row_bytes = index.stride * index.elemBytes();
+    const auto partial = temp_dir / "partial.index";
+    std::fill(index.cls.begin() + row_bytes, index.cls.end(), uint8_t{0xff});
+    index.save(partial);
+    cpu_reader.loadIndex(partial);
+    for (int k : {3, 50})
+    {
+        const auto reduced = cpu_reader.search(image, {gallery[0]}, k);
+        ASSERT_EQ(reduced.size(), 1U);
+        ASSERT_EQ(reduced.front().size(), 1U);
+        EXPECT_EQ(reduced.front().front().roi_id, gallery[0].roi_id);
+    }
+    EXPECT_THROW(cpu_reader.cluster(hc), irt::Exception);
+
+    std::fill_n(index.cls.begin(), row_bytes, uint8_t{0xff});
+    const auto empty = temp_dir / "empty.index";
+    index.save(empty);
+    cpu_reader.loadIndex(empty);
+    const auto none = cpu_reader.search(image, {gallery[0]}, 3);
+    ASSERT_EQ(none.size(), 1U);
+    EXPECT_TRUE(none.front().empty());
+
     std::error_code ec;
     std::filesystem::remove_all(temp_dir, ec);
 }
+
+#if INFERRT_ENABLE_ROI_FP8
+TEST(RoiPatchLibraryTest, Fp8CacheCannotChooseCalibrationOrAlterPublishedRows)
+{
+    const auto *weights = resolvePatchWeightsEnv();
+    if (!weights)
+        GTEST_SKIP() << "Requires DINOv3 ViT-S/16 weights";
+    const auto     dir = makeTempDir("inferrt_calibration");
+    RoiPatchConfig cfg;
+    cfg.precision = irt::model::ModelPrecision::FP8;
+    cfg.cache_dir = dir;
+    cfg.max_batch = 2;
+    cv::Mat a(96, 96, CV_8UC3), b(96, 96, CV_8UC3, cv::Scalar(15, 30, 225));
+    cv::RNG(56).fill(a, cv::RNG::UNIFORM, 0, 255);
+    const std::vector<RoiFeatureItem> one{
+        {1, {}, {4, 4, 88, 88}}
+    };
+    RoiPatchLibrary original(weights, cfg);
+    original.append(a, one);
+    original.saveIndex(dir / "a.idx");
+    auto            first = original.encode(a, one);
+    RoiPatchLibrary fresh(weights, cfg);
+    EXPECT_THROW(fresh.encode(a, one), irt::Exception);
+    EXPECT_THROW(fresh.calibrate({}), irt::Exception);
+    fresh.calibrate({
+        {b, one}
+    });
+    fresh.append(a, {
+                        {1, {}, {4, 4, 88, 88}},
+                        {2, {}, {4, 4, 88, 88}}
+    });
+    EXPECT_THROW(fresh.search(first), irt::Exception);
+    EXPECT_THROW(fresh.calibrate({
+                     {a, one}
+    }),
+                 irt::Exception);
+    auto second = fresh.encode(a, one);
+    fresh.saveIndex(dir / "b.idx");
+    std::array<uint64_t, 8> header{};
+    ASSERT_TRUE(
+        std::ifstream(dir / "b.idx", std::ios::binary).read(reinterpret_cast<char *>(header.data()), sizeof(header)));
+    patch::PatchIndex bad;
+    bad.engine = header[1];
+    bad.stride = header[2];
+    bad.flags  = patch::PatchIndex::kFlagFp8;
+    bad.read(dir / "b.idx");
+    bad.ids[1] = bad.ids[0];
+    bad.save(dir / "duplicate.idx");
+    EXPECT_THROW(original.loadIndex(dir / "duplicate.idx"), irt::Exception);
+    EXPECT_EQ(original.search(first).at(0).at(0).roi_id, 1);
+    bad.ids[1]               = 2;
+    bad.calibration_peaks[0] = std::numeric_limits<float>::quiet_NaN();
+    bad.save(dir / "nan.idx");
+    EXPECT_THROW(original.loadIndex(dir / "nan.idx"), irt::Exception);
+    EXPECT_EQ(original.search(first).at(0).at(0).roi_id, 1);
+    EXPECT_THROW(original.search(second), irt::Exception);
+    original.loadIndex(dir / "b.idx");
+    EXPECT_THROW(original.search(first), irt::Exception);
+    EXPECT_EQ(original.search(second).at(0).at(0).roi_id, 1);
+    original.loadIndex(dir / "a.idx");
+    EXPECT_EQ(original.search(first).at(0).at(0).roi_id, 1);
+    std::filesystem::remove_all(dir);
+}
+#endif
 
 TEST(RoiPatchLibraryTest, Fp8ModesCalibrateSearchReloadAndCluster)
 {

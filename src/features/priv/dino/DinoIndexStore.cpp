@@ -8,8 +8,10 @@
 #include "JsonFields.hpp"
 
 #include <inferrt/core/Exception.hpp>
+#include <inferrt/util/FileManifest.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <fstream>
 #include <cmath>
@@ -23,16 +25,29 @@ namespace json = irt::internal::json;
 
 namespace {
 
-constexpr const char *kIndexFile = "index.json";
-constexpr const char *kViewsFile      = "views.npy";
-constexpr const char *kOffsetsFile    = "offsets.npy";
-constexpr const char *kRegionVectors  = "region_vectors.i8";
-constexpr const char *kRegionScales   = "region_scales.f32";
-constexpr const char *kRegionMeta     = "region_meta.npy";
-constexpr const char *kLocalVectors   = "local_vectors.i8";
-constexpr const char *kLocalScales    = "local_scales.f32";
-constexpr const char *kLocalMeta = "local_meta.npy";
+constexpr const char *kIndexFile     = "index.json";
+constexpr const char *kViewsFile     = "views.npy";
+constexpr const char *kOffsetsFile   = "offsets.npy";
+constexpr const char *kRegionVectors = "region_vectors.i8";
+constexpr const char *kRegionScales  = "region_scales.f32";
+constexpr const char *kRegionMeta    = "region_meta.npy";
+constexpr const char *kLocalVectors  = "local_vectors.i8";
+constexpr const char *kLocalScales   = "local_scales.f32";
+constexpr const char *kLocalMeta     = "local_meta.npy";
+constexpr const char *kChecksums     = "checksums.json";
 
+std::array<const char *, 9> payloadFiles(bool quantized)
+{
+    return {kIndexFile,
+            kViewsFile,
+            kOffsetsFile,
+            kRegionMeta,
+            kLocalMeta,
+            kRegionScales,
+            kLocalScales,
+            quantized ? kRegionVectors : "region_vectors.f32",
+            quantized ? kLocalVectors : "local_vectors.f32"};
+}
 
 constexpr size_t kViewTableColumns = 18U;
 
@@ -154,16 +169,21 @@ fs::path resolveIndexRoot(const fs::path &index_root)
 
 } // namespace
 
-DinoIndexContract DinoIndexContract::fromConfig(const DinoRegionSearchConfig &config)
+DinoIndexContract DinoIndexContract::fromConfig(const DinoRegionSearchConfig &config, std::string weights_checksum)
 {
     DinoIndexContract contract;
     contract.model_name = config.model.model_name;
     contract.weights_id = config.model.weights_id;
-    const auto backbone = dinoDescribeBackbone(config);
-    contract.patch_size = backbone.patch_size;
-    contract.token_dimension = backbone.channels;
-    contract.encoder_edge = backbone.encoder_edge;
-    contract.gallery_tile_edges = config.gallery_views.gallery_tile_edges;
+    contract.weights_checksum
+        = weights_checksum.empty() ? util::fileChecksum(config.model.weights_file) : std::move(weights_checksum);
+    contract.encoding = config.runtime.model_runtime.toString() + "|"
+                      + model::modelPrecisionName(config.runtime.model_precision) + "|"
+                      + preprocessBackendName(config.runtime.preprocess_backend);
+    const auto backbone                 = dinoDescribeBackbone(config);
+    contract.patch_size                 = backbone.patch_size;
+    contract.token_dimension            = backbone.channels;
+    contract.encoder_edge               = backbone.encoder_edge;
+    contract.gallery_tile_edges         = config.gallery_views.gallery_tile_edges;
     contract.view_overlap = config.gallery_views.view_overlap;
     contract.region_window_ratios = config.descriptors.region_window_ratios;
     contract.region_window_stride_ratio = config.descriptors.region_window_stride_ratio;
@@ -206,37 +226,60 @@ DinoIndexContract readContract(const json::Value &manifest)
 {
     DinoIndexContract contract;
     indexFields(contract, [&](const char *name, auto &field) { json::decode(json::member(manifest, name), field); });
+    // Legacy metadata remains inspectable, but cannot establish a match with real weights.
+    json::read(manifest, "weights_checksum", contract.weights_checksum);
+    json::read(manifest, "encoding", contract.encoding);
     return contract;
 }
 
 } // namespace
 
+namespace {
+std::shared_ptr<internal::IndexGeneration> openDinoIndex(const fs::path &root)
+{
+    return internal::IndexGeneration::open(resolveIndexRoot(root), internal::IndexFormat::Dino);
+}
+} // namespace
+
 DinoIndexSummary dinoReadIndexSummary(const fs::path &index_root)
 {
-    const auto file = resolveIndexRoot(index_root) / kIndexFile;
-    if (!fs::exists(file)) return {};
+    const auto  generation = openDinoIndex(index_root);
+    const auto &file       = generation->payload();
+    if (!fs::exists(file))
+        return {};
     try
     {
-        const auto metadata = json::parseJsonFile(file);
-        const auto &m = json::member(metadata, "manifest");
-        return {true, true, json::array(json::member(metadata, "images")).Size(),
-                json::get<std::string>(m, "model_name"), json::get<std::string>(m, "weights_id"),
-                json::get<int>(m, "encoder_edge"), json::get<double>(m, "view_overlap"), json::get<bool>(m, "quantize_int8")};
+        const auto  metadata = json::parseJsonFile(file);
+        const auto &m        = json::member(metadata, "manifest");
+        return {true,
+                true,
+                json::array(json::member(metadata, "images")).Size(),
+                json::get<std::string>(m, "model_name"),
+                json::get<std::string>(m, "weights_id"),
+                json::get<int>(m, "encoder_edge"),
+                json::get<double>(m, "view_overlap"),
+                json::get<bool>(m, "quantize_int8")};
     }
-    catch (const irt::Exception &) { return {true, false}; }
+    catch (const irt::Exception &)
+    {
+        return {true, false};
+    }
 }
 
 bool dinoIndexNeedsRebuild(const fs::path &index_root, const DinoRegionSearchConfig &config)
 {
     config.validate();
-    const auto file = resolveIndexRoot(index_root) / kIndexFile;
-    if (!fs::exists(file)) return true;
+    const auto  generation = openDinoIndex(index_root);
+    const auto &file       = generation->payload();
+    if (!fs::exists(file) || !fs::is_regular_file(config.model.weights_file))
+        return true;
     const auto metadata = json::parseJsonFile(file);
     return readContract(json::member(metadata, "manifest")) != DinoIndexContract::fromConfig(config);
 }
 
 DinoIndexWriter::DinoIndexWriter(const fs::path &index_root, const DinoIndexContract &contract)
-    : index_root_(resolveIndexRoot(index_root))
+    : generation_(internal::IndexGeneration::stage(resolveIndexRoot(index_root), internal::IndexFormat::Dino))
+    , index_root_(generation_->payload().parent_path())
     , contract_(contract)
     , descriptor_dim_(static_cast<size_t>(contract.coarse_dimension))
     , quantize_(contract.quantize_int8)
@@ -245,8 +288,6 @@ DinoIndexWriter::DinoIndexWriter(const fs::path &index_root, const DinoIndexCont
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Index descriptor dimension must be positive");
     }
-    fs::create_directories(index_root_);
-    fs::remove(index_root_ / kIndexFile);
     region_meta_writer_ = std::make_unique<DinoNpyWriter>(index_root_ / kRegionMeta, "|u1", 1U);
     local_meta_writer_  = std::make_unique<DinoNpyWriter>(index_root_ / kLocalMeta, "|u1", 1U);
     const auto open_raw = [&](const char *name)
@@ -262,8 +303,6 @@ DinoIndexWriter::DinoIndexWriter(const fs::path &index_root, const DinoIndexCont
     local_vector_writer_  = open_raw(quantize_ ? kLocalVectors : "local_vectors.f32");
     region_scale_writer_  = open_raw(kRegionScales);
     local_scale_writer_   = open_raw(kLocalScales);
-    fs::remove(index_root_ / (quantize_ ? "region_vectors.f32" : kRegionVectors));
-    fs::remove(index_root_ / (quantize_ ? "local_vectors.f32" : kLocalVectors));
 }
 
 DinoIndexWriter::~DinoIndexWriter()
@@ -478,9 +517,9 @@ DinoBuildReport DinoIndexWriter::finish()
     {
         throw irt::Exception(irt::Status::INVALID_OPERATION, "Index writer has already finished");
     }
-    if (views_.empty())
+    if (views_.empty() || std::find(image_view_counts_.begin(), image_view_counts_.end(), 0U) != image_view_counts_.end())
     {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Index build produced no views");
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Index contains an image without views");
     }
 
     // 视图表与偏移表
@@ -540,13 +579,12 @@ DinoBuildReport DinoIndexWriter::finish()
         }
     }
 
-    const char *region_vector_name = quantize_ ? kRegionVectors : "region_vectors.f32";
-    const char *local_vector_name  = quantize_ ? kLocalVectors : "local_vectors.f32";
-
     rapidjson::Document metadata(rapidjson::kObjectType);
     auto &a = metadata.GetAllocator();
     json::Value manifest(rapidjson::kObjectType);
     indexFields(contract_, [&](const auto &key, const auto &value) { json::add(manifest, key, value, a); });
+    json::add(manifest, "weights_checksum", contract_.weights_checksum, a);
+    json::add(manifest, "encoding", contract_.encoding, a);
     metadata.AddMember("manifest", manifest, a);
     json::Value images(rapidjson::kArrayType);
     for (const auto &record : images_)
@@ -557,67 +595,81 @@ DinoBuildReport DinoIndexWriter::finish()
         json::add(image, "height", record.height, a);
         json::add(image, "file_size", record.file_size, a);
         json::add(image, "mtime_ns", record.mtime_ns, a);
+        json::add(image, "content_checksum", record.content_checksum, a);
         images.PushBack(image, a);
     }
     metadata.AddMember("images", images, a);
     json::writeJsonFile(index_root_ / kIndexFile, metadata);
-    uint64_t index_bytes = 0U;
-    for (const auto *file : {kIndexFile, kViewsFile, kOffsetsFile, kRegionMeta, kLocalMeta,
-                             region_vector_name, local_vector_name, kRegionScales, kLocalScales})
-    {
-        index_bytes += dinoFileSize(index_root_ / file);
-    }
+    closeWritersIfOpen();
+    util::ManifestEntries checksums;
+    for (const auto *file : payloadFiles(quantize_))
+        checksums.emplace_back(file, util::fileChecksum(index_root_ / file));
+    util::writeJsonManifest(index_root_ / kChecksums, checksums);
+    generation_->seal();
 
     DinoBuildReport report;
-    report.image_count                = images_.size();
-    report.view_count                 = views_.size();
-    report.region_descriptor_count    = region_count_;
-    report.local_descriptor_count     = local_count_;
-    report.original_patch_count       = original_patch_count_;
-    report.index_bytes                = index_bytes;
-
-
+    report.image_count             = images_.size();
+    report.view_count              = views_.size();
+    report.region_descriptor_count = region_count_;
+    report.local_descriptor_count  = local_count_;
+    report.original_patch_count    = original_patch_count_;
+    // Validate the sealed candidate under the writer's lease, never via a second CURRENT lookup.
+    report.index_bytes = DinoIndexReader(generation_).indexBytes();
+    generation_->publish();
+    generation_.reset();
     finished_ = true;
-    closeWritersIfOpen();
     return report;
 }
 
 void DinoIndexWriter::abort()
 {
+    if (finished_)
+        return;
     closeWritersIfOpen();
-    std::error_code error;
-    fs::remove(index_root_ / kIndexFile, error);
+    generation_.reset();
     finished_ = true;
 }
 
 DinoIndexReader::DinoIndexReader(const fs::path &index_root)
-    : index_root_(resolveIndexRoot(index_root))
+    : DinoIndexReader(openDinoIndex(index_root))
+{
+}
+
+DinoIndexReader::DinoIndexReader(std::shared_ptr<internal::IndexGeneration> generation)
+    : generation_(std::move(generation))
+    , index_root_(generation_->payload().parent_path())
 {
     if (!fs::exists(index_root_ / kIndexFile))
     {
         throw irt::Exception(irt::Status::NOT_READY, "DINO index metadata is missing: %s",
                              (index_root_ / kIndexFile).string().c_str());
     }
-    const auto metadata = json::parseJsonFile(index_root_ / kIndexFile);
-    contract_ = readContract(json::member(metadata, "manifest"));
-    descriptor_dim_ = static_cast<size_t>(contract_.coarse_dimension);
-    quantized_ = contract_.quantize_int8;
-    const auto require_file = [&](const char *name)
+    const auto metadata             = json::parseJsonFile(index_root_ / kIndexFile);
+    contract_                       = readContract(json::member(metadata, "manifest"));
+    descriptor_dim_                 = static_cast<size_t>(contract_.coarse_dimension);
+    quantized_                      = contract_.quantize_int8;
+    const auto        files         = payloadFiles(quantized_);
+    const auto        checksum_path = index_root_ / kChecksums;
+    const bool        verify        = generation_->leased() || fs::exists(checksum_path);
+    util::ManifestMap checksums;
+    if (verify)
     {
-        if (!fs::exists(index_root_ / name))
-        {
-            throw irt::Exception(irt::Status::NOT_READY, "DINO index array is missing: %s",
-                                 (index_root_ / name).string().c_str());
-        }
-    };
-    require_file(kViewsFile);
-    require_file(kOffsetsFile);
-    require_file(kRegionMeta);
-    require_file(kLocalMeta);
-    require_file(kRegionScales);
-    require_file(kLocalScales);
-    require_file(quantized_ ? kRegionVectors : "region_vectors.f32");
-    require_file(quantized_ ? kLocalVectors : "local_vectors.f32");
+        if (!fs::is_regular_file(fs::symlink_status(checksum_path)))
+            throw Exception(Status::NOT_READY, "Missing DINO index checksum manifest");
+        checksums = util::loadJsonManifest(checksum_path);
+        if (checksums.size() != files.size())
+            throw Exception(Status::NOT_READY, "Invalid DINO index checksum manifest");
+        index_bytes_ = dinoFileSize(checksum_path);
+    }
+    for (const auto *file : files)
+    {
+        const auto path = index_root_ / file;
+        if (!fs::is_regular_file(fs::symlink_status(path)))
+            throw Exception(Status::NOT_READY, "Missing DINO index file: %s", file);
+        if (verify && !util::manifestValueEquals(checksums, file, util::fileChecksum(path)))
+            throw Exception(Status::NOT_READY, "DINO index checksum mismatch: %s", file);
+        index_bytes_ += dinoFileSize(path);
+    }
     if (descriptor_dim_ == 0U)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Index descriptor dimension must be positive");
@@ -630,6 +682,7 @@ DinoIndexReader::DinoIndexReader(const fs::path &index_root)
         record.height = json::get<int>(image, "height");
         record.file_size = json::get<int64_t>(image, "file_size");
         record.mtime_ns = json::get<int64_t>(image, "mtime_ns");
+        json::read(image, "content_checksum", record.content_checksum);
         images_.push_back(std::move(record));
     }
     loadViews();
@@ -638,6 +691,8 @@ DinoIndexReader::DinoIndexReader(const fs::path &index_root)
     DinoNpyReader offset_reader(offsets_path, "<i8");
     const auto    offset_bytes = offset_reader.readAll();
     const auto    offset_count = offset_bytes.size() / sizeof(int64_t);
+    if (offset_bytes.size() % sizeof(int64_t) != 0)
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Misaligned DINO index offsets");
     offsets_.resize(offset_count);
     if (offset_count > 0U)
     {
@@ -660,6 +715,18 @@ DinoIndexReader::DinoIndexReader(const fs::path &index_root)
     }
     region_count_ = static_cast<size_t>(region_meta_->rowCount());
     local_count_ = static_cast<size_t>(local_meta_->rowCount());
+    const auto validate_channel = [&](size_t start, size_t count, const char *vectors, const char *scales) {
+        auto begin = offsets_.begin() + start;
+        auto end = begin + views_.size() + 1;
+        const auto vector_bytes = fs::file_size(index_root_ / vectors);
+        const auto stride = descriptor_dim_ * (quantized_ ? 1U : sizeof(float));
+        if (*begin != 0 || !std::is_sorted(begin, end) || *(end - 1) != static_cast<int64_t>(count)
+            || vector_bytes % stride != 0 || vector_bytes / stride != count
+            || fs::file_size(index_root_ / scales) != count * 2U * sizeof(float))
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Inconsistent DINO index arrays: %s", vectors);
+    };
+    validate_channel(0, region_count_, quantized_ ? kRegionVectors : "region_vectors.f32", kRegionScales);
+    validate_channel(views_.size() + 1, local_count_, quantized_ ? kLocalVectors : "local_vectors.f32", kLocalScales);
     region_vectors_ = std::make_unique<std::ifstream>(index_root_ / (quantized_ ? kRegionVectors : "region_vectors.f32"),
                                                      std::ios::binary);
     local_vectors_ = std::make_unique<std::ifstream>(index_root_ / (quantized_ ? kLocalVectors : "local_vectors.f32"),
@@ -670,18 +737,12 @@ DinoIndexReader::DinoIndexReader(const fs::path &index_root)
     {
         throw irt::Exception(irt::Status::NOT_READY, "Index descriptor arrays are missing");
     }
-    for (const auto *file : {kIndexFile, kViewsFile, kOffsetsFile, kRegionMeta, kLocalMeta, kRegionScales, kLocalScales,
-                             quantized_ ? kRegionVectors : "region_vectors.f32",
-                             quantized_ ? kLocalVectors : "local_vectors.f32"})
-    {
-        index_bytes_ += dinoFileSize(index_root_ / file);
-    }
 }
 
-void DinoIndexReader::validateContract(const DinoRegionSearchConfig &config) const
+void DinoIndexReader::validateContract(const DinoRegionSearchConfig &config, std::string weights_checksum) const
 {
     config.validate();
-    if (contract_ != DinoIndexContract::fromConfig(config))
+    if (contract_ != DinoIndexContract::fromConfig(config, std::move(weights_checksum)))
         throw irt::Exception(irt::Status::NOT_READY, "Index parameters differ from this configuration; rebuild the index");
 }
 
@@ -770,6 +831,7 @@ DinoCompactBlock DinoIndexReader::readCompact(std::ifstream &vectors, std::ifstr
     }
 
     scratch.codes.resize(count * descriptor_dim_);
+    std::lock_guard lock(io_mutex_);
     vectors.clear();
     vectors.seekg(static_cast<std::streamoff>(begin * descriptor_dim_), std::ios::beg);
     vectors.read(reinterpret_cast<char *>(scratch.codes.data()),
@@ -841,6 +903,7 @@ void DinoIndexReader::readRegionVectors(const size_t begin, const size_t count, 
 
     if (!quantized_)
     {
+        std::lock_guard lock(io_mutex_);
         auto &stream = *region_vectors_;
         stream.clear();
         stream.seekg(static_cast<std::streamoff>(begin * descriptor_dim_ * sizeof(float)), std::ios::beg);
@@ -882,6 +945,7 @@ void DinoIndexReader::readLocalVectors(const size_t begin, const size_t count, s
 
     if (!quantized_)
     {
+        std::lock_guard lock(io_mutex_);
         auto &stream = *local_vectors_;
         stream.clear();
         stream.seekg(static_cast<std::streamoff>(begin * descriptor_dim_ * sizeof(float)), std::ios::beg);

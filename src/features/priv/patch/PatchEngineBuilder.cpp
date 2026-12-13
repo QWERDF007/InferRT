@@ -1,6 +1,8 @@
+#include "TensorRTLogScope.hpp"
 #include "PatchEngineBuilder.hpp"
 
 #include "PatchBuffers.hpp"
+#include "ArtifactStaging.hpp"
 
 #include <NvInfer.h>
 #include <NvInferVersion.h>
@@ -24,26 +26,6 @@ namespace irt::features::patch {
 namespace {
 
 using namespace nvinfer1;
-
-class BuilderLogger final : public ILogger
-{
-public:
-    std::string last_error;
-
-    void log(Severity severity, const char *msg) noexcept override
-    {
-        if (severity <= Severity::kERROR)
-        {
-            try
-            {
-                last_error = msg ? msg : "";
-            }
-            catch (...)
-            {
-            }
-        }
-    }
-};
 
 uint16_t floatToHalfBits(float v) noexcept
 {
@@ -192,8 +174,8 @@ ITensor *broadcastFirstDim(INetworkDefinition *net, BuilderArena &arena, ITensor
     zero_view->setMode(SampleMode::kFILL);
     auto *shape = net->addShape(like)->getOutput(0);
     auto *batch = net->addSlice(*shape, Dims{1, {0}}, Dims{1, {1}}, Dims{1, {1}})->getOutput(0);
-    auto *tail_const
-        = net->addConstant(Dims{1, {static_cast<int64_t>(tail.size())}}, arena.addI64(std::move(tail)))->getOutput(0);
+    const auto tail_weights = arena.addI64(std::move(tail));
+    auto *tail_const = net->addConstant(Dims{1, {tail_weights.count}}, tail_weights)->getOutput(0);
     std::array<ITensor *, 2> parts{batch, tail_const};
     auto                    *cat = net->addConcatenation(parts.data(), 2);
     cat->setAxis(0);
@@ -228,8 +210,10 @@ ITensor *addLayerNorm3D(INetworkDefinition *net, BuilderArena &arena, ITensor &i
     auto *norm = net->addNormalization(input, *scale, *bias, axes);
 #endif
     norm->setEpsilon(eps);
+#if NV_TENSORRT_MAJOR < 11
     norm->setPrecision(DataType::kFLOAT);
     norm->setOutputType(0, DataType::kFLOAT);
+#endif
     return norm->getOutput(0);
 }
 
@@ -269,12 +253,12 @@ void validateDinoV3WeightsForFastPath(const irt::model::internal::DinoV3Weights 
 }
 
 std::vector<char> serializeBuilderNetwork(IBuilder &builder, INetworkDefinition &net, IBuilderConfig &cfg,
-                                          const BuilderLogger &logger)
+                                          const model::internal::TensorRTLogScope &diagnostics)
 {
     std::unique_ptr<IHostMemory> mem(builder.buildSerializedNetwork(net, cfg));
     if (!mem || mem->size() == 0)
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "TensorRT engine build failed: %s",
-                        logger.last_error.c_str());
+                        diagnostics.error());
     const auto *raw = static_cast<const char *>(mem->data());
     return {raw, raw + mem->size()};
 }
@@ -408,12 +392,14 @@ std::vector<char> buildFp16PackedEngine(const irt::model::internal::DinoV3Weight
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid FP16 packed engine geometry");
 
     checkGpu(cudaSetDevice(device));
-    BuilderLogger                     logger;
-    std::unique_ptr<IBuilder>         builder(createInferBuilder(logger));
+    model::internal::TensorRTLogScope diagnostics;
+    std::unique_ptr<IBuilder>         builder(createInferBuilder(diagnostics.logger()));
     if (!builder)
         throw Exception(Status::ERROR_DEVICE, "Failed to create TensorRT builder");
+#if NV_TENSORRT_MAJOR < 11
     if (!builder->platformHasFastFp16())
         throw Exception(Status::ERROR_NOT_IMPLEMENTED, "GPU lacks fast FP16 support");
+#endif
 
     std::unique_ptr<INetworkDefinition> net(builder->createNetworkV2(0));
     std::unique_ptr<IBuilderConfig>     cfg(builder->createBuilderConfig());
@@ -503,8 +489,10 @@ std::vector<char> buildFp16PackedEngine(const irt::model::internal::DinoV3Weight
         auto *qk    = net->addMatrixMultiply(*q_sc, MatrixOperation::kNONE, *k, MatrixOperation::kTRANSPOSE)->getOutput(0);
         auto *sm    = net->addSoftMax(*qk);
         sm->setAxes(1u << 3);
+#if NV_TENSORRT_MAJOR < 11
         sm->setPrecision(DataType::kFLOAT);
         sm->setOutputType(0, DataType::kFLOAT);
+#endif
         auto *pv     = net->addMatrixMultiply(*sm->getOutput(0), MatrixOperation::kNONE, *v, MatrixOperation::kNONE)->getOutput(0);
         auto *merged = net->addShuffle(*pv);
         merged->setFirstTranspose(Permutation{0, 2, 1, 3});
@@ -540,8 +528,10 @@ std::vector<char> buildFp16PackedEngine(const irt::model::internal::DinoV3Weight
 
     cls_out->setName("cls");
     patch_out->setName("x_norm_patchtokens");
+#if NV_TENSORRT_MAJOR < 11
     cls_out->setType(DataType::kFLOAT);
     patch_out->setType(DataType::kFLOAT);
+#endif
     net->markOutput(*cls_out);
     net->markOutput(*patch_out);
 
@@ -553,9 +543,11 @@ std::vector<char> buildFp16PackedEngine(const irt::model::internal::DinoV3Weight
         || cfg->addOptimizationProfile(prof) < 0)
         throw Exception(Status::ERROR_DEVICE, "Failed to configure TensorRT profile for FP16 packed engine");
 
+#if NV_TENSORRT_MAJOR < 11
     cfg->setFlag(BuilderFlag::kFP16);
     cfg->setFlag(BuilderFlag::kPREFER_PRECISION_CONSTRAINTS);
-    return serializeBuilderNetwork(*builder, *net, *cfg, logger);
+#endif
+    return serializeBuilderNetwork(*builder, *net, *cfg, diagnostics);
 }
 
 std::vector<char> buildFp8FusedEngine(const irt::model::internal::DinoV3Weights &w, const Fp8CalibrationData &cal,
@@ -580,14 +572,16 @@ std::vector<char> buildFp8FusedEngine(const irt::model::internal::DinoV3Weights 
 
     auto packed = packFp8LocalWeights(w, cal);
 
-    BuilderLogger             logger;
-    std::unique_ptr<IBuilder> builder(createInferBuilder(logger));
+    model::internal::TensorRTLogScope diagnostics;
+    std::unique_ptr<IBuilder> builder(createInferBuilder(diagnostics.logger()));
     if (!builder)
         throw Exception(Status::ERROR_DEVICE, "Failed to create TensorRT builder");
     if (!registerFp8Blocks(builder->getPluginRegistry()))
         throw Exception(Status::ERROR_DEVICE, "Failed to register DinoRoiPatch / DinoRoiBlockH TensorRT plugins");
+#if NV_TENSORRT_MAJOR < 11
     if (!builder->platformHasFastFp16())
         throw Exception(Status::ERROR_NOT_IMPLEMENTED, "GPU lacks fast FP16 support for FP8 fused engine");
+#endif
 
     std::unique_ptr<INetworkDefinition> net(builder->createNetworkV2(0));
     std::unique_ptr<IBuilderConfig>     cfg(builder->createBuilderConfig());
@@ -614,9 +608,8 @@ std::vector<char> buildFp8FusedEngine(const irt::model::internal::DinoV3Weights 
 
     const int c = w.embed_dim;
     auto     *input     = net->addInput("roi_p16", DataType::kFP8, Dims3{-1, num_patch, 768});
-    auto     *pw_const  = net->addConstant(Dims{1, {int64_t(packed.patch_w.size() / 4)}},
-                                           arena.addI32Bytes(std::move(packed.patch_w)))
-                           ->getOutput(0);
+    const auto patch_weights = arena.addI32Bytes(std::move(packed.patch_w));
+    auto *pw_const = net->addConstant(Dims{1, {patch_weights.count}}, patch_weights)->getOutput(0);
     auto     *pb_const  = net->addConstant(Dims{1, {c}}, arena.addRawF16(std::move(packed.patch_b)))->getOutput(0);
     std::array<ITensor *, 3> patch_in{input, pw_const, pb_const};
     auto *patch_layer = net->addPluginV3(patch_in.data(), 3, nullptr, 0, makePlugin("DinoRoiPatch", &packed.patch_scale, 1));
@@ -643,12 +636,10 @@ std::vector<char> buildFp8FusedEngine(const irt::model::internal::DinoV3Weights 
 
     for (int i = 0; i < 12; ++i)
     {
-        auto *w_const = net->addConstant(Dims{1, {int64_t(packed.layer_w[size_t(i)].size() / 4)}},
-                                         arena.addI32Bytes(std::move(packed.layer_w[size_t(i)])))
-                            ->getOutput(0);
-        auto *v_const = net->addConstant(Dims{1, {int64_t(packed.layer_v[size_t(i)].size())}},
-                                         arena.addF32(std::move(packed.layer_v[size_t(i)])))
-                            ->getOutput(0);
+        const auto weights = arena.addI32Bytes(std::move(packed.layer_w[size_t(i)]));
+        const auto values  = arena.addF32(std::move(packed.layer_v[size_t(i)]));
+        auto *w_const = net->addConstant(Dims{1, {weights.count}}, weights)->getOutput(0);
+        auto *v_const = net->addConstant(Dims{1, {values.count}}, values)->getOutput(0);
         std::array<ITensor *, 5> block_in{hidden, cos_c, sin_c, w_const, v_const};
         auto *blk = net->addPluginV3(block_in.data(), 5, nullptr, 0,
                                      makePlugin("DinoRoiBlockH", packed.params[size_t(i)].a, 11));
@@ -667,8 +658,10 @@ std::vector<char> buildFp8FusedEngine(const irt::model::internal::DinoV3Weights 
 
     cls_out->setName("cls");
     patch_out->setName("x_norm_patchtokens");
+#if NV_TENSORRT_MAJOR < 11
     cls_out->setType(DataType::kFLOAT);
     patch_out->setType(DataType::kFLOAT);
+#endif
     net->markOutput(*cls_out);
     net->markOutput(*patch_out);
 
@@ -680,10 +673,12 @@ std::vector<char> buildFp8FusedEngine(const irt::model::internal::DinoV3Weights 
         || cfg->addOptimizationProfile(prof) < 0)
         throw Exception(Status::ERROR_DEVICE, "Failed to configure TensorRT profile for FP8 fused engine");
 
+#if NV_TENSORRT_MAJOR < 11
     cfg->setFlag(BuilderFlag::kFP8);
     cfg->setFlag(BuilderFlag::kFP16);
+#endif
     cfg->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE, 512ULL << 20);
-    return serializeBuilderNetwork(*builder, *net, *cfg, logger);
+    return serializeBuilderNetwork(*builder, *net, *cfg, diagnostics);
 }
 
 std::vector<char> buildStandardEngine(const std::filesystem::path &weights_file, const RoiPatchConfig &config,
@@ -707,19 +702,8 @@ std::vector<char> buildStandardEngine(const std::filesystem::path &weights_file,
 
     built->build(weights_file.string());
 
-    const auto tmp_dir = std::filesystem::temp_directory_path();
-    const auto tmp_engine
-        = tmp_dir / ("inferrt_std_patch_" + std::to_string(std::hash<std::string>{}(weights_file.string())) + ".engine");
-    struct Cleanup
-    {
-        std::filesystem::path p;
-        ~Cleanup()
-        {
-            std::error_code ec;
-            std::filesystem::remove(p, ec);
-        }
-    } cleanup{tmp_engine};
-
+    irt::internal::ArtifactStaging stage(std::filesystem::temp_directory_path());
+    const auto &tmp_engine = stage.data;
     built->save(tmp_engine.string());
     std::ifstream in(tmp_engine, std::ios::binary | std::ios::ate);
     if (!in)

@@ -1,0 +1,520 @@
+{
+  "flags": {},
+  "imageData": null,
+  "imageHeight": 1414,
+  "imagePath": "shape4.jpg",
+  "imageWidth": 2120,
+  "shapes": [
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          748.9766249028598,
+          643.7153209941454
+        ],
+        [
+          778.1940331529619,
+          708.3666073347966
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          783.1672090253196,
+          643.7153209941454
+        ],
+        [
+          810.5196763232875,
+          707.1233133667072
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          886.375,
+          642.875
+        ],
+        [
+          915.25,
+          706.7685546875
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          1024.0,
+          642.875
+        ],
+        [
+          1052.875,
+          706.7685546875
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          918.125,
+          642.875
+        ],
+        [
+          947.0,
+          706.7685546875
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          63.59266662597656,
+          1246.5625
+        ],
+        [
+          95.03233337402344,
+          1305.0625
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          951.8125,
+          644.8125
+        ],
+        [
+          980.6875,
+          708.7060546875
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          101.34375,
+          1246.5625
+        ],
+        [
+          127.78125,
+          1305.0625
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          987.7296142578125,
+          644.875
+        ],
+        [
+          1016.2809448242188,
+          707.9503784179688
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          1225.9678735529853,
+          643.5
+        ],
+        [
+          1253.2982413546454,
+          706.5753784179688
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          1159.3811592725772,
+          643.5
+        ],
+        [
+          1185.2207797396013,
+          706.5753784179688
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          1192.6745164127813,
+          644.0513216973337
+        ],
+        [
+          1219.5079684362292,
+          709.9347534179688
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          134.2906494140625,
+          1246.5625
+        ],
+        [
+          164.3684099184494,
+          1305.0625
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "大电容",
+      "points": [
+        [
+          1415.5543136830324,
+          115.62435044218654
+        ],
+        [
+          1499.5753344479433,
+          269.4810248298805
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "大电容",
+      "points": [
+        [
+          1518.1254299414952,
+          113.44198626647457
+        ],
+        [
+          1605.419996969974,
+          276.0281173570164
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "大电容",
+      "points": [
+        [
+          1809.4710473990433,
+          93.80070868506684
+        ],
+        [
+          1977.513088928865,
+          190.91591450424954
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小芯片",
+      "points": [
+        [
+          762.8982188962145,
+          890.5322610542938
+        ],
+        [
+          841.6898523178771,
+          956.9215077336576
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小芯片",
+      "points": [
+        [
+          870.8719387703447,
+          891.9913653769172
+        ],
+        [
+          950.393124353319,
+          956.1919555723459
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小芯片",
+      "points": [
+        [
+          970.0910327087346,
+          889.0731567316705
+        ],
+        [
+          1056.1781877435142,
+          957.6510598949693
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小芯片",
+      "points": [
+        [
+          1081.7125133894233,
+          889.0731567316705
+        ],
+        [
+          1163.4223554563325,
+          956.1919555723459
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小芯片",
+      "points": [
+        [
+          1182.3907116504365,
+          889.8027088929821
+        ],
+        [
+          1265.5596580399692,
+          956.1919555723459
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          1055.2743445742287,
+          644.3592871983659
+        ],
+        [
+          1083.3667194001016,
+          705.7038607977211
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          1091.9664259794504,
+          645.5059147422791
+        ],
+        [
+          1116.0456044016273,
+          707.9971158855475
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          817.5145543754692,
+          644.3217565067487
+        ],
+        [
+          844.7584069368927,
+          707.477960171867
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          854.0,
+          646.0
+        ],
+        [
+          878.0,
+          708.0
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          1126.0,
+          647.0
+        ],
+        [
+          1150.0,
+          703.0
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          1262.0,
+          646.0
+        ],
+        [
+          1286.0,
+          706.0
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "小电容",
+      "points": [
+        [
+          1296.228847703465,
+          646.2458628841607
+        ],
+        [
+          1320.0209508460919,
+          702.5106382978723
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "4",
+      "points": [
+        [
+          18.23632272533394,
+          555.0899143248025
+        ],
+        [
+          327.9447598208797,
+          686.0733244798357
+        ]
+      ],
+      "shape_type": "rectangle"
+    },
+    {
+      "description": "",
+      "flags": {},
+      "group_id": null,
+      "label": "4",
+      "points": [
+        [
+          12.115602624631457,
+          769.3151178493895
+        ],
+        [
+          324.2723277604582,
+          903.9709600648442
+        ]
+      ],
+      "shape_type": "rectangle"
+    }
+  ],
+  "version": "5.0.1"
+}

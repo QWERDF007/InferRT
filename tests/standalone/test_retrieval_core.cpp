@@ -115,6 +115,9 @@ void fineTests() {
     auto peaks=repeated.locate(options);bool first=false,second=false;
     for(auto p:peaks){first|=p.box.contains(1.5,1.5);second|=p.box.contains(6.5,6.5);}
     require(first&&second,"two spatial instances survive");
+    options.peaks=1;
+    auto other=repeated.locate(options,{1,1,2,2},{},[](const DinoRect& b){return !b.contains(1.5,1.5);});
+    require(other.size()==1&&other.front().box.contains(6.5,6.5),"excluded source cannot occupy the only peak");
     require(repeated.evaluate({-.1,0,1,1},options).score<0,"reject out-of-grid trial");
     auto stopped=repeated.locate(options,{},[]{return true;});require(stopped.empty(),"deadline stops scan");
     // Composite score is evaluated before retention: lower appearance may still win.

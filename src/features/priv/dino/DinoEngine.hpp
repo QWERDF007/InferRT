@@ -30,15 +30,6 @@ DinoBuildReport dinoBuildItems(const std::vector<DinoImageItem> &items, const Di
                                const DinoBuildProgressCallback &progress_callback,
                                const DinoOperationControl &control = {});
 
-/** @brief 查询入口。 */
-DinoSearchResponse dinoSearchIndex(const std::filesystem::path &index_root, const DinoSearchRequest &request,
-                                   const DinoRegionSearchConfig &config,
-                                   const DinoSearchProgressCallback &progress_callback,
-                                   const DinoOperationControl &control = {});
-
-/** @brief 释放当前进程持有的运行时资源。 */
-void dinoReleaseRuntime(bool release_backbone = true);
-
 /** @brief 当前进程峰值 RSS 字节数；无法获取时返回 0。 */
 uint64_t dinoPeakRssBytes();
 

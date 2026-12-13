@@ -1,6 +1,6 @@
 #pragma once
 
-#include <inferrt/model/ImagePreprocessor.hpp>
+#include <ImagePlan.hpp>
 #include <opencv2/core.hpp>
 
 /**
@@ -9,14 +9,14 @@
  */
 
 #include <inferrt/features/FeatureConfig.hpp>
-#include "ModelShapeAdapter.hpp"
-
-#include <NvInfer.h>
-#include <inferrt/model/Buffers.hpp>
-#include <inferrt/model/IModel.h>
+#if INFERRT_BUILD_TENSORRT
+#    include <inferrt/model/Buffers.hpp>
+#    include <inferrt/model/ImagePreprocessor.hpp>
+#endif
 
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -36,16 +36,15 @@ struct ImageSize
  */
 struct FeatureTensorBatch
 {
-    std::vector<float>     data;           ///< 扁平化 NCHW 特征图数据。
-    nvinfer1::Dims         dims{};         ///< 输出张量形状，通常为 ``NCHW``。
+    std::vector<float>     data;           ///< 连续存储的原始特征。
+    Shape                  dims{};         ///< 模型输出形状，首轴为批次。
     std::vector<ImageSize> original_sizes; ///< 每张输入图像的原始尺寸。
 };
 
 /**
  * @brief 基于 InferRT 模型的图像特征抽取器。
  *
- * 该类负责模型加载、ImageNet 预处理、批量前向和特征归一化。图像检索直接使用
- * 展平特征；ROI 检索使用未归一化的特征图后再做 ROIAlign。
+ * 直调复用本实例的预处理器和缓冲。流仅共享已加载的计划，独立创建会话。
  */
 class ImageFeatureExtractor
 {
@@ -58,9 +57,6 @@ public:
     ImageFeatureExtractor(FeatureExtractionConfig config, const std::filesystem::path &weights_file,
                           bool use_preprocess_input_shape = false);
 
-    /**
-     * @brief 析构抽取器，先释放模型再释放 CUDA 缓冲区。
-     */
     ~ImageFeatureExtractor();
 
     ImageFeatureExtractor(const ImageFeatureExtractor &)            = delete;
@@ -70,6 +66,28 @@ public:
      * @brief 获取单张图像展平后的输出特征维度。
      */
     int featureDim() const noexcept;
+
+    std::shared_ptr<IExecutionPlan> executionPlan() const
+    {
+        return plan_;
+    }
+
+    model::ModelRuntime runtime() const noexcept
+    {
+        return config_.model_runtime;
+    }
+
+    const std::string &modelName() const noexcept
+    {
+        return config_.model_name;
+    }
+
+    const std::string &featureName() const noexcept
+    {
+        return config_.feature_name;
+    }
+
+    std::vector<float> extractBatch(std::span<const cv::Mat> images, FeatureNorm norm);
 
     /** @brief 返回加载模型后解析出的有效预处理规格。 */
     const irt::PreprocessSpec &preprocessSpec() const noexcept;
@@ -92,14 +110,7 @@ public:
     /**
      * @brief 获取构建时解析到的特征张量形状。
      */
-    nvinfer1::Dims featureTensorShape() const noexcept;
-
-    /**
-     * @brief 提取单张图像的归一化展平特征。
-     * @param image_path 图像路径。
-     * @return 长度为 ``featureDim()`` 的特征向量。
-     */
-    std::vector<float> extract(const std::filesystem::path &image_path);
+    const Shape &featureTensorShape() const noexcept;
 
     /**
      * @brief 从连续图像区间批量提取归一化展平特征。
@@ -122,7 +133,6 @@ public:
     /**
      * @brief 提取未归一化的原始特征张量。
      *
-     * ROI 检索需要在空间特征图上执行 ROIAlign，因此使用该接口获取 NCHW 特征图。
      * 调用方负责后续池化、展平和归一化。
      *
      * @param image_paths 图像路径数组。
@@ -133,11 +143,12 @@ public:
     FeatureTensorBatch extractFeatureTensorBatch(const std::vector<std::filesystem::path> &image_paths, size_t begin,
                                                  size_t count);
 
-    // NCHW float data already normalized, resized and padded by the caller.
-    // This path always uploads host data, even if image-path preprocessing uses GPU.
+#if INFERRT_BUILD_TENSORRT
     void uploadSource(const cv::Mat &image);
     void renderDeviceView(cv::Rect roi, cv::Rect content, const std::vector<float> &mask, float keep, size_t index);
     FeatureTensorBatch extractDeviceBatch(size_t count);
+#endif
+    // The caller supplies normalized NCHW host data, even when image preprocessing uses CUDA.
     FeatureTensorBatch extractPreparedTensorBatch(std::vector<float> &input, size_t count);
 
 private:
@@ -151,22 +162,24 @@ private:
     };
 
     FeatureTensorBatch forwardPrepared(PreprocessedBatch &input_batch, size_t count, bool host_input);
-    nvinfer1::Dims    resolveInputShape(nvinfer1::Dims input_shape);
-    void              resolvePreprocessSpec();
-    PreprocessedBatch preprocessBatch(const std::vector<std::filesystem::path> &image_paths, size_t begin,
-                                      size_t count);
-    nvinfer1::Dims    setRuntimeBatchSize(size_t batch_size);
+    Shape              resolveInputShape(Shape input_shape);
+    void               resolvePreprocessSpec();
+    template<class Source>
+    std::vector<float> extractRows(std::span<const Source> images, FeatureNorm norm);
+    template<class Source>
+    FeatureTensorBatch inferImages(std::span<const Source> images);
+    Shape              setRuntimeBatchSize(size_t batch_size);
 
     FeatureExtractionConfig config_{};
-    irt::PreprocessSpec preprocess_spec_{}; ///< 模型输入解析后的唯一预处理规格。
+    irt::PreprocessSpec     preprocess_spec_{}; ///< 模型输入解析后的唯一预处理规格。
 
-    std::unique_ptr<irt::model::IModel> model_; ///< 推理模型。
+    std::shared_ptr<model::internal::ImagePlan> plan_;
 
     std::string input_name_;  ///< 输入张量名称。
     std::string output_name_; ///< 输出张量名称。
 
-    nvinfer1::Dims     input_shape_{}; ///< 最大 batch 对应的输入形状。
-    nvinfer1::Dims     output_dims_{}; ///< 最大 batch 对应的输出形状。
+    Shape               input_shape_{};                         ///< 最大 batch 对应的输入形状。
+    Shape               output_dims_{};                         ///< 最大 batch 对应的输出形状。
     irt::TensorDataType output_type_{irt::TensorDataType::F32}; ///< 输出张量数据类型。
 
     int input_height_{224}; ///< 模型输入高度。
@@ -176,6 +189,7 @@ private:
     size_t max_batch_size_{1};            ///< 最大推理 batch。
     size_t input_elements_per_sample_{0}; ///< 单样本输入元素数。
 
+#if INFERRT_BUILD_TENSORRT
     irt::model::DeviceBuffer device_input_;  ///< TensorRT 设备输入缓冲区。
     irt::model::DeviceBuffer device_output_; ///< TensorRT 设备输出缓冲区。
 
@@ -184,6 +198,7 @@ private:
     // GPU preprocessing scratch buffers.  They grow to the largest image
     // seen and are reused by subsequent batches.
     irt::model::ImagePreprocessor preprocessor_;
+#endif
 };
 
 } // namespace irt::features::priv

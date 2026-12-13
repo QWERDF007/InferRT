@@ -6,6 +6,8 @@
  */
 
 #include <gtest/gtest.h>
+#include <chrono>
+#include <thread>
 
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/features/DinoRegionSearch.hpp>
@@ -14,7 +16,6 @@
 #include "dino/DinoContracts.hpp"
 #include "dino/DinoFeatureCache.hpp"
 #include "dino/DinoIngest.hpp"
-#include "dino/DinoSearchCache.hpp"
 #include "dino/DinoIndexStore.hpp"
 #include "dino/DinoDescriptors.hpp"
 #include "dino/DinoFusion.hpp"
@@ -36,6 +37,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -193,9 +195,18 @@ TEST(DinoRegionSearchContract, RequestDeadlineMustBePositive)
 
 TEST(DinoRegionSearchContract, QueryImageIdAndAllowedImageIdsAreParsed)
 {
+    using irt::features::dinoSearchRequestFromJson;
+    EXPECT_THROW(dinoSearchRequestFromJson(
+        R"({"query_path":"a.png","bbox":[1,2,8,9],"exclude":"roi"})"), irt::Exception);
+    EXPECT_THROW(dinoSearchRequestFromJson(
+        R"({"query_path":"a.png","bbox":[1,2,8,9],"query_image_id":1,"exclude":"unknown"})"), irt::Exception);
     const auto req = irt::features::dinoSearchRequestFromJson(
         R"({"query_path": "a.png", "query_image_id": 1001, "allowed_image_ids": [1001, 1002, 1003], "bbox": [1, 2, 8, 9]})");
     EXPECT_EQ(req.query_image_id, 1001);
+    EXPECT_EQ(req.exclude, irt::features::DinoExclusion::None);
+    EXPECT_EQ(dinoSearchRequestFromJson(
+        R"({"query_path":"a.png","bbox":[1,2,8,9],"query_image_id":0,"exclude":"roi"})").exclude,
+        irt::features::DinoExclusion::Roi);
     ASSERT_TRUE(req.allowed_image_ids.has_value());
     EXPECT_EQ(req.allowed_image_ids->size(), 3U);
     EXPECT_EQ(req.allowed_image_ids->at(0), 1001);
@@ -336,6 +347,129 @@ TEST(DinoRegionSearchIndex, ViewsRetainDistinctDescriptorsAfterReopening)
     }
 }
 
+TEST(DinoRegionSearchIndex, AbortedOrPartialReplacementPreservesPublishedIndex)
+{
+    using namespace irt::features::priv;
+    const auto root = std::filesystem::path(testing::TempDir()) / "inferrt_dino_snapshot";
+    std::filesystem::remove_all(root);
+    DinoIndexContract contract;
+    contract.coarse_dimension = 3;
+    contract.quantize_int8 = false;
+    auto add = [](DinoIndexWriter &writer, int id) {
+        DinoImageIdentity image;
+        image.image_id = id;
+        image.width = image.height = 64;
+        writer.addImage(image);
+        auto view = writer.addView(0, makePlan(64, 64));
+        DinoRegionDescriptor region{};
+        region.grid_width = region.grid_height = 1;
+        region.valid_fraction = 1;
+        writer.addRegion(view, region, {1, 0, 0});
+        DinoLocalLeaf local{};
+        local.grid_width = local.grid_height = local.member_count = 1;
+        writer.addLocal(view, local, {1, 0, 0});
+    };
+    {
+        DinoIndexWriter first(root, contract);
+        add(first, 101);
+        first.finish();
+    }
+    {
+        DinoIndexWriter cancelled(root, contract);
+        add(cancelled, 102);
+        EXPECT_TRUE(dinoReadIndexSummary(root).valid);
+        cancelled.abort();
+    }
+    ASSERT_TRUE(dinoReadIndexSummary(root).valid);
+    {
+        DinoIndexWriter partial(root, contract);
+        add(partial, 103);
+        DinoImageIdentity empty;
+        empty.image_id = 104;
+        empty.width = empty.height = 64;
+        partial.addImage(empty);
+        EXPECT_THROW(partial.finish(), irt::Exception);
+    }
+    {
+        DinoIndexReader pinned(root);
+        DinoIndexWriter replacement(root, contract);
+        add(replacement, 105);
+        replacement.finish();
+        replacement.abort();
+        DinoIndexReader current(root);
+        EXPECT_EQ(pinned.images().at(0).image_id, 101);
+        EXPECT_EQ(current.images().at(0).image_id, 105);
+        EXPECT_NE(pinned.indexPath(), current.indexPath());
+        std::vector<float> data;
+        pinned.readLocalVectors(0, 1, data);
+        EXPECT_EQ(data, (std::vector<float>{1, 0, 0}));
+    }
+    std::filesystem::remove_all(root);
+}
+
+TEST(DinoRegionSearchIndex, LegacyAndUnownedFilesAreNeverCollected)
+{
+    using namespace irt::features;
+    using namespace irt::features::priv;
+    namespace fs    = std::filesystem;
+    const auto root = fs::path(testing::TempDir()) / ("dino-recovery-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(fs::create_directory(root));
+    const auto legacy = root / "gen-123456";
+    ASSERT_TRUE(fs::create_directory(legacy));
+    std::ofstream(root / "CURRENT") << legacy.filename().string();
+    std::ofstream(legacy / "index.json")
+        << R"({"manifest":{"model_name":"dinov3_vits16","weights_id":"legacy","encoder_edge":128,"view_overlap":0.5,"quantize_int8":true},"images":[]})";
+    EXPECT_EQ(DinoRegionSearch::readIndexSummary(root).weights_id, "legacy");
+    EXPECT_FALSE(fs::exists(root / "LOCK"));
+
+    auto stage = [&](char c)
+    {
+        auto path = root / ("gen-dino-" + std::string(32, c));
+        if (!fs::create_directory(path))
+            throw std::runtime_error("Duplicate test path");
+        std::ofstream(path / "LEASE");
+        std::ofstream(path / "CURRENT.next") << path.filename().string();
+        fs::copy_file(legacy / "index.json", path / "index.json");
+        return path;
+    };
+    const auto abandoned = stage('a');
+    const auto foreign   = stage('b');
+    std::ofstream(foreign / "user.txt") << "keep";
+    DinoIndexContract contract;
+    contract.coarse_dimension = 3;
+    auto publish              = [&]
+    {
+        DinoIndexWriter   writer(root, contract);
+        DinoImageIdentity record;
+        record.image_id = 42;
+        record.width = record.height = 64;
+        writer.addImage(record);
+        auto                 view = writer.addView(0, makePlan(64, 64));
+        DinoRegionDescriptor region{};
+        region.grid_width = region.grid_height = 1;
+        region.valid_fraction                  = 1;
+        writer.addRegion(view, region, {1, 0, 0});
+        DinoLocalLeaf local{};
+        local.grid_width = local.grid_height = local.member_count = 1;
+        writer.addLocal(view, local, {1, 0, 0});
+        writer.finish();
+        return writer.indexPath();
+    };
+    const auto first = publish();
+    EXPECT_FALSE(fs::exists(abandoned));
+    EXPECT_TRUE(fs::exists(foreign / "user.txt"));
+    EXPECT_TRUE(fs::exists(foreign / "index.json"));
+    const auto second = publish();
+    EXPECT_TRUE(fs::exists(legacy / "index.json"));
+    EXPECT_TRUE(fs::exists(first));
+    EXPECT_TRUE(fs::exists(second / "PREVIOUS"));
+    EXPECT_TRUE(DinoRegionSearch::readIndexSummary(root).valid);
+    std::ofstream(root / "CURRENT") << foreign.filename().string();
+    EXPECT_THROW(DinoRegionSearch::readIndexSummary(root), irt::Exception);
+    EXPECT_THROW(publish(), irt::Exception);
+    fs::remove_all(root);
+}
+
 TEST(DinoRegionSearchIndex, WriterRejectsDuplicateImageIds)
 {
     const auto root = std::filesystem::path(testing::TempDir()) / "inferrt_dino_dup_ids";
@@ -357,7 +491,6 @@ TEST(DinoRegionSearchIndex, WriterRejectsDuplicateImageIds)
     }
     std::filesystem::remove_all(root);
 }
-
 
 // ---------------------------------------------------------------- 几何与坐标
 
@@ -440,6 +573,245 @@ TEST(DinoRegionSearchGeometry, PatchWeightsFollowAreaNotCentres)
 }
 
 // ---------------------------------------------------------------- 视图规划
+
+static irt::features::DinoRegionSearchConfig sessionConfig(const char *weights)
+{
+    using namespace irt::features;
+    DinoRegionSearchConfig cfg;
+    cfg.model.weights_file                      = weights;
+    cfg.model.encoder_edge                      = 128;
+    cfg.gallery_views.gallery_tile_edges        = {128};
+    cfg.query_features.query_roi_target_lengths = {80};
+    cfg.runtime.scan_backend                    = DinoScanBackend::Cpu;
+    cfg.runtime.preprocess_backend              = irt::PreprocessBackend::CUDA;
+    return cfg;
+}
+
+TEST(DinoRegionSession, RejectsStalePublishAndReclaimsOnlyIdleGenerations)
+{
+    using namespace irt::features;
+    namespace fs        = std::filesystem;
+    const auto *weights = std::getenv("INFERRT_DINO_SESSION_WEIGHTS");
+    if (!weights)
+        GTEST_SKIP() << "Requires a private DINOv3 ViT-S/16 weights copy";
+    const auto root = fs::path(testing::TempDir()) / ("dino-versions-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(fs::create_directory(root));
+    const auto imagePath = root / "input.bmp";
+    cv::Mat    frame(128, 128, CV_8UC3);
+    cv::RNG(91).fill(frame, cv::RNG::UNIFORM, 0, 255);
+    ASSERT_TRUE(cv::imwrite(imagePath.string(), frame));
+    const auto cfg     = sessionConfig(weights);
+    const auto index   = root / "index";
+    auto       current = [&]
+    {
+        std::string name;
+        std::getline(std::ifstream(index / "CURRENT", std::ios::binary), name);
+        return index / name;
+    };
+    auto publish = [&](int id, const DinoBuildProgressCallback &progress = {})
+    {
+        DinoRegionSearch::build(
+            std::vector<DinoImageItem>{
+                {id, imagePath}
+        },
+            cfg, index, progress);
+        return current();
+    };
+    const auto first = publish(1);
+    fs::path   winner;
+    {
+        DinoRegionSearch reader(cfg);
+        reader.loadIndex(index);
+        const auto        query = reader.encode(frame, DinoSearchRoi{
+                                                    true,
+                                                    false,
+                                                           {16, 16, 112, 112}
+        });
+        DinoSearchOptions opts;
+        opts.image_resolver = [&](int64_t)
+        {
+            return imagePath;
+        };
+        auto competing = [&](const DinoBuildProgress &event)
+        {
+            if (event.stage == DinoBuildStage::WritingIndex)
+                winner = publish(3);
+        };
+        EXPECT_THROW(publish(2, competing), irt::Exception);
+        ASSERT_FALSE(winner.empty());
+        EXPECT_EQ(current(), winner);
+        const auto fourth = publish(4);
+        EXPECT_TRUE(fs::exists(winner));
+        EXPECT_EQ(reader.search(query, opts).results.at(0).image_id, 1);
+        const auto fifth = publish(5);
+        EXPECT_TRUE(fs::exists(first));
+        EXPECT_FALSE(fs::exists(winner));
+        EXPECT_TRUE(fs::exists(fourth));
+        reader.loadIndex(index);
+        EXPECT_EQ(reader.search(query, opts).results.at(0).image_id, 5);
+        const auto sixth = publish(6);
+        EXPECT_FALSE(fs::exists(first));
+        EXPECT_FALSE(fs::exists(fourth));
+        EXPECT_TRUE(fs::exists(fifth));
+        for (const auto *name : {"local_vectors.i8", "region_scales.f32", "index.json"})
+        {
+            const auto    path  = sixth / name;
+            const auto    stamp = fs::last_write_time(path);
+            std::ifstream file(path, std::ios::binary);
+            std::string   bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+            file.close();
+            ASSERT_FALSE(bytes.empty());
+            auto changed = bytes;
+            if (std::string_view(name) == "index.json")
+            {
+                const auto key = changed.find("\"image_id\"");
+                ASSERT_NE(key, std::string::npos);
+                changed.at(changed.find('6', key)) = '9';
+            }
+            else
+                changed.front() ^= 1;
+            std::ofstream(path, std::ios::binary) << changed;
+            fs::last_write_time(path, stamp);
+            EXPECT_TRUE(DinoRegionSearch::readIndexSummary(index).valid);
+            EXPECT_THROW(reader.loadIndex(index), irt::Exception) << name;
+            EXPECT_EQ(reader.search(query, opts).results.at(0).image_id, 5);
+            std::ofstream(path, std::ios::binary) << bytes;
+        }
+        ASSERT_TRUE(fs::remove(sixth / "checksums.json"));
+        EXPECT_THROW(reader.loadIndex(index), irt::Exception);
+        ASSERT_TRUE(fs::remove(index / "CURRENT"));
+        EXPECT_THROW(DinoRegionSearch::readIndexSummary(index), irt::Exception);
+        EXPECT_THROW(publish(7), irt::Exception);
+        EXPECT_EQ(reader.search(query, opts).results.at(0).image_id, 5);
+    }
+    fs::remove_all(root);
+}
+
+TEST(DinoRegionSession, OwnedQuerySurvivesEncoderAndPinsGalleryBeforeCallbacks)
+{
+    using namespace irt::features;
+    const auto *weights = std::getenv("INFERRT_DINO_SESSION_WEIGHTS");
+    if (!weights)
+        GTEST_SKIP() << "Requires a private DINOv3 ViT-S/16 weights copy";
+    namespace fs    = std::filesystem;
+    const auto root = fs::path(testing::TempDir()) / ("dino-query-" + std::to_string(std::random_device{}()));
+    ASSERT_TRUE(fs::create_directory(root));
+    const auto cfg = sessionConfig(weights);
+    cv::Mat frame(128, 128, CV_8UC3);
+    cv::RNG(81).fill(frame, cv::RNG::UNIFORM, 0, 255);
+    const auto source = root / "gallery.bmp";
+    ASSERT_TRUE(cv::imwrite(source.string(), frame));
+    DinoSearchRoi roi;
+    roi.has_bbox = true;
+    roi.bbox     = {16, 16, 112, 112};
+    for (int id : {11, 22})
+        DinoRegionSearch::build(
+            std::vector<DinoImageItem>{
+                {id, source}
+        },
+            cfg, root / std::to_string(id));
+    const auto query = [&]
+    {
+        DinoRegionSearch encoder(cfg);
+        auto             owned = encoder.encode(frame, roi);
+        frame.setTo(0);
+        return owned;
+    }();
+    frame.release();
+    DinoSearchOptions options;
+    options.top_k          = 1;
+    options.image_resolver = [&](int64_t)
+    {
+        return source;
+    };
+    {
+        DinoRegionSearch session(cfg);
+        session.loadIndex(root / "11");
+        DinoSearchRequest req;
+        req.query_path      = source;
+        req.roi             = roi;
+        req.image_resolver  = options.image_resolver;
+        req.top_k           = 1;
+        const auto baseline = session.search(req);
+        ASSERT_EQ(baseline.status, DinoSearchStatus::Completed);
+        ASSERT_EQ(baseline.results.size(), 1U);
+        bool switched = false;
+        auto first    = session.search(query, options,
+                                       [&](const DinoSearchProgress &p)
+                                       {
+                                        EXPECT_NE(p.stage, DinoSearchStage::QueryExtract);
+                                        if (!switched)
+                                        {
+                                            switched = true;
+                                            session.loadIndex(root / "22");
+                                            EXPECT_EQ(session.search(query, options).results.at(0).image_id, 22);
+                                        }
+                                    });
+        ASSERT_TRUE(switched);
+        ASSERT_EQ(first.results.size(), 1U);
+        EXPECT_EQ(first.results[0].image_id, 11);
+        EXPECT_EQ(first.results[0].score, baseline.results[0].score);
+        EXPECT_EQ(first.timings.query_extract_ms, 0);
+        EXPECT_GT(first.diagnostics.cache_hits, 0U);
+        EXPECT_LT(first.diagnostics.model_forwards, baseline.diagnostics.model_forwards);
+        EXPECT_THROW(session.loadIndex(root / "missing"), irt::Exception);
+        EXPECT_EQ(session.search(query, options).results.at(0).image_id, 22);
+        session.loadIndex(root / "11");
+        const auto cold = session.search(query, options);
+        EXPECT_EQ(cold.results.at(0).image_id, 11);
+        EXPECT_EQ(cold.diagnostics.cache_hits, baseline.diagnostics.cache_hits);
+        options.allowed_image_ids = std::vector<int64_t>{22};
+        EXPECT_TRUE(session.search(query, options).results.empty());
+        options.allowed_image_ids.reset();
+        bool                 cancel = false;
+        DinoOperationControl control{[&]
+                                     {
+                                         return cancel;
+                                     }};
+        EXPECT_THROW(session.search(
+                         query, options,
+                         [&](const DinoSearchProgress &p)
+                         {
+                             if (p.stage == DinoSearchStage::FineMatch)
+                                 cancel = true;
+                         },
+                         control),
+                     irt::Exception);
+        EXPECT_EQ(session.search(query, options).status, DinoSearchStatus::Completed);
+        req.deadline_ms   = 10;
+        bool first_poll   = true;
+        control.cancelled = [&]
+        {
+            if (first_poll)
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            first_poll = false;
+            return false;
+        };
+        const auto timed = DinoRegionSearch::search(root / "11", req, cfg, {}, control);
+        EXPECT_EQ(timed.status, DinoSearchStatus::Incomplete);
+        EXPECT_GE(timed.timings.wall_ms, 20.0);
+        EXPECT_EQ(timed.diagnostics.model_forwards, 0U);
+        auto other                             = cfg;
+        other.query_features.query_local_cells = cfg.query_features.query_local_cells == 4 ? 3 : 4;
+        DinoRegionSearch incompatible(other);
+        incompatible.loadIndex(root / "11");
+        EXPECT_THROW(incompatible.search(query, options), irt::Exception);
+
+        EXPECT_FALSE(DinoRegionSearch::needsRebuild(root / "11", cfg));
+        auto changed               = cfg;
+        changed.model.weights_file = source;
+        EXPECT_TRUE(DinoRegionSearch::needsRebuild(root / "11", changed));
+        const auto stamp = fs::last_write_time(source);
+        const auto bytes = fs::file_size(source);
+        ASSERT_TRUE(cv::imwrite(source.string(), cv::Mat(128, 128, CV_8UC3, cv::Scalar(50, 80, 100))));
+        ASSERT_EQ(fs::file_size(source), bytes);
+        fs::last_write_time(source, stamp);
+        const auto stale = session.search(query, options);
+        EXPECT_EQ(stale.status, DinoSearchStatus::Incomplete);
+        EXPECT_TRUE(stale.results.empty());
+    }
+    fs::remove_all(root);
+}
 
 TEST(DinoRegionSearchViews, ReusedFrameStorageUploadsNewPixelsOnNextExtract)
 {
@@ -1161,28 +1533,6 @@ TEST(DinoResourceTest, FeatureCacheUsesByteBudgetAndContentScopedKey)
     EXPECT_EQ(cache.misses(), 1U);
 }
 
-TEST(DinoResourceTest, SearchCacheBundleReusesSameExtractorAndInvalidatesOnChange)
-{
-    const auto first = irt::features::priv::dinoAcquireSearchCaches("extractor-a", 64U, 64U);
-    const auto second = irt::features::priv::dinoAcquireSearchCaches("extractor-a", 64U, 64U);
-    ASSERT_EQ(first, second);
-
-    DinoFeatureGrid grid;
-    grid.tokens     = {1.0F};
-    grid.valid_area = {1.0F};
-    first->features.insert("candidate", std::make_shared<DinoFeatureGrid>(grid));
-    EXPECT_NE(second->features.find("candidate"), nullptr);
-
-    const auto changed_budget = irt::features::priv::dinoAcquireSearchCaches("extractor-a", 128U, 64U);
-    EXPECT_NE(changed_budget, first);
-    EXPECT_EQ(changed_budget->features.find("candidate"), nullptr);
-
-    const auto changed = irt::features::priv::dinoAcquireSearchCaches("extractor-b", 64U, 64U);
-    EXPECT_NE(changed, changed_budget);
-    EXPECT_EQ(changed->features.find("candidate"), nullptr);
-}
-
-
 TEST(DinoResourceTest, ImageCacheAccountsForDecodedRowStride)
 {
     auto make_image = []
@@ -1425,7 +1775,7 @@ TEST(DinoRegionSearchContract, NeedsRebuildAndValidateContractOnHardParameters)
     irt::features::DinoRegionSearchConfig base_config;
     base_config.model.model_name = "dinov2_vits14_reg4";
     base_config.model.weights_id = "dinov2_vits14_reg4_default";
-    base_config.model.weights_file = "F:/models/dinov2.wts";
+    base_config.model.weights_file = root / "dinov2.wts";
     base_config.model.encoder_edge = 518;
     base_config.descriptors.coarse_dimension = 64;
     base_config.descriptors.quantize_int8 = false;
@@ -1434,6 +1784,8 @@ TEST(DinoRegionSearchContract, NeedsRebuildAndValidateContractOnHardParameters)
     EXPECT_TRUE(irt::features::DinoRegionSearch::needsRebuild(root, base_config));
 
     // 2. Create valid index with contract
+    ASSERT_TRUE(std::filesystem::create_directory(root));
+    std::ofstream(base_config.model.weights_file) << "weights-a";
     {
         auto contract = irt::features::priv::DinoIndexContract::fromConfig(base_config);
         contract.coarse_dimension = 64;
@@ -1467,7 +1819,8 @@ TEST(DinoRegionSearchContract, NeedsRebuildAndValidateContractOnHardParameters)
     // 4. Changing Dynamic (D) parameters -> needsRebuild is FALSE, validateContract passes
     {
         auto d_config = base_config;
-        d_config.model.weights_file = "C:/other/path/to/same_weights.wts"; // path changed, weights_id identical
+        d_config.model.weights_file = root / "relocated.wts";
+        std::filesystem::copy_file(base_config.model.weights_file, d_config.model.weights_file);
         d_config.runtime.model_batch_size = 8;
         d_config.runtime.scan_backend = irt::features::DinoScanBackend::Cpu;
         d_config.coarse_scan.coarse_k = 200;
@@ -1477,6 +1830,11 @@ TEST(DinoRegionSearchContract, NeedsRebuildAndValidateContractOnHardParameters)
         EXPECT_FALSE(irt::features::DinoRegionSearch::needsRebuild(root, d_config));
         irt::features::priv::DinoIndexReader reader(root);
         EXPECT_NO_THROW(reader.validateContract(d_config));
+        const auto stamp = std::filesystem::last_write_time(d_config.model.weights_file);
+        std::ofstream(d_config.model.weights_file) << "weights-b";
+        std::filesystem::last_write_time(d_config.model.weights_file, stamp);
+        EXPECT_TRUE(irt::features::DinoRegionSearch::needsRebuild(root, d_config));
+        EXPECT_THROW(reader.validateContract(d_config), irt::Exception);
     }
 
     // 5. Changing Hard (H) parameters -> needsRebuild is TRUE, validateContract throws NOT_READY
@@ -1551,7 +1909,10 @@ TEST(DinoRegionSearchContract, NeedsRebuildAndValidateContractOnHardParameters)
     }
 
     // The published summary is derived from metadata even without the model or descriptor payloads.
-    ASSERT_TRUE(std::filesystem::remove(root / "local_vectors.f32"));
+    ASSERT_TRUE(std::filesystem::remove(base_config.model.weights_file));
+    EXPECT_TRUE(irt::features::DinoRegionSearch::needsRebuild(root, base_config));
+    const auto published = irt::features::priv::DinoIndexReader(root).indexPath();
+    ASSERT_TRUE(std::filesystem::remove(published / "local_vectors.f32"));
     const auto summary = irt::features::DinoRegionSearch::readIndexSummary(root);
     ASSERT_TRUE(summary.valid);
     EXPECT_EQ(summary.total_images, 1U);

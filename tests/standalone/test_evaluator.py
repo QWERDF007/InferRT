@@ -33,6 +33,16 @@ class EvaluationTests(unittest.TestCase):
         response = {'request_id': 'q', 'status': 'completed', 'results': [own, target]}
         self.assertEqual(m.evaluate(gt, [response], k=1)['overall']['recall_at_k'], 0)
         self.assertEqual(m.evaluate(gt, [response], k=2)['overall']['recall_at_k'], 1)
+        report = m.evaluate(gt, [response], k=1)
+        self.assertEqual(report['overall']['effective_recall_at_k'], 1)
+        self.assertEqual(report['queries'][0]['effective_first_hit_rank'], 1)
+
+    def test_boxes_require_comparable_identity(self):
+        for invalid in ({}, {'source_path': ''}, {'image_id': None}, {'image_id': -1}):
+            box = dict(invalid, bbox=[0, 0, 10, 10])
+            with self.assertRaises(ValueError):
+                m.match_targets([box], [box], .5)
+        self.assertTrue(m.same_image({'image_id': 0}, {'image_id': 0}))
     def test_one_prediction_cannot_count_two_targets(self):
         targets = [self.p([0, 0, 10, 10]), self.p([3, 0, 13, 10])]
         self.assertEqual(len(m.match_targets([self.p([1, 0, 12, 10])], targets, .5)), 1)

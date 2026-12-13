@@ -18,6 +18,8 @@
 
 namespace irt::features::patch {
 
+void copyRows(Vectors dst, Vectors src, int count, cudaStream_t stream);
+
 class PatchBank
 {
 public:

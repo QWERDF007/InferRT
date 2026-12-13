@@ -5,6 +5,7 @@
 
 #include "DinoIngest.hpp"
 #include "DinoPaths.hpp"
+#include "Fnv1a.hpp"
 
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/features/FeatureConfig.hpp>
@@ -264,19 +265,15 @@ DinoImageIdentity DinoImageLoader::statIdentity(const int64_t image_id, const fs
     return record;
 }
 
-std::string cacheIdentity(const DinoImageIdentity &record)
-{
-    return std::to_string(record.image_id) + "|" + std::to_string(record.file_size) + "|" + std::to_string(record.mtime_ns);
-}
-
-DinoCanonicalImage DinoImageLoader::load(const fs::path &path, const int64_t image_id)
+namespace {
+std::vector<uint8_t> readEncoded(const fs::path &path, DinoImageIdentity &record)
 {
     if (!fs::exists(path))
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Image file does not exist: %s",
                              path.string().c_str());
     }
-    if (!isSupportedFile(path))
+    if (!DinoImageLoader::isSupportedFile(path))
     {
         throw irt::Exception(irt::Status::ERROR_NOT_IMPLEMENTED, "UNSUPPORTED_IMAGE: unsupported file extension: %s",
                              path.string().c_str());
@@ -287,9 +284,6 @@ DinoCanonicalImage DinoImageLoader::load(const fs::path &path, const int64_t ima
                              "UNSUPPORTED_IMAGE: multi-page TIFF is not supported in the standard profile: %s",
                              path.string().c_str());
     }
-
-    DinoCanonicalImage result;
-    result.record = statIdentity(image_id, path);
 
     // OpenCV 的 imread 在 Windows 上按窄字符打开文件，非 ASCII 路径会直接解码失败；
     // 因此先按 fs::path 读取原始字节（MSVC 的 ifstream(path) 走宽字符接口），再交给 imdecode。
@@ -304,9 +298,9 @@ DinoCanonicalImage DinoImageLoader::load(const fs::path &path, const int64_t ima
                                  path.string().c_str());
         }
         const auto size = stream.tellg();
-        if (size <= 0)
+        if (size <= 0 || size > std::numeric_limits<int>::max())
         {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Image file is empty: %s",
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Invalid encoded image size: %s",
                                  path.string().c_str());
         }
         encoded.resize(static_cast<size_t>(size));
@@ -319,32 +313,57 @@ DinoCanonicalImage DinoImageLoader::load(const fs::path &path, const int64_t ima
         }
     }
 
-    const cv::Mat encoded_mat(1, static_cast<int>(encoded.size()), CV_8UC1, encoded.data());
-    const cv::Mat decoded = cv::imdecode(encoded_mat, cv::IMREAD_ANYDEPTH | cv::IMREAD_ANYCOLOR);
+    internal::Fnv1a64 digest;
+    digest.update({reinterpret_cast<const char *>(encoded.data()), encoded.size()});
+    record.file_size        = static_cast<int64_t>(encoded.size());
+    record.content_checksum = digest.value();
+    return encoded;
+}
+
+DinoCanonicalImage decodeImage(const fs::path &path, const std::vector<uint8_t> &encoded, DinoImageIdentity record)
+{
+    DinoCanonicalImage result;
+    result.record         = std::move(record);
+    const cv::Mat decoded = cv::imdecode(encoded, cv::IMREAD_ANYDEPTH | cv::IMREAD_ANYCOLOR);
     if (decoded.empty())
     {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to decode image: %s",
-                             path.string().c_str());
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to decode image: %s", path.string().c_str());
     }
 
-    result.image = toCanonicalBgr(decoded);
-    result.record.width  = result.image.cols;
-    result.record.height = result.image.rows;
+    result.image                           = toCanonicalBgr(decoded);
+    result.record.width                    = result.image.cols;
+    result.record.height                   = result.image.rows;
     result.record.exif_orientation_applied = true;
     result.record.decode_pipeline          = decodePipelineName();
 
     return result;
 }
 
-std::shared_ptr<const DinoCanonicalImage> DinoImageLoader::loadCached(const fs::path &path, DinoImageCache &cache, const int64_t image_id)
+} // namespace
+
+DinoCanonicalImage DinoImageLoader::load(const fs::path &path, int64_t image_id)
 {
-    const auto record = statIdentity(image_id, path);
-    const auto key = cacheIdentity(record);
+    auto       record = statIdentity(image_id, path);
+    const auto bytes  = readEncoded(path, record);
+    return decodeImage(path, bytes, std::move(record));
+}
+
+std::shared_ptr<const DinoCanonicalImage> DinoImageLoader::loadCached(const fs::path &path, DinoImageCache &cache,
+                                                                      const DinoImageIdentity &expected, size_t &hits)
+{
+    auto       record = statIdentity(expected.image_id, path);
+    const auto bytes  = readEncoded(path, record);
+    if (record.file_size != expected.file_size || record.content_checksum != expected.content_checksum)
+        throw Exception(Status::NOT_READY, "Gallery image content differs from the index");
+    const auto key = record.cacheKey();
     if (auto cached = cache.find(key))
     {
+        ++hits;
         return cached;
     }
-    auto loaded = std::make_shared<DinoCanonicalImage>(load(path, image_id));
+    auto loaded = std::make_shared<DinoCanonicalImage>(decodeImage(path, bytes, std::move(record)));
+    if (loaded->record.width != expected.width || loaded->record.height != expected.height)
+        throw Exception(Status::NOT_READY, "Gallery image dimensions differ from the index");
     cache.insert(key, loaded);
     return loaded;
 }

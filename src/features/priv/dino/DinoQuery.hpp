@@ -41,10 +41,20 @@ struct DinoQueryView
     int                       valid_cells{0};
 };
 
+struct TightDescription
+{
+    std::vector<float>              global;
+    std::vector<std::vector<float>> cells;
+    std::vector<float>              weights;
+};
+
+TightDescription describeTight(const DinoFeatureGrid &grid, const DinoRoi &roi);
+
 /** @brief 查询图与 ROI 的完整表示。 */
 struct DinoQuery
 {
-    DinoRoi roi{};
+    DinoRoi                    roi{};
+    TightDescription           tight;
     std::vector<DinoQueryView> views{};
     int                        cells{4};
     int                        valid_cell_count{0};

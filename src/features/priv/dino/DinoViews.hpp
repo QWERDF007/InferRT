@@ -16,6 +16,7 @@
 
 #include <opencv2/core.hpp>
 
+#include <span>
 #include <vector>
 
 namespace irt::features::priv {
@@ -69,6 +70,9 @@ INFERRT_FEATURES_API irt::PreprocessSpec dinoViewPreprocessSpec(int encoder_edge
 
 /** @brief 计算每个 patch 的有效像素面积占比，padding 与越界区域不计入。 */
 INFERRT_FEATURES_API std::vector<float> dinoPatchValidArea(const DinoViewPlan &plan);
+
+/// Copy and normalize one patch-token tensor, excluding empty or invalid patches from all scores.
+DinoFeatureGrid dinoFeatureGrid(const DinoViewPlan &plan, int channels, std::span<const float> values);
 
 /** @brief 按视图几何从 canonical 图像渲染模型输入光栅。 */
 INFERRT_FEATURES_API DinoViewRaster dinoRenderView(const cv::Mat &canonical_bgr, const DinoViewPlan &plan,

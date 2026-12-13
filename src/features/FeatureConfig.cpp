@@ -1,12 +1,26 @@
 #include <inferrt/features/FeatureConfig.hpp>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/util/String.hpp>
+#if INFERRT_BUILD_TENSORRT
+#    include <inferrt/model/ModelFactory.hpp>
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 
 namespace irt::features {
+model::ModelRuntime defaultFeatureRuntime()
+{
+#if INFERRT_BUILD_TENSORRT
+    return {};
+#elif INFERRT_BUILD_ONNX
+    return {model::ModelRuntime::Backend::ONNXRuntime, model::ModelRuntime::Device::CPU};
+#else
+    return {model::ModelRuntime::Backend::OpenVINO, model::ModelRuntime::Device::CPU};
+#endif
+}
+
 namespace fs = std::filesystem;
 namespace {
 void l2Normalize(float *values, size_t count)
@@ -132,6 +146,15 @@ void validateFeatureExtractionConfig(FeatureExtractionConfig &config, const char
     const char *owner = owner_name == nullptr ? "FeatureSearch" : owner_name;
 
     config.model_runtime.validate();
+#if INFERRT_BUILD_TENSORRT
+    if (!model::isSupportedModel(config.model_name))
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Unsupported model: %s", config.model_name.c_str());
+#else
+    if (config.model_name.empty())
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "%s graph identity must not be empty", owner);
+    if (!config.model_runtime.isCpu() || config.preprocess_backend == PreprocessBackend::CUDA)
+        throw Exception(Status::ERROR_NOT_IMPLEMENTED, "%s requires CPU inference and preprocessing in this build", owner);
+#endif
 
     switch (config.preprocess_backend)
     {

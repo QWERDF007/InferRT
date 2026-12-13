@@ -16,11 +16,14 @@ inline constexpr size_t kDefaultFeatureModelBatchSize = 1;
 using irt::PreprocessBackend;
 enum class FeatureNorm { None, L1, L2 };
 
+/// Native builds use TensorRT. Graph-only builds prefer CPU ONNX Runtime, then CPU OpenVINO.
+INFERRT_FEATURES_API model::ModelRuntime defaultFeatureRuntime();
+
 struct FeatureExtractionConfig
 {
     std::string model_name{kDefaultFeatureModelName};
     std::string feature_name{kDefaultFeatureLayerName};
-    model::ModelRuntime model_runtime{};
+    model::ModelRuntime model_runtime{defaultFeatureRuntime()};
     model::ModelPrecision model_precision{model::ModelPrecision::FP16};
     PreprocessBackend preprocess_backend{PreprocessBackend::CPU};
     PreprocessSpec preprocess{};

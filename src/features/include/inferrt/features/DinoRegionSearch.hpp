@@ -3,7 +3,7 @@
 
 /**
  * @file DinoRegionSearch.hpp
- * @brief 冻结 DINO 骨干的区域检索公共 API：配置、请求/响应契约与四个核心入口。
+ * @brief 冻结 DINO 骨干的区域建库、会话与可复用查询。
  *
  * 该模块用标注区域在未标注图库中检索外观与局部结构相似的区域。索引一次建立，查询只计算查询图与有限候选，
  * 不训练或微调网络。
@@ -19,6 +19,8 @@
 #include <inferrt/model/IModelConfig.hpp>
 #include <inferrt/model/ModelRuntime.hpp>
 
+#include <opencv2/core/mat.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -26,6 +28,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace irt::features {
@@ -173,7 +176,7 @@ enum class DinoScanBackend
 struct DinoModelConfig
 {
     std::string           model_name{"dinov3_vits16"}; ///< 冻结骨干名称（如 dinov3_vits16 / dinov2_vits14_reg4）。
-    std::filesystem::path weights_file{};             ///< 骨干权重或 engine 路径（动态路径，不影响索引兼容）。
+    std::filesystem::path weights_file{};             ///< 按文件内容识别权重，路径可以变更。
     std::string           weights_id{"default"};      ///< 调用方声明的权重版本身份（参与索引契约）。
     int                   encoder_edge{512};          ///< 骨干输入光栅边长；必须明确指定正数且能被 patch_size 整除。
 };
@@ -202,6 +205,7 @@ struct DinoDescriptorConfig
 /** @brief 查询特征提取配置。 */
 struct DinoQueryFeaturesConfig
 {
+    bool operator==(const DinoQueryFeaturesConfig &) const = default;
     std::vector<double> query_roi_target_lengths{256.0, 448.0}; ///< 查询 ROI 目标边长。
     int                 query_local_cells{4};                  ///< 查询局部空间网格划分。
     int                 query_local_max_per_cell{2};           ///< 每格局部描述上限。
@@ -258,6 +262,7 @@ struct DinoRuntimeConfig
 /** @brief 诊断与适用范围规格配置。 */
 struct DinoDiagnosticsConfig
 {
+    bool operator==(const DinoDiagnosticsConfig &) const = default;
     int    validated_min_image_edge{256};        ///< 适用图像边长下限。
     int    validated_max_image_edge{4096};       ///< 适用图像边长上限。
     double validated_min_target_short_px{64.0};  ///< 适用目标短边下限。
@@ -290,15 +295,29 @@ struct INFERRT_FEATURES_API DinoRegionSearchConfig
     int resolvedEncoderEdge(int patch_size) const;
 };
 
+enum class DinoExclusion { None, Roi, Image };
+
+/// Selection and candidate access belong to the target gallery, not to the encoded pixels.
+struct DinoSearchOptions
+{
+    std::string                                   request_id{};
+    int64_t                                       query_image_id{-1};
+    size_t                                        top_k{0};
+    DinoExclusion                                 exclude{DinoExclusion::None};
+    std::optional<std::vector<int64_t>>           allowed_image_ids{};
+    int64_t                                       deadline_ms{0};
+    std::function<std::filesystem::path(int64_t)> image_resolver{};
+};
+
 /** @brief 查询请求。 */
 struct DinoSearchRequest
 {
     std::string                         request_id{};
     std::filesystem::path               query_path{};
-    int64_t                             query_image_id{-1};  ///< 可选：查询图像自身 ID（用于 include_self: false 时排除自身，-1 表示无匹配 ID）。
+    int64_t                             query_image_id{-1};  ///< 使用排除策略时必须给出图库中的源图 ID。
     DinoSearchRoi                       roi{};
     size_t                              top_k{0};            ///< 0 表示使用 config 的 ``coarse_scan.final_k``。
-    bool                                include_self{false}; ///< 是否允许返回查询自身对应的图像。
+    DinoExclusion                       exclude{DinoExclusion::None};
     std::optional<std::vector<int64_t>> allowed_image_ids{std::nullopt}; ///< 允许参与检索的图像 ID 白名单；nullopt 表示不过滤；空集合表示范围为空。
     int64_t                             deadline_ms{0};      ///< 请求级 wall deadline；0 表示使用 runtime 配置。
     std::function<std::filesystem::path(int64_t)> image_resolver{}; ///< 可选：图像 ID 到文件路径的解析函数（用于精排与紧裁复核阶段加载候选原图）。
@@ -445,13 +464,41 @@ struct DinoIndexSummary
 };
 
 /**
- * @brief 冻结 DINO 骨干的区域检索引擎（无请求状态，进程级共享模型与缓存）。
+ * @brief 实例持有冻结骨干，每次成功载入索引创建独立的读取器与候选缓存。
  *
- * 入口共享同一份 profile、同一套坐标与错误语义；模型、图像与候选特征缓存使用进程级默认预算。
+ * 支持并发搜索。调用方串行换库，在途查询固定原代。回调在锁外同步执行。
+ * 静态查询使用一次性会话。重复查询宜复用实例，待全部调用结束再析构。
  */
 class INFERRT_FEATURES_API DinoRegionSearch
 {
 public:
+    /// Immutable features. Does not retain the input pixels, model, index or resolver.
+    class Query
+    {
+        friend class DinoRegionSearch;
+        struct Data;
+
+        explicit Query(std::shared_ptr<const Data> data)
+            : data_(std::move(data))
+        {
+        }
+
+        std::shared_ptr<const Data> data_;
+    };
+
+    explicit DinoRegionSearch(const DinoRegionSearchConfig &config);
+    ~DinoRegionSearch();
+
+    /// Publish a validated generation. In-flight searches keep their original generation.
+    void               loadIndex(const std::filesystem::path &index_root);
+    /// A CV_8UC3 BGR frame is borrowed for this call only. No index is required.
+    Query              encode(const cv::Mat &frame, const DinoSearchRoi &roi) const;
+    DinoSearchResponse search(const Query &query, const DinoSearchOptions &options,
+                              const DinoSearchProgressCallback &progress = {},
+                              const DinoOperationControl       &control  = {}) const;
+    DinoSearchResponse search(const DinoSearchRequest &request, const DinoSearchProgressCallback &progress = {},
+                              const DinoOperationControl &control = {}) const;
+
     /** @brief 只读 index.json；valid 表示元数据可读，不要求模型或描述数组存在。 */
     static DinoIndexSummary readIndexSummary(const std::filesystem::path &index_root);
 
@@ -526,12 +573,12 @@ public:
                                      const DinoSearchProgressCallback &progress_callback,
                                      const DinoOperationControl &control);
 
-    /**
-     * @brief 释放当前进程持有的 DINO 区域检索模型、缓存与索引 reader。
-     *
-     * @param release_backbone 是否同时释放冻结 backbone 实例。
-     */
+    /// Legacy compatibility. Static searches release their resources when they return.
     static void releaseRuntime(bool release_backbone = true);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
 };
 
 } // namespace irt::features

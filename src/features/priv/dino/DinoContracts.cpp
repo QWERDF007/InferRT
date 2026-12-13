@@ -80,7 +80,28 @@ DinoSearchRequest parseRequest(const json::Value &node, std::string default_id)
         request.roi.has_polygon = true;
     }
     json::read(node, "query_image_id", request.query_image_id);
-    json::read(node, "include_self", request.include_self);
+    if (json::find(node, "exclude"))
+    {
+        if (json::find(node, "include_self"))
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Use only one self-match policy");
+        std::string exclude;
+        json::read(node, "exclude", exclude);
+        if (exclude == "roi")
+            request.exclude = DinoExclusion::Roi;
+        else if (exclude == "image")
+            request.exclude = DinoExclusion::Image;
+        else if (exclude != "none")
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected exclude: none, roi or image");
+        if (request.exclude != DinoExclusion::None && request.query_image_id < 0)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Exclusion requires query_image_id");
+    }
+    else if (json::find(node, "include_self"))
+    {
+        bool include = true;
+        json::read(node, "include_self", include);
+        if (!include && request.query_image_id >= 0)
+            request.exclude = DinoExclusion::Image;
+    }
     json::read(node, "top_k", request.top_k);
     if (const auto *ids = json::find(node, "allowed_image_ids"); ids && !ids->IsNull())
         json::decode(*ids, request.allowed_image_ids.emplace());

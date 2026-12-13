@@ -1,5 +1,6 @@
 #pragma once
 #include <inferrt/model/SAMPreprocess.hpp>
+#include <opencv2/core/mat.hpp>
 
 /**
  * @file SAMImagePredictor.hpp
@@ -14,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace irt::features {
@@ -84,9 +86,9 @@ struct SAMImagePrompt
 struct SAMImagePredictOptions
 {
     bool              return_logits{false}; ///< 为 true 时返回高分辨率 logits；为 false 时返回阈值化 0/1 mask。
-    float             mask_threshold{kDefaultSAMMaskThreshold};  ///< logits 二值化阈值，默认 0。
-    int               max_hole_area{0};                          ///< 填充面积不超过该值的低分辨率背景洞；0 表示关闭。
-    int               max_sprinkle_area{0};                      ///< 移除面积不超过该值的低分辨率前景噪点；0 表示关闭。
+    float             mask_threshold{kDefaultSAMMaskThreshold}; ///< logits 二值化阈值，默认 0。
+    int               max_hole_area{0};                         ///< 填充面积不超过该值的低分辨率背景洞；0 表示关闭。
+    int               max_sprinkle_area{0};                     ///< 移除面积不超过该值的低分辨率前景噪点；0 表示关闭。
     SAMMaskOutputMode mask_output_mode{SAMMaskOutputMode::Single}; ///< 默认 single-mask；多候选需显式设置。
 };
 
@@ -95,11 +97,11 @@ struct SAMImagePredictOptions
  */
 struct SAMImagePredictorConfig
 {
-    std::string              model_name{kDefaultSAMImagePredictorModelName};    ///< 内置 SAM/SAM2 模型名称。
-    irt::model::ModelRuntime model_runtime{};                                   ///< 模型运行目标。
+    std::string                model_name{kDefaultSAMImagePredictorModelName};    ///< 内置 SAM/SAM2 模型名称。
+    irt::model::ModelRuntime   model_runtime{};                                   ///< 模型运行目标。
     irt::model::ModelPrecision model_precision{irt::model::ModelPrecision::FP32}; ///< TensorRT 构建/加载精度。
-    SAMImageResizeMode       resize_mode{SAMImageResizeMode::StretchSquare};    ///< 默认 SAM2 几何；SAM v1 需显式设置。
-    irt::PreprocessBackend preprocess_backend{irt::PreprocessBackend::CPU};
+    SAMImageResizeMode         resize_mode{SAMImageResizeMode::StretchSquare}; ///< 默认 SAM2 几何；SAM v1 需显式设置。
+    irt::PreprocessBackend     preprocess_backend{irt::PreprocessBackend::CPU};
 };
 
 /**
@@ -134,11 +136,25 @@ struct SAMImagePrediction
     std::vector<float>        iou_predictions; ///< 每个 mask 对应的 IoU/质量预测。
 };
 
-/**
- * @brief SAM/SAM2 单图 prompt 分割预测器。
- *
- * 该类封装 InferRT SAM 五输入三输出契约，并按模型对应几何集成 mask 后处理。
- */
+/// 绑定本次编码的图像特征、坐标变换及解码器。重载预测器不会改变已有会话。
+class INFERRT_FEATURES_API SAMImageSession
+{
+public:
+    SAMImagePrediction predict(const SAMImagePrompt &prompt, const SAMImagePredictOptions &options = {}) const;
+
+private:
+    friend class SAMImagePredictor;
+    struct Impl;
+
+    explicit SAMImageSession(std::shared_ptr<Impl> impl)
+        : impl_(std::move(impl))
+    {
+    }
+
+    std::shared_ptr<Impl> impl_;
+};
+
+/// 原生权重分离编码与解码，五输入完整图仅提供直接预测。
 class INFERRT_FEATURES_API SAMImagePredictor
 {
 public:
@@ -170,7 +186,7 @@ public:
     SAMImagePredictor &operator=(SAMImagePredictor &&other) noexcept;
 
     /**
-     * @brief 构建或加载 SAM 模型。
+     * @brief 成功验证全部模型端口后替换当前实例，加载失败仍可使用原模型。
      * @param weights_file 权重、engine 或图模型文件路径。
      */
     void load(const std::filesystem::path &weights_file);
@@ -190,6 +206,14 @@ public:
      * @return 已加载可预测时返回 true。
      */
     bool isReady() const noexcept;
+
+    bool            canEncode() const noexcept;
+    /// 当前加载实例完成的独立编码次数，包括原生直调。完整图返回零。
+    std::uint64_t   encodingCount() const noexcept;
+    SAMImageSession encode(const cv::Mat &image);
+
+    SAMImagePrediction predict(const cv::Mat &image, const SAMImagePrompt &prompt = {},
+                               const SAMImagePredictOptions &options = {});
 
     /**
      * @brief 获取当前预测器配置。

@@ -8,11 +8,13 @@
 #include "DinoDescriptors.hpp"
 #include "DinoIndexStoreTypes.hpp"
 #include "DinoStorageFormat.hpp"
+#include "IndexGeneration.hpp"
 
 #include <inferrt/features/DinoRegionSearch.hpp>
 
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -29,6 +31,8 @@ struct DinoIndexContract
 {
     std::string         model_name{"dinov3_vits16"};
     std::string         weights_id{"default"};
+    std::string         weights_checksum;
+    std::string         encoding;
     int                 encoder_edge{512};
     int                 patch_size{16};
     int                 token_dimension{384};
@@ -47,7 +51,7 @@ struct DinoIndexContract
 
     bool operator==(const DinoIndexContract &) const = default;
 
-    static DinoIndexContract fromConfig(const DinoRegionSearchConfig &config);
+    static DinoIndexContract fromConfig(const DinoRegionSearchConfig &config, std::string weights_checksum = {});
 };
 
 DinoIndexSummary dinoReadIndexSummary(const std::filesystem::path &index_root);
@@ -55,7 +59,7 @@ DinoIndexSummary dinoReadIndexSummary(const std::filesystem::path &index_root);
 /** @brief 检查索引根目录是否需要重新构建。 */
 bool dinoIndexNeedsRebuild(const std::filesystem::path &index_root, const DinoRegionSearchConfig &config);
 
-/** @brief 直接写入索引根目录，最后写出读取所需的 index.json。 */
+/** @brief 独立写入新一代数组与元数据，校验通过后替换 CURRENT。 */
 class DinoIndexWriter
 {
 public:
@@ -159,6 +163,8 @@ public:
 private:
     void closeWritersIfOpen();
 
+    // Construct before opening any files so constructor failures clean up the staging area too.
+    std::shared_ptr<internal::IndexGeneration> generation_;
     std::filesystem::path        index_root_{};
     DinoIndexContract            contract_{};
     size_t                       descriptor_dim_{0};
@@ -209,7 +215,7 @@ public:
      * @brief 校验索引契约与当前配置的兼容性。
      * @throws irt::Exception 当存在建库参数不一致时抛出 NOT_READY。
      */
-    void validateContract(const DinoRegionSearchConfig &config) const;
+    void validateContract(const DinoRegionSearchConfig &config, std::string weights_checksum = {}) const;
 
     const std::vector<DinoImageIdentity> &images() const noexcept
     {
@@ -292,12 +298,15 @@ public:
     }
 
 private:
+    friend class DinoIndexWriter;
+    explicit DinoIndexReader(std::shared_ptr<internal::IndexGeneration> generation);
     void loadViews();
 
     /** @brief 紧凑读取的共享实现：向量与标量归约都经由此处，避免解码逻辑分叉。 */
     DinoCompactBlock readCompact(std::ifstream &vectors, std::ifstream &scales, size_t total_count, size_t begin,
                                  size_t count, const char *label, DinoCompactScratch &scratch) const;
 
+    std::shared_ptr<internal::IndexGeneration> generation_;
     std::filesystem::path        index_root_{};
     DinoIndexContract            contract_{};
     std::vector<DinoImageIdentity> images_{};
@@ -311,6 +320,7 @@ private:
 
     std::unique_ptr<DinoNpyReader> region_meta_{};
     std::unique_ptr<DinoNpyReader> local_meta_{};
+    mutable std::mutex io_mutex_;
     mutable std::unique_ptr<std::ifstream> region_vectors_{};
     mutable std::unique_ptr<std::ifstream> local_vectors_{};
     mutable std::unique_ptr<std::ifstream> region_scales_{};

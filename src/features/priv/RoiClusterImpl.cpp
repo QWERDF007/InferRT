@@ -9,7 +9,6 @@
 #include <inferrt/features/RoiFeatureEncoder.hpp>
 
 #include <inferrt/core/Exception.hpp>
-#include <inferrt/model/IModel.h>
 
 #include <set>
 #include <utility>
@@ -60,10 +59,6 @@ std::vector<RoiClusterItem> normalizeItems(const std::vector<RoiClusterItem> &it
 RoiCluster::Impl::Impl(RoiClusterConfig config)
     : config_(std::move(config))
 {
-    if (!irt::model::isSupportedModel(config_.model_name))
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Unsupported model: %s", config_.model_name.c_str());
-    }
     if (config_.feature_name.empty())
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "feature name must not be empty");

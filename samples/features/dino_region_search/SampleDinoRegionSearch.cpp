@@ -229,7 +229,7 @@ irt::features::DinoSearchRequest buildRequest(const Arguments &arguments)
         }
         if (arguments.include_self)
         {
-            request.include_self = true;
+            request.exclude = irt::features::DinoExclusion::None;
         }
         if (arguments.deadline_ms > 0)
         {
@@ -247,7 +247,8 @@ irt::features::DinoSearchRequest buildRequest(const Arguments &arguments)
     }
     request.query_path   = fs::u8path(arguments.query);
     request.top_k        = arguments.top_k > 0 ? static_cast<size_t>(arguments.top_k) : 0U;
-    request.include_self = arguments.include_self;
+    if (!arguments.include_self && request.query_image_id >= 0)
+        request.exclude = irt::features::DinoExclusion::Image;
     request.image_resolver = galleryResolver(arguments.gallery);
     if (request.query_path.empty())
     {
@@ -416,15 +417,22 @@ int main(int argc, char **argv)
             }
             int exit_code = 0;
             const auto batch_resolver = galleryResolver(arguments.gallery);
+            irt::features::DinoRegionSearch session(config);
+            bool loaded = false;
             for (auto &request : requests) {
                 if (arguments.top_k > 0) request.top_k = static_cast<size_t>(arguments.top_k);
-                if (arguments.include_self) request.include_self = true;
+                if (arguments.include_self) request.exclude = irt::features::DinoExclusion::None;
                 if (arguments.deadline_ms > 0) request.deadline_ms = arguments.deadline_ms;
                 request.image_resolver = batch_resolver;
                 irt::features::DinoSearchResponse response;
                 int item_code = 0;
                 try {
-                    response = irt::features::DinoRegionSearch::search(fs::u8path(arguments.index), request, config);
+                    if (!loaded)
+                    {
+                        session.loadIndex(fs::u8path(arguments.index));
+                        loaded = true;
+                    }
+                    response = session.search(request);
                     item_code = response.status == irt::features::DinoSearchStatus::Incomplete ? 5 :
                                 response.status == irt::features::DinoSearchStatus::Failed ? 6 : 0;
                 } catch (const irt::Exception &error) {

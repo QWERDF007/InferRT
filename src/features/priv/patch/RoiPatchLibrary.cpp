@@ -1,12 +1,16 @@
-#include "Crop.cuh"
+#include "CudaDeviceScope.hpp"
 #include "DinoWeightsAccess.hpp"
-#include "Fp8Block.cuh"
-#include "HalfEncoder.cuh"
 #include "PatchBank.hpp"
 #include "PatchBuffers.hpp"
 #include "PatchEngineBuilder.hpp"
 #include "PatchIndex.hpp"
+#include "BuildCache.hpp"
 #include "StageFrame.hpp"
+#include "TensorRTLogScope.hpp"
+
+#include "Crop.cuh"
+#include "Fp8Block.cuh"
+#include "HalfEncoder.cuh"
 #include "Vectors.cuh"
 
 #include <NvInfer.h>
@@ -16,7 +20,6 @@
 #include <inferrt/features/RoiPatchLibrary.hpp>
 #include <inferrt/model/ModelFactory.hpp>
 #include <inferrt/util/FileManifest.hpp>
-#include <inferrt/util/String.hpp>
 
 #include <algorithm>
 #include <array>
@@ -25,8 +28,10 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <locale>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
@@ -39,27 +44,7 @@ using namespace nvinfer1;
 using namespace patch;
 namespace fs = std::filesystem;
 
-constexpr const char *kCacheVersion = "roi-patch-v2";
-
-class TrtLogger final : public ILogger
-{
-public:
-    std::string error;
-
-    void log(Severity s, const char *msg) noexcept override
-    {
-        if (s <= Severity::kERROR)
-        {
-            try
-            {
-                error = msg ? msg : "";
-            }
-            catch (...)
-            {
-            }
-        }
-    }
-};
+constexpr const char *kCacheVersion = "roi-patch-v3";
 
 struct StreamSyncGuard
 {
@@ -89,33 +74,6 @@ std::vector<char> readBinaryFile(const fs::path &path)
     return buf;
 }
 
-void writeBinaryFileAtomic(const fs::path &path, const std::vector<char> &bytes)
-{
-    if (!path.parent_path().empty())
-        fs::create_directories(path.parent_path());
-    const auto tmp = path.parent_path() / (path.filename().string() + ".tmp");
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out)
-            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to create file: %s", tmp.string().c_str());
-        out.write(bytes.data(), std::streamsize(bytes.size()));
-        if (!out)
-        {
-            std::error_code ec;
-            fs::remove(tmp, ec);
-            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed writing file: %s", path.string().c_str());
-        }
-    }
-    std::error_code ec;
-    fs::rename(tmp, path, ec);
-    if (ec)
-    {
-        fs::remove(tmp, ec);
-        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed finalizing file %s: %s", path.string().c_str(),
-                        ec.message().c_str());
-    }
-}
-
 void validateImageMat(const cv::Mat &im)
 {
     const int ch = im.channels();
@@ -135,6 +93,7 @@ float resolveShapeWeight(const RoiPatchConfig &cfg)
 std::string serializePeaksHex(const std::vector<float> &peaks)
 {
     std::ostringstream oss;
+    oss.imbue(std::locale::classic());
     oss << std::hex << std::setfill('0');
     for (float v : peaks)
     {
@@ -145,34 +104,10 @@ std::string serializePeaksHex(const std::vector<float> &peaks)
     return oss.str();
 }
 
-bool parsePeaksHex(const std::string &hex, std::vector<float> &peaks)
+uint64_t computeWeightsIdentity(const std::string &checksum, const RoiPatchConfig &cfg)
 {
-    if (hex.size() != 48u * 8u)
-        return false;
-    peaks.resize(48);
-    for (size_t i = 0; i < 48; ++i)
-    {
-        uint32_t bits = 0;
-        try
-        {
-            bits = static_cast<uint32_t>(std::stoul(hex.substr(i * 8, 8), nullptr, 16));
-        }
-        catch (...)
-        {
-            return false;
-        }
-        std::memcpy(&peaks[i], &bits, sizeof(float));
-        if (!std::isfinite(peaks[i]))
-            return false;
-    }
-    return true;
-}
-
-uint64_t computeWeightsIdentity(const fs::path &weights_file, const RoiPatchConfig &cfg)
-{
-    const auto bytes = readBinaryFile(weights_file);
-    uint64_t   h     = fingerprint(std::span<const char>(bytes.data(), bytes.size()));
-    auto       mix   = [&](const std::string &s)
+    uint64_t h   = std::stoull(checksum);
+    auto     mix = [&](const std::string &s)
     {
         h = fingerprint(std::span<const char>(s.data(), s.size()), h);
     };
@@ -187,33 +122,25 @@ uint64_t computeWeightsIdentity(const fs::path &weights_file, const RoiPatchConf
     return h;
 }
 
-fs::path cachedEnginePath(const fs::path &weights_file, const RoiPatchConfig &cfg)
+util::ManifestEntries buildEngineManifest(const std::string &checksum, const RoiPatchConfig &cfg, int device,
+                                          const std::vector<float> &peaks)
 {
-    const fs::path dir = cfg.cache_dir.empty() ? weights_file.parent_path() : cfg.cache_dir;
-    std::string    prec = model::modelPrecisionName(cfg.precision);
-    for (char &ch : prec) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    const std::string name = ".roi_patch_" + util::sanitizeFileStem(cfg.model_name) + "_" + prec + "_s"
-                           + std::to_string(cfg.input_size) + "_b" + std::to_string(cfg.max_batch) + ".engine";
-    return dir / name;
-}
-
-util::ManifestEntries buildEngineManifest(const fs::path &weights_file, const RoiPatchConfig &cfg,
-                                          const std::string &peaks_hex = "")
-{
-    const auto            stamp = util::readFileStamp(weights_file);
-    util::ManifestEntries entries{
-        {"cache_version", kCacheVersion},
-        {"weights_file", weights_file.filename().string()},
-        {"weights_size", std::to_string(stamp.size)},
-        {"weights_mtime_ns", std::to_string(stamp.modified.time_since_epoch().count())},
-        {"model_name", cfg.model_name},
-        {"precision", model::modelPrecisionName(cfg.precision)},
-        {"input_size", std::to_string(cfg.input_size)},
-        {"max_batch", std::to_string(cfg.max_batch)},
+    cudaDeviceProp gpu{};
+    checkGpu(cudaGetDeviceProperties(&gpu, device));
+    return {
+        {     "cache_version",                                               kCacheVersion},
+        {  "weights_checksum",                                                    checksum},
+        {        "model_name",                                              cfg.model_name},
+        {            "method",                              roiPatchMethodName(cfg.method)},
+        {         "precision",                    model::modelPrecisionName(cfg.precision)},
+        {        "input_size",                              std::to_string(cfg.input_size)},
+        {         "max_batch",                               std::to_string(cfg.max_batch)},
+        {          "tensorrt",                        std::to_string(getInferLibVersion())},
+        {               "gpu",                                                    gpu.name},
+        {"compute_capability", std::to_string(gpu.major) + "." + std::to_string(gpu.minor)},
+        {        "fp8_plugin",                                    peaks.empty() ? "" : "1"},
+        { "calibration_peaks",                                    serializePeaksHex(peaks)},
     };
-    if (!peaks_hex.empty())
-        entries.emplace_back("calibration_peaks", peaks_hex);
-    return entries;
 }
 
 struct FrozenBatch
@@ -267,7 +194,53 @@ struct Fp8LocalEncoder
     }
 };
 
+struct PatchRepresentation
+{
+    int                device, dimension;
+    uint64_t           identity;
+    RoiPatchMethod     method;
+    bool               fp8, area;
+    std::vector<float> peaks;
+    bool               operator==(const PatchRepresentation &) const = default;
+};
+
 } // namespace
+
+struct RoiPatchLibrary::Query::Data
+{
+    PatchRepresentation representation;
+    size_t              count;
+    PatchDeviceBuffer   storage;
+    Vectors             vectors;
+
+    Data(PatchRepresentation spec, size_t rows, int stride)
+        : representation(std::move(spec))
+        , count(rows)
+    {
+        if (rows == 0)
+            return;
+        if (rows > INT_MAX)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Too many patch queries");
+        const auto cells = checkedSizeMul(rows, 16u, "Query cells");
+        const auto cls   = checkedSizeProduct({rows, size_t(stride), representation.fp8 ? 1u : 2u}, "Query classes");
+        const auto bytes = checkedSizeMul(cls, 17u, "Query descriptors");
+        const auto aux   = checkedSizeMul(cells, representation.area ? 2u : 1u, "Query masks");
+        auto      *base  = storage.as<uint8_t>(checkedSizeAdd(bytes, aux, "Query storage"));
+        vectors          = {base,
+                            base + cls,
+                            base + bytes,
+                            stride,
+                            16,
+                            representation.fp8,
+                   representation.area ? base + bytes + cells : nullptr};
+    }
+
+    ~Data()
+    {
+        model::internal::CudaDeviceScope scope(representation.device, model::internal::CudaDeviceScope::Cleanup{});
+        storage.reset();
+    }
+};
 
 struct RoiPatchLibrary::Impl
 {
@@ -276,11 +249,11 @@ struct RoiPatchLibrary::Impl
     int            device{0};
     bool           from_weights{false};
     fs::path       source_path;
+    std::string    weights_checksum;
     uint64_t       engine_fp{0};
 
-    PatchStream stream;
-    PatchBank   bank;
-    TrtLogger   trt_log;
+    PatchStream                stream;
+    std::unique_ptr<PatchBank> bank = std::make_unique<PatchBank>();
 
     // Model specs
     int  d{0};
@@ -291,20 +264,18 @@ struct RoiPatchLibrary::Impl
     int  max_batch{1};
     bool dynamic{false};
     bool packed{false};
-    bool fp8_ready{false};
 
     // Loaded weights & FP8 calibration state
-    bool                               has_dino_weights{false};
-    irt::model::internal::DinoV3Weights dino_weights;
-    std::vector<float>                 calibration_peaks;
+    std::shared_ptr<const model::internal::DinoV3Weights> dino_weights;
+    std::vector<float>                                    calibration_peaks;
 
     // TensorRT runtime (Stretch / Letterbox)
-    std::unique_ptr<IRuntime>          runtime;
-    std::unique_ptr<ICudaEngine>       engine;
-    std::unique_ptr<IExecutionContext> first_context;
-    std::string                        input_name, cls_name, patch_name;
-    int                                full_batch_profile{-1};
-    PatchDeviceBuffer                  activation;
+    std::unique_ptr<IRuntime>                   runtime;
+    std::unique_ptr<ICudaEngine>                engine;
+    std::unique_ptr<IExecutionContext>          first_context;
+    std::string                                 input_name, cls_name, patch_name;
+    int                                         full_batch_profile{-1};
+    PatchDeviceBuffer                           activation;
     std::map<std::string, PatchDeviceBuffer> bindings, float_casts;
     std::map<int, std::unique_ptr<FrozenBatch>> frozen;
 
@@ -332,6 +303,46 @@ struct RoiPatchLibrary::Impl
         runtime.reset();
         half_encoder.reset();
         fp8_local.reset();
+    }
+
+    PatchRepresentation representation() const
+    {
+        return {device, d, engine_fp, config.method, bank->fp8(), bank->hasArea(), calibration_peaks};
+    }
+
+    template<class Batches>
+    std::vector<std::vector<RoiPatchHit>> rank(size_t count, int top_k, Batches batches)
+    {
+        const int rows = int(bank->size());
+        if (rows <= 0 || top_k <= 0 || top_k > 50)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Empty gallery or invalid top_k");
+        const int    take  = std::min(rows, top_k);
+        const size_t total = checkedSizeMul(count, size_t(take), "Search hits");
+        host_hits.resize(total);
+
+        std::vector<std::vector<RoiPatchHit>> result(count);
+        if (!count)
+            return result;
+
+        StreamSyncGuard guard{stream.s};
+        batches([&](Vectors query, size_t start, int n, cudaStream_t s)
+                { bank->searchBatch(query, n, top_k, shape_weight, host_hits.data() + start * size_t(take), s); });
+
+        checkGpu(cudaStreamSynchronize(stream.s));
+        guard.done           = true;
+        const auto &bank_ids = bank->ids();
+        for (size_t i = 0; i < result.size(); ++i)
+        {
+            result[i].reserve(size_t(take));
+            for (int j = 0; j < take; ++j)
+            {
+                const Hit hit = host_hits[i * size_t(take) + size_t(j)];
+                if (hit.id < 0)
+                    break;
+                result[i].push_back({bank_ids.at(size_t(hit.id)), hit.score});
+            }
+        }
+        return result;
     }
 
     void validateConfig(const fs::path &model_file, const RoiPatchConfig &cfg, int dev)
@@ -363,6 +374,8 @@ struct RoiPatchLibrary::Impl
         from_weights = model::isModelWeightsFile(model_file);
         if (!from_weights)
         {
+            if (cfg.precision == model::ModelPrecision::FP8)
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "FP8 gallery storage requires calibration from weights");
             if (cfg.method == RoiPatchMethod::Crop)
                 throw Exception(Status::ERROR_INVALID_ARGUMENT,
                                 "RoiPatchMethod::Crop requires weights file (.wts/.safetensors/.pt/.pth)");
@@ -456,7 +469,8 @@ struct RoiPatchLibrary::Impl
         patch_name.clear();
         full_batch_profile = -1;
 
-        runtime.reset(createInferRuntime(trt_log));
+        model::internal::TensorRTLogScope trt_log;
+        runtime.reset(createInferRuntime(trt_log.logger()));
         if (!runtime)
             throw Exception(Status::ERROR_DEVICE, "Failed to create TensorRT runtime");
         if (fp8FusedSupported())
@@ -465,7 +479,7 @@ struct RoiPatchLibrary::Impl
         engine.reset(runtime->deserializeCudaEngine(blob.data(), blob.size()));
         if (!engine)
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to deserialize TensorRT engine: %s",
-                            trt_log.error.c_str());
+                            trt_log.error());
 
         const size_t act_bytes = engine->getDeviceMemorySizeV2();
         activation.need(act_bytes);
@@ -569,10 +583,32 @@ struct RoiPatchLibrary::Impl
         first_context = std::move(probe);
     }
 
+    template<class Build>
+    uint64_t squareEngine(const std::vector<float> &peaks, Build build)
+    {
+        const auto expected = buildEngineManifest(weights_checksum, config, device, peaks);
+        irt::internal::BuildCache cache;
+        cache.open(irt::internal::IndexFormat::Engine, cache.key(expected), config.cache_dir);
+        auto bytes = cache.read<std::vector<char>>(expected);
+        const bool miss = bytes.empty();
+        if (miss)
+        {
+            bytes = build();
+            if (!dino_weights && util::fileChecksum(source_path) != weights_checksum)
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Patch weights changed during build");
+        }
+        deserializeSquareEngine(bytes);
+        if (miss)
+            cache.store({bytes.data(), bytes.size()}, expected);
+        else
+            cache.used();
+        return fingerprint(bytes);
+    }
+
     void loadOrBuild(const fs::path &model_file, const RoiPatchConfig &cfg, int dev)
     {
-        config = cfg;
-        device = dev;
+        config      = cfg;
+        device      = dev;
         source_path = model_file;
         checkGpu(cudaSetDevice(device));
         validateConfig(model_file, cfg, dev);
@@ -582,105 +618,82 @@ struct RoiPatchLibrary::Impl
             const auto blob = readBinaryFile(model_file);
             deserializeSquareEngine(blob);
             engine_fp = fingerprint(std::span<const char>(blob.data(), blob.size()));
-            fp8_ready = true;
-            bank.configure(device, d, config.precision == model::ModelPrecision::FP8, shape_weight > 0.0f);
+            bank->configure(device, d, false, shape_weight > 0.0f);
             return;
         }
 
+        weights_checksum = util::fileChecksum(model_file);
         if (config.precision == model::ModelPrecision::FP8 || config.method == RoiPatchMethod::Crop
             || (model::internal::isDinoV3PatchBackbone(config.model_name)
                 && config.precision == model::ModelPrecision::FP16))
         {
-            dino_weights     = model::internal::loadDinoV3Weights(model_file, config.model_name);
-            has_dino_weights = true;
-            d                = dino_weights.embed_dim;
+            dino_weights = std::make_shared<model::internal::DinoV3Weights>(
+                model::internal::loadDinoV3Weights(model_file, config.model_name));
+            if (util::fileChecksum(model_file) != weights_checksum)
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Patch weights changed during load");
+            d = dino_weights->embed_dim;
         }
 
         if (config.precision == model::ModelPrecision::FP8)
         {
-            engine_fp = computeWeightsIdentity(model_file, config);
-            bank.configure(device, d, true, shape_weight > 0.0f);
-            if (config.method == RoiPatchMethod::Crop)
-            {
-                w         = 1;
-                h         = 1;
-                max_batch = config.max_batch;
-                fp8_ready = false;
-                return;
-            }
-            const auto eng_path = cachedEnginePath(model_file, config);
-            const auto man_path = util::manifestPathForDataFile(eng_path);
-            if (fs::is_regular_file(eng_path) && fs::is_regular_file(man_path))
-            {
-                const auto manifest = util::loadJsonManifest(man_path);
-                if (util::manifestMatches(manifest, buildEngineManifest(model_file, config)))
-                {
-                    auto it = manifest.find("calibration_peaks");
-                    std::vector<float> cached_peaks;
-                    if (it != manifest.end() && parsePeaksHex(it->second, cached_peaks))
-                    {
-                        const auto blob = readBinaryFile(eng_path);
-                        deserializeSquareEngine(blob);
-                        calibration_peaks = std::move(cached_peaks);
-                        fp8_ready         = true;
-                        return;
-                    }
-                }
-            }
-            w         = config.input_size;
-            h         = config.input_size;
-            max_batch = config.max_batch;
-            fp8_ready = false;
+            engine_fp = computeWeightsIdentity(weights_checksum, config);
+            prepareFp8();
             return;
         }
 
         if (config.method == RoiPatchMethod::Crop)
         {
-            w            = 1;
-            h            = 1;
-            max_batch    = config.max_batch;
-            packed       = false;
-            engine_fp    = computeWeightsIdentity(model_file, config);
-            half_encoder.reset(createHalfEncoder(d, stream.s, packHalfEncoderWeights(dino_weights, 0)));
-            fp8_ready    = true;
-            bank.configure(device, d, false, shape_weight > 0.0f);
+            w         = 1;
+            h         = 1;
+            max_batch = config.max_batch;
+            packed    = false;
+            engine_fp = computeWeightsIdentity(weights_checksum, config);
+            half_encoder.reset(createHalfEncoder(d, stream.s, packHalfEncoderWeights(*dino_weights, 0)));
+            bank->configure(device, d, false, shape_weight > 0.0f);
             return;
         }
 
         // Stretch / Letterbox with FP16 or FP32
-        const auto        eng_path = cachedEnginePath(model_file, config);
-        const auto        man_path = util::manifestPathForDataFile(eng_path);
-        const auto        expected = buildEngineManifest(model_file, config);
-        std::vector<char> blob;
-        bool              hit = false;
-        if (fs::is_regular_file(eng_path) && fs::is_regular_file(man_path))
-        {
-            const auto manifest = util::loadJsonManifest(man_path);
-            if (util::manifestMatches(manifest, expected))
-            {
-                blob = readBinaryFile(eng_path);
-                hit  = true;
-            }
-        }
-        if (!hit)
-        {
-            blob = has_dino_weights
-                     ? buildFp16PackedEngine(dino_weights, config.input_size, config.max_batch, device)
-                     : buildStandardEngine(model_file, config, device);
-            writeBinaryFileAtomic(eng_path, blob);
-            util::writeJsonManifest(man_path, expected);
-        }
-        deserializeSquareEngine(blob);
-        engine_fp = fingerprint(std::span<const char>(blob.data(), blob.size()));
-        fp8_ready = true;
-        bank.configure(device, d, false, shape_weight > 0.0f);
+        engine_fp = squareEngine({},
+                                 [&]
+                                 {
+                                     return dino_weights ? buildFp16PackedEngine(*dino_weights, config.input_size,
+                                                                                 config.max_batch, device)
+                                                         : buildStandardEngine(model_file, config, device);
+                                 });
+        bank->configure(device, d, false, shape_weight > 0.0f);
+    }
+
+    void prepareFp8()
+    {
+        bank->configure(device, d, true, shape_weight > 0.0f);
+        w = h     = config.method == RoiPatchMethod::Crop ? 1 : config.input_size;
+        max_batch = config.max_batch;
+    }
+
+    // Replacing calibration also replaces the execution context, captured graphs and their storage.
+    std::unique_ptr<Impl> newFp8Session() const
+    {
+        auto next              = std::make_unique<Impl>();
+        next->device           = device;
+        next->config           = config;
+        next->shape_weight     = shape_weight;
+        next->from_weights     = true;
+        next->source_path      = source_path;
+        next->weights_checksum = weights_checksum;
+        next->engine_fp        = engine_fp;
+        next->d                = d;
+        next->dino_weights     = dino_weights;
+        next->prepareFp8();
+        return next;
     }
 
     void materializeFp8FromPeaks(const std::vector<float> &peaks)
     {
-        if (peaks.size() != 48)
-            throw Exception(Status::ERROR_INVALID_ARGUMENT, "FP8 calibration requires 48 peak floats");
-        if (!has_dino_weights)
+        if (peaks.size() != 48
+            || !std::all_of(peaks.begin(), peaks.end(), [](float v) { return std::isfinite(v) && v >= 0.f; }))
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "FP8 calibration requires 48 finite nonnegative peaks");
+        if (!dino_weights)
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "Loaded DINOv3 weights required to materialize FP8 engine");
 
         Fp8CalibrationData cal{};
@@ -689,44 +702,20 @@ struct RoiPatchLibrary::Impl
         if (config.method == RoiPatchMethod::Crop)
         {
             auto enc = std::make_unique<Fp8LocalEncoder>();
-            enc->load(packFp8LocalWeights(dino_weights, cal), stream.s);
+            enc->load(packFp8LocalWeights(*dino_weights, cal), stream.s);
             fp8_local         = std::move(enc);
             calibration_peaks = peaks;
-            fp8_ready         = true;
             return;
         }
 
-        const auto        eng_path  = cachedEnginePath(source_path, config);
-        const auto        man_path  = util::manifestPathForDataFile(eng_path);
-        const std::string peaks_hex = serializePeaksHex(peaks);
-        const auto        expected  = buildEngineManifest(source_path, config, peaks_hex);
-        std::vector<char> blob;
-        bool              hit = false;
-        if (fs::is_regular_file(eng_path) && fs::is_regular_file(man_path))
-        {
-            const auto manifest = util::loadJsonManifest(man_path);
-            if (util::manifestMatches(manifest, expected))
-            {
-                blob = readBinaryFile(eng_path);
-                hit  = true;
-            }
-        }
-        if (!hit)
-        {
-            blob = buildFp8FusedEngine(dino_weights, cal, config.input_size, config.max_batch, device);
-            writeBinaryFileAtomic(eng_path, blob);
-            util::writeJsonManifest(man_path, expected);
-        }
-        deserializeSquareEngine(blob);
+        squareEngine(peaks, [&]
+                     { return buildFp8FusedEngine(*dino_weights, cal, config.input_size, config.max_batch, device); });
         calibration_peaks = peaks;
-        fp8_ready         = true;
     }
 
     void calibrate(const std::vector<RoiPatchCalibrationFrame> &frames)
     {
-        if (config.precision != model::ModelPrecision::FP8 || fp8_ready)
-            return;
-        if (!has_dino_weights)
+        if (!dino_weights)
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "FP8 calibration requires weights file initialization");
 
         struct CalEntry
@@ -780,7 +769,7 @@ struct RoiPatchLibrary::Impl
         checkGpu(cudaSetDevice(device));
         const int fixed_grid = (config.method == RoiPatchMethod::Crop) ? 0 : (config.input_size / 16);
         std::unique_ptr<HalfEncoder, decltype(&destroyHalfEncoder)> probe_enc(
-            createHalfEncoder(d, stream.s, packHalfEncoderWeights(dino_weights, fixed_grid)), destroyHalfEncoder);
+            createHalfEncoder(d, stream.s, packHalfEncoderWeights(*dino_weights, fixed_grid)), destroyHalfEncoder);
 
         PatchDeviceBuffer peaks_dev;
         auto             *d_peaks = peaks_dev.as<float>(48);
@@ -932,6 +921,7 @@ struct RoiPatchLibrary::Impl
             return;
         }
 
+        model::internal::TensorRTLogScope trt_log;
         auto next = std::make_unique<FrozenBatch>();
         next->ctx = std::move(first_context);
         if (!next->ctx)
@@ -959,7 +949,7 @@ struct RoiPatchLibrary::Impl
                 throw Exception(Status::ERROR_DEVICE, "Failed to bind TensorRT I/O address");
         }
         if (!cx.enqueueV3(stream.s))
-            throw Exception(Status::ERROR_DEVICE, "TensorRT enqueueV3 failed: %s", trt_log.error.c_str());
+            throw Exception(Status::ERROR_DEVICE, "TensorRT enqueueV3 failed: %s", trt_log.error());
 
         const cudaError_t begin = cudaStreamBeginCapture(stream.s, cudaStreamCaptureModeThreadLocal);
         cudaGraph_t       graph = nullptr;
@@ -979,7 +969,7 @@ struct RoiPatchLibrary::Impl
         {
             cudaStreamSynchronize(stream.s);
             if (!ok)
-                throw Exception(Status::ERROR_DEVICE, "TensorRT CUDA Graph capture failed: %s", trt_log.error.c_str());
+                throw Exception(Status::ERROR_DEVICE, "TensorRT CUDA Graph capture failed: %s", trt_log.error());
             checkGpu(end);
             checkGpu(inst);
         }
@@ -991,7 +981,7 @@ struct RoiPatchLibrary::Impl
     {
         const bool is_fp8    = (config.precision == model::ModelPrecision::FP8);
         const bool has_area  = shape_weight > 0.0f;
-        const int  stride    = bank.stride();
+        const int  stride    = bank->stride();
         const size_t elem    = is_fp8 ? 1u : 2u;
 
         std::vector<Meta>    ms;
@@ -1203,7 +1193,7 @@ struct RoiPatchLibrary::Impl
     {
         const bool is_fp8   = (config.precision == model::ModelPrecision::FP8);
         const bool has_area = shape_weight > 0.0f;
-        const int  stride   = bank.stride();
+        const int  stride   = bank->stride();
 
         std::vector<Meta>    ms;
         std::vector<uint8_t> masks;
@@ -1312,7 +1302,7 @@ struct RoiPatchLibrary::Impl
     void extractBatches(const cv::Mat &im, const std::vector<RoiFeatureItem> &items, ConsumeFn &&consume)
     {
         validateImageMat(im);
-        if (config.precision == model::ModelPrecision::FP8 && !fp8_ready)
+        if (bank->fp8() && calibration_peaks.empty())
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "FP8 model is not calibrated yet");
         checkGpu(cudaSetDevice(device));
         if (config.method == RoiPatchMethod::Crop)
@@ -1322,115 +1312,151 @@ struct RoiPatchLibrary::Impl
     }
 };
 
+struct RoiPatchLibrary::State
+{
+    std::mutex            mutex;
+    std::unique_ptr<Impl> active = std::make_unique<Impl>();
+
+    ~State()
+    {
+        model::internal::CudaDeviceScope scope(active->device, model::internal::CudaDeviceScope::Cleanup{});
+        active.reset();
+    }
+};
+
 RoiPatchLibrary::RoiPatchLibrary(const fs::path &model_file, int device)
     : RoiPatchLibrary(model_file, RoiPatchConfig{}, device)
 {
 }
 
 RoiPatchLibrary::RoiPatchLibrary(const fs::path &weights_file, RoiPatchConfig config, int device)
-    : impl_(std::make_unique<Impl>())
 {
-    impl_->loadOrBuild(weights_file, config, device);
+    model::internal::CudaDeviceScope scope(device);
+    state_ = std::make_unique<State>();
+    state_->active->loadOrBuild(weights_file, config, device);
 }
 
 RoiPatchLibrary::~RoiPatchLibrary() = default;
 
 void RoiPatchLibrary::calibrate(const std::vector<RoiPatchCalibrationFrame> &frames)
 {
-    impl_->calibrate(frames);
+    std::lock_guard                  lock(state_->mutex);
+    auto                            &p = *state_->active;
+    model::internal::CudaDeviceScope scope(p.device);
+    if (!p.bank->fp8())
+        return;
+    if (p.bank->size() != 0)
+        throw Exception(Status::INVALID_OPERATION, "Cannot recalibrate an existing gallery");
+    auto next = p.newFp8Session();
+    next->calibrate(frames);
+    state_->active.swap(next);
 }
 
 void RoiPatchLibrary::append(const cv::Mat &image, const std::vector<RoiFeatureItem> &items)
 {
-    auto &p = *impl_;
+    std::lock_guard                  lock(state_->mutex);
+    auto                            &p = *state_->active;
+    model::internal::CudaDeviceScope scope(p.device);
     validateImageMat(image);
     std::set<int64_t> incoming;
-    p.bank.validateAppendIds(items, incoming);
+    p.bank->validateAppendIds(items, incoming);
     if (items.empty())
         return;
 
-    if (p.config.precision == model::ModelPrecision::FP8 && !p.fp8_ready)
-        p.calibrate({{image, items}});
+    if (p.bank->fp8() && p.calibration_peaks.empty())
+        p.calibrate({
+            {image, items}
+        });
 
-    p.bank.reserveForAppend(items.size(), p.stream.s);
+    p.bank->reserveForAppend(items.size(), p.stream.s);
     p.extractBatches(image, items,
-                     [&](Vectors src, size_t start, int n, cudaStream_t s)
-                     { p.bank.appendSlice(src, start, n, s); });
-    p.bank.commitAppendIds(items, incoming, p.stream.s);
+                     [&](Vectors src, size_t start, int n, cudaStream_t s) { p.bank->appendSlice(src, start, n, s); });
+    p.bank->commitAppendIds(items, incoming, p.stream.s);
+}
+
+RoiPatchLibrary::Query RoiPatchLibrary::encode(const cv::Mat &image, const std::vector<RoiFeatureItem> &items)
+{
+    std::lock_guard                  lock(state_->mutex);
+    auto                            &p = *state_->active;
+    model::internal::CudaDeviceScope scope(p.device);
+    auto data = std::make_shared<Query::Data>(p.representation(), items.size(), p.bank->stride());
+    p.extractBatches(image, items, [&](Vectors src, size_t start, int n, cudaStream_t s)
+                     { copyRows(data->vectors.at(int(start)), src, n, s); });
+    return Query(std::move(data));
+}
+
+std::vector<std::vector<RoiPatchHit>> RoiPatchLibrary::search(const Query &query, int top_k)
+{
+    std::lock_guard                  lock(state_->mutex);
+    auto                            &p = *state_->active;
+    model::internal::CudaDeviceScope scope(p.device);
+    const auto                      &data = query.data_;
+    if (!data || data->representation != p.representation())
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Incompatible patch query representation");
+    return p.rank(data->count, top_k,
+                  [&](auto consume)
+                  {
+                      const size_t batch = std::min(p.max_batch, 50);
+                      for (size_t i = 0; i < data->count; i += batch)
+                          consume(data->vectors.at(int(i)), i, int(std::min(data->count - i, batch)), p.stream.s);
+                  });
 }
 
 std::vector<std::vector<RoiPatchHit>> RoiPatchLibrary::search(const cv::Mat                     &image,
                                                               const std::vector<RoiFeatureItem> &queries, int top_k)
 {
-    auto     &p    = *impl_;
-    const int rows = int(p.bank.size());
-    if (rows <= 0 || top_k <= 0 || top_k > 50)
-        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Empty gallery or invalid top_k");
-    const int take  = std::min(rows, top_k);
-    const size_t total = checkedSizeMul(queries.size(), size_t(take), "Search hits");
-    p.host_hits.resize(total);
-
-    std::vector<std::vector<RoiPatchHit>> result(queries.size());
-    if (queries.empty())
-        return result;
-
-    // Validate all query IDs / image before allocating, then execute.
-    p.extractBatches(image, queries,
-                     [&](Vectors query, size_t start, int n, cudaStream_t s)
-                     {
-                         p.bank.searchBatch(query, n, top_k, p.shape_weight, p.host_hits.data() + start * size_t(take),
-                                            s);
-                     });
-
-    const auto &bank_ids = p.bank.ids();
-    for (size_t i = 0; i < result.size(); ++i)
-    {
-        result[i].reserve(size_t(take));
-        for (int j = 0; j < take; ++j)
-        {
-            const Hit h = p.host_hits[i * size_t(take) + size_t(j)];
-            result[i].push_back({bank_ids.at(size_t(h.id)), h.score});
-        }
-    }
-    return result;
+    std::lock_guard                  lock(state_->mutex);
+    auto                            &p = *state_->active;
+    model::internal::CudaDeviceScope scope(p.device);
+    return p.rank(queries.size(), top_k, [&](auto consume) { p.extractBatches(image, queries, consume); });
 }
 
 ops::HDBSCANResult RoiPatchLibrary::cluster(const ops::HDBSCANConfig &config)
 {
-    auto &p = *impl_;
-    return p.bank.cluster(config, p.shape_weight, p.stream.s);
+    std::lock_guard                  lock(state_->mutex);
+    auto                            &p = *state_->active;
+    model::internal::CudaDeviceScope scope(p.device);
+    return p.bank->cluster(config, p.shape_weight, p.stream.s);
 }
 
 void RoiPatchLibrary::saveIndex(const fs::path &path) const
 {
-    auto      &p = *impl_;
-    PatchIndex idx;
-    p.bank.exportIndex(idx, p.engine_fp, static_cast<uint32_t>(p.config.method), p.shape_weight, p.calibration_peaks,
-                       p.stream.s);
+    std::lock_guard                  lock(state_->mutex);
+    auto                            &p = *state_->active;
+    model::internal::CudaDeviceScope scope(p.device);
+    PatchIndex                       idx;
+    p.bank->exportIndex(idx, p.engine_fp, static_cast<uint32_t>(p.config.method), p.shape_weight, p.calibration_peaks,
+                        p.stream.s);
     idx.save(path);
 }
 
 void RoiPatchLibrary::loadIndex(const fs::path &path)
 {
-    auto      &p = *impl_;
-    PatchIndex idx;
-    idx.engine       = p.engine_fp;
-    idx.stride       = uint64_t(p.bank.stride());
-    idx.method       = static_cast<uint32_t>(p.config.method);
-    idx.flags        = (p.config.precision == model::ModelPrecision::FP8 ? PatchIndex::kFlagFp8 : 0u)
-                     | (p.shape_weight > 0.0f ? PatchIndex::kFlagHasArea : 0u);
+    std::lock_guard                  lock(state_->mutex);
+    auto                            &p = *state_->active;
+    model::internal::CudaDeviceScope scope(p.device);
+    PatchIndex                       idx;
+    idx.engine = p.engine_fp;
+    idx.stride = uint64_t(p.bank->stride());
+    idx.method = static_cast<uint32_t>(p.config.method);
+    idx.flags  = (p.config.precision == model::ModelPrecision::FP8 ? PatchIndex::kFlagFp8 : 0u)
+              | (p.shape_weight > 0.0f ? PatchIndex::kFlagHasArea : 0u);
     idx.shape_weight = p.shape_weight;
     idx.read(path);
 
-    if (p.config.precision == model::ModelPrecision::FP8)
+    if (p.bank->fp8() && p.calibration_peaks != idx.calibration_peaks)
     {
-        if (idx.calibration_peaks.size() != 48)
-            throw Exception(Status::ERROR_INVALID_ARGUMENT, "FP8 patch index missing calibration peaks");
-        if (!p.fp8_ready || p.calibration_peaks != idx.calibration_peaks)
-            p.materializeFp8FromPeaks(idx.calibration_peaks);
+        auto next = p.newFp8Session();
+        next->bank->importIndex(idx, next->stream.s);
+        next->materializeFp8FromPeaks(idx.calibration_peaks);
+        state_->active.swap(next);
+        return;
     }
 
-    p.bank.importIndex(idx, p.stream.s);
+    auto next = std::make_unique<PatchBank>();
+    next->configure(p.device, p.d, p.bank->fp8(), p.bank->hasArea());
+    next->importIndex(idx, p.stream.s);
+    p.bank.swap(next);
 }
 
 } // namespace irt::features

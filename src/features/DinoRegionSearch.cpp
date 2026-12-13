@@ -43,21 +43,12 @@ DinoSearchResponse DinoRegionSearch::search(const std::filesystem::path &index_r
                                             const DinoRegionSearchConfig &config,
                                             const DinoSearchProgressCallback &progress_callback)
 {
-    return priv::dinoSearchIndex(index_root, request, config, progress_callback);
+    return search(index_root, request, config, progress_callback, {});
 }
 
-DinoSearchResponse DinoRegionSearch::search(const std::filesystem::path &index_root,
-                                            const DinoSearchRequest &request,
-                                            const DinoRegionSearchConfig &config,
-                                            const DinoSearchProgressCallback &progress_callback,
-                                            const DinoOperationControl &control)
+void DinoRegionSearch::releaseRuntime(bool)
 {
-    return priv::dinoSearchIndex(index_root, request, config, progress_callback, control);
-}
-
-void DinoRegionSearch::releaseRuntime(bool release_backbone)
-{
-    priv::dinoReleaseRuntime(release_backbone);
+    // Compatibility for callers of the former process-wide registry.
 }
 
 } // namespace irt::features

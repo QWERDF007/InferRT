@@ -34,6 +34,7 @@ struct Vectors
     }
 };
 
+// A negative id denotes a missing candidate. Sorted results keep these at the end.
 struct Hit
 {
     int   id;

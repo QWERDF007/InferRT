@@ -1,9 +1,12 @@
 #pragma once
 
+#include "ArtifactStaging.hpp"
+
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/Tensor.hpp>
 
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -91,7 +94,7 @@ struct PatchIndex
         const size_t elem     = fp8 ? 1u : 2u;
         if (cls.size() != n * size_t(stride) * elem || patch.size() != cls.size() * 16 || valid.size() != n * 16
             || area.size() != (has_area ? n * 16 : 0)
-            || (!calibration_peaks.empty() && calibration_peaks.size() != 48))
+            || calibration_peaks.size() != (fp8 ? 48u : 0u))
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "Inconsistent PatchIndex buffers in save");
 
         uint32_t shape_bits = 0;
@@ -108,43 +111,25 @@ struct PatchIndex
         };
         hdr[6] = computeChecksum(hdr);
 
-        const auto parent = path.parent_path();
-        if (!parent.empty())
-            std::filesystem::create_directories(parent);
-        const auto tmp = path.parent_path() / (path.filename().string() + ".tmp");
-        auto       writeVec = [](std::ofstream &out, const auto &vec)
+        irt::internal::ArtifactStaging stage(path.parent_path());
+        auto         writeVec = [](std::ofstream &out, const auto &vec)
         {
             if (!vec.empty())
                 out.write(reinterpret_cast<const char *>(vec.data()), std::streamsize(vec.size() * sizeof(vec[0])));
         };
 
-        {
-            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-            if (!out)
-                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to open temporary index file: %s",
-                                tmp.string().c_str());
-            out.write(reinterpret_cast<const char *>(hdr.data()), sizeof(hdr));
-            writeVec(out, ids);
-            writeVec(out, cls);
-            writeVec(out, patch);
-            writeVec(out, valid);
-            writeVec(out, area);
-            writeVec(out, calibration_peaks);
-            if (!out)
+        stage.write(
+            [&](std::ofstream &out)
             {
-                std::error_code ec;
-                std::filesystem::remove(tmp, ec);
-                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed writing patch index: %s", path.string().c_str());
-            }
-        }
-        std::error_code ec;
-        std::filesystem::rename(tmp, path, ec);
-        if (ec)
-        {
-            std::filesystem::remove(tmp, ec);
-            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed finalizing patch index %s: %s",
-                            path.string().c_str(), ec.message().c_str());
-        }
+                out.write(reinterpret_cast<const char *>(hdr.data()), sizeof(hdr));
+                writeVec(out, ids);
+                writeVec(out, cls);
+                writeVec(out, patch);
+                writeVec(out, valid);
+                writeVec(out, area);
+                writeVec(out, calibration_peaks);
+            });
+        stage.publish(stage.data, path);
     }
 
     void read(const std::filesystem::path &path)
@@ -154,8 +139,7 @@ struct PatchIndex
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to open patch index: %s", path.string().c_str());
         const auto file_size = in.tellg();
         if (file_size < std::streamoff(sizeof(std::array<uint64_t, 8>)))
-            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Patch index file is truncated: %s",
-                            path.string().c_str());
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Patch index file is truncated: %s", path.string().c_str());
         in.seekg(0);
 
         std::array<uint64_t, 8> hdr{};
@@ -171,7 +155,8 @@ struct PatchIndex
         std::memcpy(&exp_sh_bits, &shape_weight, sizeof(exp_sh_bits));
 
         if (hdr[0] != kMagic || hdr[1] != engine || hdr[2] != stride || hdr[7] != 0 || file_method != method
-            || file_flags != flags || file_sh_bits != exp_sh_bits || (file_cal_cnt != 0 && file_cal_cnt != 48))
+            || file_flags != flags || file_sh_bits != exp_sh_bits || hdr[3] == 0 || hdr[3] > INT_MAX - 15
+            || file_cal_cnt != ((flags & kFlagFp8) ? 48u : 0u))
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "Patch index metadata does not match active configuration");
 
         const size_t n        = static_cast<size_t>(hdr[3]);

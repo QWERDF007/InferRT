@@ -23,6 +23,16 @@ __host__ __device__ bool insideCanvas(const Meta &m, float x, float y, int w, in
     return x >= m.padX && x < w - m.padX && y >= m.padY && y < h - m.padY;
 }
 
+__host__ __device__ bool axisAligned(const Meta &m)
+{
+    return m.offset < 0 && m.m[1] == 0.0f && m.m[3] == 0.0f;
+}
+
+__host__ __device__ float axisCoordinate(float scale, float offset, int pixel)
+{
+    return fmaf(scale, pixel + 0.5f, offset);
+}
+
 // Coordinates entering this function are pixel centres in the destination edge coordinate system.
 __host__ __device__ bool sample(const Meta &m, const uint8_t *mask, float x, float y, int w, int h, float &sx,
                                 float &sy)
@@ -181,9 +191,10 @@ __host__ __device__ void writePixel(const uint8_t *src, int w, int h, size_t ste
                 bl     = r1[l];
                 br     = r1[hx];
             }
-            float top = tl + fx * (tr - tl);
-            float bot = bl + fx * (br - bl);
-            float pix = top + fy * (bot - top);
+            // Make rounding identical on the host and device before the final FP16 conversion.
+            float top = fmaf(fx, float(tr - tl), float(tl));
+            float bot = fmaf(fx, float(br - bl), float(bl));
+            float pix = fmaf(fy, bot - top, top);
             if constexpr (Kind == 3)
                 code = lut[i * 256 + max(0, min(255, int(nearbyintf(pix))))];
             float iv = i == 0 ? 1.0f / 0.229f : i == 1 ? 1.0f / 0.224f : 1.0f / 0.225f;
@@ -210,13 +221,13 @@ __global__ void tileCrop(const uint8_t *src, int w, int h, int step, int ch, con
     int              t = threadIdx.x, b = blockIdx.z, x = blockIdx.x * 16 + t % 16, y = blockIdx.y * 16 + t / 16;
     const Meta      &m = meta[b];
     __shared__ float ax[16], ay[16];
-    bool             axis = m.offset < 0 && m.m[1] == 0.0f && m.m[3] == 0.0f;
+    const bool       axis = axisAligned(m);
     if (axis)
     {
         if (t < 16)
         {
-            ax[t] = fmaf(m.m[0], blockIdx.x * 16 + t + 0.5f, m.m[2]);
-            ay[t] = fmaf(m.m[4], blockIdx.y * 16 + t + 0.5f, m.m[5]);
+            ax[t] = axisCoordinate(m.m[0], m.m[2], blockIdx.x * 16 + t);
+            ay[t] = axisCoordinate(m.m[4], m.m[5], blockIdx.y * 16 + t);
         }
         __syncthreads();
     }
@@ -525,8 +536,16 @@ void cropHost(const uint8_t *src, int w, int h, size_t step, int ch, const Meta 
             for (int x = 0; x < dw; ++x)
             {
                 float      sx = 0.0f, sy = 0.0f;
-                const bool ok = insideCanvas(metas[b], x + 0.5f, y + 0.5f, dw, dh)
-                             && sample(metas[b], mask, x + 0.5f, y + 0.5f, w, h, sx, sy);
+                const Meta &m = metas[b];
+                bool ok = insideCanvas(m, x + 0.5f, y + 0.5f, dw, dh);
+                if (axisAligned(m))
+                {
+                    sx = axisCoordinate(m.m[0], m.m[2], x);
+                    sy = axisCoordinate(m.m[4], m.m[5], y);
+                    ok = ok && sx >= 0.0f && sy >= 0.0f && sx < w && sy < h;
+                }
+                else
+                    ok = ok && sample(m, mask, x + 0.5f, y + 0.5f, w, h, sx, sy);
                 if (letterbox && weights && ok)
                     weights[(b * grid + y / 16) * grid + x / 16] += 1.0f / 256.0f;
                 if (packed && kind == 2)

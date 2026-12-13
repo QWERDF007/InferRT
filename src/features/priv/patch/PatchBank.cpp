@@ -148,7 +148,7 @@ void PatchBank::reserveCapacity(size_t cap, cudaStream_t stream)
 
 void PatchBank::validateAppendIds(const std::vector<RoiFeatureItem> &items, std::set<int64_t> &incoming) const
 {
-    if (items.size() > static_cast<size_t>(INT_MAX) - ids_.size())
+    if (items.size() > static_cast<size_t>(INT_MAX - 15) - ids_.size())
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "Too many ROI rows");
     incoming.clear();
     for (const auto &item : items)
@@ -164,23 +164,29 @@ void PatchBank::reserveForAppend(size_t extra_rows, cudaStream_t stream)
     const size_t needed = ids_.size() + extra_rows;
     if (needed > capacity_)
     {
-        const size_t grown = std::max(needed, std::min<size_t>(INT_MAX, std::max<size_t>(64, capacity_ * 2)));
-        reserveCapacity(size_t(pad16(int(std::min<size_t>(grown, INT_MAX)))), stream);
+        const size_t grown = std::max(needed, std::min<size_t>(INT_MAX - 15, std::max<size_t>(64, capacity_ * 2)));
+        reserveCapacity(size_t(pad16(int(grown))), stream);
     }
+}
+
+void copyRows(Vectors dst, Vectors src, int count, cudaStream_t stream)
+{
+    const size_t bytes = size_t(count) * src.stride * (src.fp8 ? 1u : 2u);
+    checkGpu(cudaMemcpyAsync(dst.cls, src.cls, bytes, cudaMemcpyDeviceToDevice, stream));
+    checkGpu(cudaMemcpyAsync(dst.patch, src.patch, bytes * size_t(src.cells), cudaMemcpyDeviceToDevice, stream));
+    checkGpu(
+        cudaMemcpyAsync(dst.valid, src.valid, size_t(count) * size_t(src.cells), cudaMemcpyDeviceToDevice, stream));
+    if (dst.area && src.area)
+        checkGpu(
+            cudaMemcpyAsync(dst.area, src.area, size_t(count) * size_t(src.cells), cudaMemcpyDeviceToDevice, stream));
 }
 
 void PatchBank::appendSlice(Vectors src, size_t offset_from_base, int count, cudaStream_t stream)
 {
     if (count <= 0)
         return;
-    const size_t elem  = fp8_ ? 1u : 2u;
-    const size_t bytes = size_t(count) * src.stride * elem;
-    auto         dst   = view().at(int(ids_.size() + offset_from_base));
-    checkGpu(cudaMemcpyAsync(dst.cls, src.cls, bytes, cudaMemcpyDeviceToDevice, stream));
-    checkGpu(cudaMemcpyAsync(dst.patch, src.patch, bytes * size_t(src.cells), cudaMemcpyDeviceToDevice, stream));
-    checkGpu(cudaMemcpyAsync(dst.valid, src.valid, size_t(count) * size_t(src.cells), cudaMemcpyDeviceToDevice, stream));
-    if (has_area_ && dst.area && src.area)
-        checkGpu(cudaMemcpyAsync(dst.area, src.area, size_t(count) * size_t(src.cells), cudaMemcpyDeviceToDevice, stream));
+    auto dst = view().at(int(ids_.size() + offset_from_base));
+    copyRows(dst, src, count, stream);
     if (fp8_)
         fp8InverseNorm(dst, count, norm_.as<float>(capacity_) + ids_.size() + offset_from_base, stream);
 }
@@ -261,7 +267,7 @@ void PatchBank::searchBatch(Vectors query, int n, int top_k, float shape_weight,
         float *dist_dev = scores_.as<float>(size_t(ld) * b);
         void  *ws       = blas_ws_.need(kBlasWorkspaceBytes);
 
-        for (int off = 0; off < rows; off += 4096)
+        for (int off = 0; off < rows; off += std::min(4096, rows - off))
         {
             const int   m    = std::min(4096, rows - off);
             auto        tile = lib.at(off);
@@ -322,7 +328,10 @@ ops::HDBSCANResult PatchBank::cluster(const ops::HDBSCANConfig &config, float sh
                 const size_t lo = std::min(i, j);
                 const size_t hi = std::max(i, j);
                 const size_t at = pairs - (n - lo) * (n - lo - 1) / 2 + hi - lo - 1;
-                distances[at] += 0.5f * (1.0f - std::clamp(host[size_t(b) * n + j].score, -1.0f, 1.0f));
+                const Hit hit = host[size_t(b) * n + j];
+                if (hit.id < 0)
+                    throw Exception(Status::ERROR_INVALID_ARGUMENT, "Non-finite ROI pair score");
+                distances[at] += 0.5f * (1.0f - std::clamp(hit.score, -1.0f, 1.0f));
             }
     }
     return ops::hdbscanPrecomputed(distances, int64_t(n), config);
@@ -357,12 +366,8 @@ void PatchBank::importIndex(const PatchIndex &in, cudaStream_t stream)
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "Duplicate index IDs");
 
     const size_t n = in.ids.size();
-    capacity_      = 0;
-    cls_.reset();
-    patch_.reset();
-    valid_.reset();
-    area_.reset();
-    norm_.reset();
+    if (capacity_ != 0 || !ids_.empty())
+        throw Exception(Status::INVALID_OPERATION, "Import requires an unused patch bank");
 
     if (n > 0)
     {

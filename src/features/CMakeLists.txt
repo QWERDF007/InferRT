@@ -1,3 +1,15 @@
+if(NOT INFERRT_BUILD_TENSORRT)
+    add_plugin_library(features
+        SOURCES FeatureConfig.cpp ImageFeatureEncoder.cpp RoiFeatureEncoder.cpp priv/ImageFeatureExtractor.cpp
+                ImageCluster.cpp RoiCluster.cpp priv/ImageClusterImpl.cpp priv/RoiClusterImpl.cpp
+        PUBLIC_HEADERS FeatureConfig.hpp ImageFeatureEncoder.hpp RoiFeatureEncoder.hpp RoiFeature.h RoiFeature.hpp
+                       ImageCluster.h ImageCluster.hpp RoiCluster.h RoiCluster.hpp
+        PRIVATE_INCS ${CMAKE_CURRENT_SOURCE_DIR}/../internal
+        PRIVATE_LIBS inferrt_vision
+        PUBLIC_LIBS opencv_core opencv_imgcodecs opencv_imgproc inferrt_core inferrt_util inferrt_model inferrt_ops)
+    return()
+endif()
+
 if(MSVC)
     set_source_files_properties(priv/dino/DinoSimilarityAvx2.cpp
         PROPERTIES
@@ -19,6 +31,7 @@ else()
 endif()
 
 set(_INFERRT_FEATURES_PRIVATE_LIBS
+    inferrt_index_internal
     inferrt_vision
     $<BUILD_INTERFACE:inferrt_json_internal>
     inferrt_cvcuda

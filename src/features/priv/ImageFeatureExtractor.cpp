@@ -6,24 +6,27 @@
 
 #include "ImageFeatureExtractor.hpp"
 
-#include <cuda_runtime_api.h>
 #include <inferrt/core/Exception.hpp>
-#include <inferrt/model/Utils.hpp>
+#if INFERRT_BUILD_TENSORRT
+#    include <cuda_runtime_api.h>
+#    include <inferrt/model/IModel.h>
+#    include <inferrt/model/Utils.hpp>
+#endif
 #include <opencv2/core/utility.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
-#include <atomic>
-#include <iostream>
-#include <limits>
+#include <type_traits>
 #include <utility>
 
 namespace fs = std::filesystem;
 
 namespace irt::features::priv {
 
+#if INFERRT_BUILD_TENSORRT
 using irt::model::checkCuda;
+#endif
 
 namespace {
 
@@ -81,6 +84,7 @@ ImageFeatureExtractor::ImageFeatureExtractor(FeatureExtractionConfig config, con
     model_config->setFeatureOnly(true);
     model_config->setRuntime(config_.model_runtime);
     model_config->setPrecision(config_.model_precision);
+#if INFERRT_BUILD_TENSORRT
     if (usesTensorRtModelBackend(config_) && config_.model_batch_size > 1)
     {
         const int batch = static_cast<int>(config_.model_batch_size);
@@ -88,64 +92,70 @@ ImageFeatureExtractor::ImageFeatureExtractor(FeatureExtractionConfig config, con
     }
 
     const std::string runtime_model_name = irt::model::isModelWeightsFile(weights_file) ? config_.model_name : "onnx";
-    model_                               = irt::model::CreateModel(runtime_model_name, std::move(model_config));
-    if (!model_)
+    auto instance = irt::model::CreateModel(runtime_model_name, std::move(model_config));
+    if (!instance)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to create model: %s",
                              runtime_model_name.c_str());
     }
 
-    model_->setLogLevel(irt::model::LogLevel::Info);
-    model_->buildOrLoad(weights_file.string());
-    if (usesTensorRtModelBackend(config_))
-    {
-        irt::model::setCudaDevice(config_.model_runtime.deviceId());
-    }
+    instance->setLogLevel(irt::model::LogLevel::Info);
+    instance->buildOrLoad(weights_file.string());
+#else
+    auto instance = model::CreateBackendRuntime(config_.model_runtime.backend());
+    instance->load(weights_file.string(), *model_config, config_.model_name);
+#endif
+    const auto &runtime = config_.model_runtime;
+    plan_ = std::make_shared<model::internal::ImagePlan>(std::move(instance), runtime.isGpu() ? runtime.deviceId() : -1);
 
-    const auto input_tensor_names = model_->ioTensorNames(irt::TensorIOMode::Input);
-    if (input_tensor_names.empty())
+    const auto input_tensor_names = plan_->model->ioTensorNames(irt::TensorIOMode::Input);
+    if (input_tensor_names.size() != 1)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "ImageFeatureExtractor model must expose at least one input tensor");
+                             "ImageFeatureExtractor model must expose exactly one input tensor");
     }
 
     input_name_            = input_tensor_names.front();
-    const auto input_shape = model_->tensorShape(input_name_);
-    const auto input_type  = model_->tensorDataType(input_tensor_names.front());
+    const auto input_shape = plan_->model->tensorShape(input_name_);
+    const auto input_type  = plan_->model->tensorDataType(input_tensor_names.front());
     if (input_type != irt::TensorDataType::F32)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "ImageFeatureExtractor expects float32 input tensor");
     }
-    input_shape_ = resolveInputShape(toTensorRtDims(input_shape));
+    input_shape_ = resolveInputShape(input_shape);
     resolvePreprocessSpec();
 
-    const auto output_tensor_names = model_->ioTensorNames(irt::TensorIOMode::Output);
-    if (output_tensor_names.empty())
+    const auto output_tensor_names = plan_->model->ioTensorNames(irt::TensorIOMode::Output);
+    if (output_tensor_names.size() != 1)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "ImageFeatureExtractor model must expose at least one output tensor");
+                             "ImageFeatureExtractor model must expose exactly one output tensor");
     }
     output_name_ = output_tensor_names.front();
-    output_dims_ = toTensorRtDims(model_->tensorShape(output_name_));
-    output_type_ = model_->tensorDataType(output_name_);
+    if (output_name_ != config_.feature_name)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Requested feature '%s', got output '%s'",
+                        config_.feature_name.c_str(), output_name_.c_str());
+    output_dims_ = plan_->model->tensorShape(output_name_);
+    output_type_ = plan_->model->tensorDataType(output_name_);
     if (output_type_ != irt::TensorDataType::F32)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "Expected float feature tensor for %s, got unsupported data type", output_name_.c_str());
     }
-    if (output_dims_.nbDims <= 0 || output_dims_.d[0] != input_shape_.d[0])
+    if (output_dims_.rank() <= 0 || output_dims_[0] != input_shape_[0])
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "ImageFeatureExtractor output must preserve model batch dimension");
     }
 
-    max_batch_size_            = static_cast<size_t>(input_shape_.d[0]);
-    input_height_              = irt::checkedSizeToInt(static_cast<size_t>(input_shape_.d[2]),
+    max_batch_size_            = static_cast<size_t>(input_shape_[0]);
+    input_height_              = irt::checkedSizeToInt(static_cast<size_t>(input_shape_[2]),
                                                        "Feature input height");
-    input_width_               = irt::checkedSizeToInt(static_cast<size_t>(input_shape_.d[3]),
+    input_width_               = irt::checkedSizeToInt(static_cast<size_t>(input_shape_[3]),
                                                        "Feature input width");
-    input_elements_per_sample_ = tensorElementCount(input_shape_) / max_batch_size_;
-    feature_dim_               = tensorElementCount(output_dims_) / max_batch_size_;
+    input_elements_per_sample_ = input_shape_.elementCount() / max_batch_size_;
+    feature_dim_               = checkedSizeToInt(output_dims_.elementCount() / max_batch_size_, "Feature dimension");
+#if INFERRT_BUILD_TENSORRT
     if (usesTensorRtModelBackend(config_) || config_.preprocess_backend == PreprocessBackend::CUDA)
     {
         irt::model::setCudaDevice(config_.model_runtime.deviceId());
@@ -159,13 +169,16 @@ ImageFeatureExtractor::ImageFeatureExtractor(FeatureExtractionConfig config, con
                                                   "Feature device output elements"),
                               irt::TensorDataType::F32);
     }
+#endif
 }
 
 ImageFeatureExtractor::~ImageFeatureExtractor()
 {
-    // 先释放模型上下文，再释放 CUDA 缓冲区，避免后端仍持有执行资源。
+    // The preprocessor borrows the direct model stream. Other sessions may outlive this extractor.
+#if INFERRT_BUILD_TENSORRT
     preprocessor_.reset();
-    model_.reset();
+#endif
+    plan_.reset();
 }
 
 int ImageFeatureExtractor::featureDim() const noexcept
@@ -193,15 +206,9 @@ size_t ImageFeatureExtractor::maxBatchSize() const noexcept
     return max_batch_size_;
 }
 
-nvinfer1::Dims ImageFeatureExtractor::featureTensorShape() const noexcept
+const Shape &ImageFeatureExtractor::featureTensorShape() const noexcept
 {
     return output_dims_;
-}
-
-std::vector<float> ImageFeatureExtractor::extract(const fs::path &image_path)
-{
-    const std::vector<fs::path> image_paths{image_path};
-    return extractBatch(image_paths, 0, 1);
 }
 
 std::vector<float> ImageFeatureExtractor::extractBatch(const std::vector<fs::path> &image_paths, size_t begin,
@@ -215,31 +222,41 @@ std::vector<float> ImageFeatureExtractor::extractBatch(const std::vector<fs::pat
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Feature batch range is invalid");
     }
-    if (count > max_batch_size_)
-    {
-        std::vector<float> features;
-        features.reserve(irt::checkedSizeMul(count, feature_dim_, "Feature batch output elements"));
-        for (size_t offset = 0; offset < count; offset += max_batch_size_)
-        {
-            const size_t chunk_count = std::min(max_batch_size_, count - offset);
-            auto         chunk       = extractBatch(image_paths, begin + offset, chunk_count);
-            features.insert(features.end(), chunk.begin(), chunk.end());
-        }
-        return features;
-    }
+    return extractRows(std::span(image_paths).subspan(begin, count), config_.norm);
+}
 
-    auto tensor = extractFeatureTensorBatch(image_paths, begin, count);
-    const auto expected_elements = irt::checkedSizeMul(count, feature_dim_, "Feature output elements");
-    if (tensor.data.size() != expected_elements)
+std::vector<float> ImageFeatureExtractor::extractBatch(std::span<const cv::Mat> images, FeatureNorm norm)
+{
+    const int channels = colorChannels(preprocess_spec_.src_color);
+    for (size_t i = 0; i < images.size(); ++i)
     {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Feature output size does not match flattened batch");
+        const auto &image = images[i];
+        if (image.empty() || image.dims != 2 || image.type() != CV_8UC(channels))
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Image %zu must be a nonempty uint8 image with %d channels",
+                            i, channels);
     }
+    return extractRows(images, norm);
+}
 
-    for (size_t i = 0; i < count; ++i)
+template<class Source>
+std::vector<float> ImageFeatureExtractor::extractRows(std::span<const Source> images, FeatureNorm norm)
+{
+    std::vector<float> rows;
+    if (images.size() > max_batch_size_)
+        rows.reserve(checkedSizeMul(images.size(), feature_dim_, "Feature batch output elements"));
+    while (!images.empty())
     {
-        normalizeFeature(tensor.data.data() + i * feature_dim_, feature_dim_, config_.norm);
+        const size_t count = std::min(images.size(), max_batch_size_);
+        auto data = inferImages(images.first(count)).data;
+        if (norm != FeatureNorm::None)
+            for (size_t i = 0; i < count; ++i)
+                normalizeFeature(data.data() + i * feature_dim_, feature_dim_, norm);
+        if (rows.empty() && count == images.size())
+            return data;
+        rows.insert(rows.end(), data.begin(), data.end());
+        images = images.subspan(count);
     }
-    return std::move(tensor.data);
+    return rows;
 }
 
 std::vector<float> ImageFeatureExtractor::extractBatch(const std::vector<fs::path> &image_paths,
@@ -280,8 +297,7 @@ FeatureTensorBatch ImageFeatureExtractor::extractFeatureTensorBatch(const std::v
                              "Feature tensor batch size exceeds model max batch size");
     }
 
-    auto input_batch = preprocessBatch(image_paths, begin, count);
-    return forwardPrepared(input_batch, count, config_.preprocess_backend != PreprocessBackend::CUDA);
+    return inferImages(std::span(image_paths).subspan(begin, count));
 }
 
 FeatureTensorBatch ImageFeatureExtractor::extractPreparedTensorBatch(std::vector<float> &input, size_t count)
@@ -304,14 +320,12 @@ FeatureTensorBatch ImageFeatureExtractor::extractPreparedTensorBatch(std::vector
     }
 }
 
-FeatureTensorBatch ImageFeatureExtractor::forwardPrepared(PreprocessedBatch &input_batch, size_t count, bool host_input)
+FeatureTensorBatch ImageFeatureExtractor::forwardPrepared(PreprocessedBatch &input_batch, size_t count,
+                                                          [[maybe_unused]] bool host_input)
 {
-    if (usesTensorRtModelBackend(config_))
-    {
-        irt::model::setCudaDevice(config_.model_runtime.deviceId());
-    }
+    model::internal::CudaDeviceScope device(usesTensorRtModelBackend(config_) ? config_.model_runtime.deviceId() : -1);
     const auto output_dims     = setRuntimeBatchSize(count);
-    const auto output_elements = tensorElementCount(output_dims);
+    const auto output_elements = output_dims.elementCount();
     const auto expected_elements = irt::checkedSizeMul(count, feature_dim_, "Feature runtime output elements");
     if (output_elements != expected_elements)
     {
@@ -319,21 +333,15 @@ FeatureTensorBatch ImageFeatureExtractor::forwardPrepared(PreprocessedBatch &inp
     }
 
     std::vector<float> features(output_elements);
-    const auto input_names  = model_->ioTensorNames(irt::TensorIOMode::Input);
-    const auto output_names = model_->ioTensorNames(irt::TensorIOMode::Output);
-    if (input_names.size() != 1 || output_names.size() != 1)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "ImageFeatureExtractor requires one model input and one feature output");
-    }
+#if INFERRT_BUILD_TENSORRT
     if (usesTensorRtModelBackend(config_))
     {
         std::vector<irt::BufferView> buffers{
             irt::BufferView::fromBytes(device_input_.data(), device_input_.sizeBytes(), irt::MemoryKind::DEVICE,
-                                       input_names.front()),
+                                       input_name_),
             irt::BufferView::fromBytes(device_output_.data(), device_output_.sizeBytes(), irt::MemoryKind::DEVICE,
-                                       output_names.front())};
-        const auto stream_handle = model_->resolveExecutionStream();
+                                       output_name_)};
+        const auto stream_handle = plan_->model->resolveExecutionStream();
         const auto stream        = reinterpret_cast<cudaStream_t>(stream_handle);
         if (stream == nullptr)
         {
@@ -349,7 +357,7 @@ FeatureTensorBatch ImageFeatureExtractor::forwardPrepared(PreprocessedBatch &inp
                                       cudaMemcpyHostToDevice, stream),
                       "cudaMemcpyAsync(H2D input)");
         }
-        model_->forwardFeatures(buffers, stream_handle, true);
+        plan_->model->forwardFeatures(buffers, stream_handle, true);
         checkCuda(cudaMemcpyAsync(features.data(), device_output_.data(),
                                   irt::checkedSizeMul(features.size(), sizeof(float), "Feature D2H bytes"),
                                   cudaMemcpyDeviceToHost, stream),
@@ -357,17 +365,18 @@ FeatureTensorBatch ImageFeatureExtractor::forwardPrepared(PreprocessedBatch &inp
         checkCuda(cudaStreamSynchronize(stream), "cudaStreamSynchronize(feature extraction)");
     }
     else
+#endif
     {
         std::vector<irt::BufferView> buffers{
             irt::BufferView::fromBytes(input_batch.input_data.data(),
                                        irt::checkedSizeMul(input_batch.input_data.size(), sizeof(float),
                                                            "Feature host input bytes"),
-                                       irt::MemoryKind::HOST, input_names.front()),
+                                       irt::MemoryKind::HOST, input_name_),
             irt::BufferView::fromBytes(features.data(),
                                        irt::checkedSizeMul(features.size(), sizeof(float),
                                                            "Feature host output bytes"),
-                                       irt::MemoryKind::HOST, output_names.front())};
-        model_->forwardFeatures(buffers, 0, false);
+                                       irt::MemoryKind::HOST, output_name_)};
+        plan_->model->execute(buffers);
     }
 
     FeatureTensorBatch output;
@@ -377,38 +386,35 @@ FeatureTensorBatch ImageFeatureExtractor::forwardPrepared(PreprocessedBatch &inp
     return output;
 }
 
-nvinfer1::Dims ImageFeatureExtractor::resolveInputShape(nvinfer1::Dims input_shape)
+Shape ImageFeatureExtractor::resolveInputShape(Shape input_shape)
 {
-    if (input_shape.nbDims != 4 || input_shape.d[1] <= 0 || input_shape.d[2] <= 0 || input_shape.d[3] <= 0)
+    if (input_shape.rank() != 4 || input_shape[1] <= 0 || input_shape[2] <= 0 || input_shape[3] <= 0)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "ImageFeatureExtractor expects input shape NxCxHxW, got %s",
-                             tensorDimsToCsv(input_shape).c_str());
+                             "ImageFeatureExtractor expects input shape NxCxHxW, got rank %zu", input_shape.rank());
     }
 
-    if (config_.preprocess.input_channels > 0 && input_shape.d[1] != config_.preprocess.input_channels)
+    if (config_.preprocess.input_channels > 0 && input_shape[1] != config_.preprocess.input_channels)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "ImageFeatureExtractor input channels (%d) do not match PreprocessSpec (%d)",
-                             input_shape.d[1], config_.preprocess.input_channels);
+                             "ImageFeatureExtractor input channels (%lld) do not match PreprocessSpec (%d)",
+                             static_cast<long long>(input_shape[1]), config_.preprocess.input_channels);
     }
 
-    if (input_shape.d[0] < 0)
+    if (input_shape[0] < 0)
     {
-        input_shape.d[0] = static_cast<int32_t>(config_.model_batch_size);
-        model_->setTensorShape(input_name_,
-                               toCoreShape(input_shape));
-        return toTensorRtDims(model_->tensorShape(input_name_));
+        input_shape[0] = static_cast<int32_t>(config_.model_batch_size);
+        plan_->model->setTensorShape(input_name_, input_shape);
+        return plan_->model->tensorShape(input_name_);
     }
 
-    if (input_shape.d[0] <= 0)
+    if (input_shape[0] <= 0)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "ImageFeatureExtractor expects input shape Nx3xHxW, got %s",
-                              tensorDimsToCsv(input_shape).c_str());
+                             "ImageFeatureExtractor expects input shape Nx3xHxW, got rank %zu", input_shape.rank());
     }
 
-    const auto runtime_batch = static_cast<size_t>(input_shape.d[0]);
+    const auto runtime_batch = static_cast<size_t>(input_shape[0]);
     if (usesTensorRtModelBackend(config_))
     {
         if (runtime_batch != config_.model_batch_size)
@@ -426,15 +432,15 @@ nvinfer1::Dims ImageFeatureExtractor::resolveInputShape(nvinfer1::Dims input_sha
                              "export the ONNX/OpenVINO model with dynamic batch",
                              config_.model_batch_size);
     }
-    model_->setTensorShape(input_name_, toCoreShape(input_shape));
-    return toTensorRtDims(model_->tensorShape(input_name_));
+    plan_->model->setTensorShape(input_name_, input_shape);
+    return plan_->model->tensorShape(input_name_);
 }
 
 void ImageFeatureExtractor::resolvePreprocessSpec()
 {
-    const int model_input_width = irt::checkedSizeToInt(static_cast<size_t>(input_shape_.d[3]),
+    const int model_input_width = irt::checkedSizeToInt(static_cast<size_t>(input_shape_[3]),
                                                         "Feature input width");
-    const int model_input_height = irt::checkedSizeToInt(static_cast<size_t>(input_shape_.d[2]),
+    const int model_input_height = irt::checkedSizeToInt(static_cast<size_t>(input_shape_[2]),
                                                          "Feature input height");
     preprocess_spec_ = config_.preprocess;
     if (preprocess_spec_.input_width == 0)
@@ -461,9 +467,10 @@ void ImageFeatureExtractor::resolvePreprocessSpec()
     config_.preprocess = preprocess_spec_;
 }
 
+#if INFERRT_BUILD_TENSORRT
 cudaStream_t ImageFeatureExtractor::preprocessStream() const
 {
-    return usesTensorRtModelBackend(config_) ? reinterpret_cast<cudaStream_t>(model_->resolveExecutionStream())
+    return usesTensorRtModelBackend(config_) ? reinterpret_cast<cudaStream_t>(plan_->model->resolveExecutionStream())
                                              : nullptr;
 }
 
@@ -500,9 +507,18 @@ FeatureTensorBatch ImageFeatureExtractor::extractDeviceBatch(size_t count)
     return forwardPrepared(batch, count, false);
 }
 
-ImageFeatureExtractor::PreprocessedBatch ImageFeatureExtractor::preprocessBatch(
-    const std::vector<fs::path> &image_paths, size_t begin, size_t count)
+#endif
+
+template<class Source>
+FeatureTensorBatch ImageFeatureExtractor::inferImages(std::span<const Source> images)
 {
+    const size_t count = images.size();
+    const auto load = [&](size_t index) -> cv::Mat {
+        if constexpr (std::is_same_v<Source, cv::Mat>)
+            return images[index];
+        else
+            return loadImageForPreprocess(images[index], preprocess_spec_);
+    };
     PreprocessedBatch batch;
     const bool        gpu_preprocess = config_.preprocess_backend == PreprocessBackend::CUDA;
     if (!gpu_preprocess || !usesTensorRtModelBackend(config_))
@@ -511,14 +527,15 @@ ImageFeatureExtractor::PreprocessedBatch ImageFeatureExtractor::preprocessBatch(
     }
     batch.image_sizes.resize(count);
 
+#if INFERRT_BUILD_TENSORRT
     if (gpu_preprocess)
     {
         for (size_t i = 0; i < count; ++i)
         {
-            const auto &path  = image_paths[begin + i];
-            auto        image = loadImageForPreprocess(path, preprocess_spec_);
-            if (image.empty())
-                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to load image: %s", path.string().c_str());
+            auto image = load(i);
+            if constexpr (std::is_same_v<Source, fs::path>)
+                if (image.empty())
+                    throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to load image: %s", images[i].string().c_str());
             batch.image_sizes[i] = {image.cols, image.rows};
             uploadSource(image);
             preprocessor_.render(preprocess_spec_,
@@ -533,59 +550,49 @@ ImageFeatureExtractor::PreprocessedBatch ImageFeatureExtractor::preprocessBatch(
                       "Download prepared feature batch");
             checkCuda(cudaStreamSynchronize(stream), "Wait for host feature batch");
         }
-        return batch;
+        return forwardPrepared(batch, count, false);
     }
 
-    // 图像解码、颜色转换、缩放和归一化互不依赖。按样本并行处理，写入各自固定的
-    // 输入切片，保持原始顺序和数值路径不变；这条路径同时被 ImageSearch、ImageCluster
-    // 和 RoiSearch 使用。
-    std::atomic<size_t> failed_index{count};
+#endif
+    // Each CPU partition owns its writer. Failed decodes leave the corresponding size empty.
     cv::parallel_for_(cv::Range(0, irt::checkedSizeToInt(count, "Feature preprocess batch")),
                       [&](const cv::Range &range)
     {
         vision::CpuImagePreprocessor writer(preprocess_spec_);
         for (int offset = range.start; offset < range.end; ++offset)
         {
-            const auto index      = static_cast<size_t>(offset);
-            const auto &image_path = image_paths[begin + index];
-            cv::Mat     image       = loadImageForPreprocess(image_path, preprocess_spec_);
+            const auto index = static_cast<size_t>(offset);
+            const auto image = load(index);
             if (image.empty())
-            {
-                size_t expected = failed_index.load(std::memory_order_relaxed);
-                while (index < expected
-                       && !failed_index.compare_exchange_weak(expected, index, std::memory_order_relaxed))
-                {
-                }
                 continue;
-            }
 
             batch.image_sizes[index] = ImageSize{image.cols, image.rows};
             writer.write(image, batch.input_data.data() + index * input_elements_per_sample_, input_elements_per_sample_);
         }
     });
 
-    const auto failed = failed_index.load(std::memory_order_relaxed);
-    if (failed < count)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to load image: %s",
-                             image_paths[begin + failed].string().c_str());
-    }
-
-    return batch;
+    if constexpr (std::is_same_v<Source, fs::path>)
+        for (size_t i = 0; i < count; ++i)
+            if (batch.image_sizes[i].width == 0)
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Failed to load image: %s", images[i].string().c_str());
+    return forwardPrepared(batch, count, true);
 }
 
-nvinfer1::Dims ImageFeatureExtractor::setRuntimeBatchSize(size_t batch_size)
+Shape ImageFeatureExtractor::setRuntimeBatchSize(size_t batch_size)
 {
     auto dims = input_shape_;
-    dims.d[0] = static_cast<int32_t>(batch_size);
-    model_->setTensorShape(input_name_, toCoreShape(dims));
+    dims[0] = static_cast<int32_t>(batch_size);
+    plan_->model->setTensorShape(input_name_, dims);
 
-    auto output_dims = toTensorRtDims(model_->tensorShape(output_name_));
-    if (output_dims.nbDims <= 0 || output_dims.d[0] != dims.d[0])
+    auto output_dims = plan_->model->tensorShape(output_name_);
+    if (output_dims.rank() <= 0 || output_dims[0] != dims[0])
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "Feature output must preserve runtime batch dimension");
     }
+    if (output_dims.rank() != output_dims_.rank()
+        || !std::equal(output_dims.dims.begin() + 1, output_dims.dims.end(), output_dims_.dims.begin() + 1))
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Feature shape changed with runtime batch");
     return output_dims;
 }
 

@@ -28,9 +28,7 @@ DINO 区域检索面向工业缺陷、高分辨率大图及复杂外观形态下
 2. **多边形与矩形支持**：
    - 支持轴对齐矩形（Bbox）与任意多边形（Polygon），两者严格互斥。
    - 所有 Patch 证据与特征池化计算均基于几何实际相交面积（Intersection Area），禁止以 Patch 中心点是否落在 ROI 内这种离散方式判定，保证极细长缺陷（长宽比 ≥ 25:1）与狭窄边界不会丢失特征证据。
-3. **自身排除语义**：
-   - `include_self = false`：排除与查询图像来源相同的整个图像文件（匹配 `query_image_id`）；
-   - `include_self = true`：允许同图检索，用于检索同图内的其他相似缺陷实例；评估时结合 `exclude_roi` 滤除查询自身的 ROI。
+3. **自身排除语义** 由 DinoExclusion 指定，参见[同图排除与索引切换](../../samples/features/dino_region_search/README.md#同图排除与索引切换)。
 4. **图像身份与图库解耦**：
    - 统一使用 `int64_t image_id` 作为图库与查询的唯一标识，数据结构解耦底层文件路径；
    - 支持 `query_image_id` 自排除与 `allowed_image_ids` 白名单候选过滤；原图路径可通过两阶段 `image_resolver` 延迟解析。
@@ -71,8 +69,10 @@ DINO 区域检索面向工业缺陷、高分辨率大图及复杂外观形态下
                           │
                           ▼
               [写入磁盘紧凑索引 (IndexStore)]
-            - index.json, views.npy, offsets.npy, region_vectors.i8, local_vectors.i8
+            - CURRENT -> gen-dino-*/ (index.json, checksums.json, views.npy, offsets.npy, ...)
 ```
+
+[共享发布实现](../internal/IndexGeneration.cpp) 管理版本指针、跨进程租约与闲置目录回收。[索引存储](priv/dino/DinoIndexStore.cpp) 负责核对文件摘要与数组结构。发布前校验借用写入者持有的候选代，查询和摘要则各自固定已经提交的版本。详见[发布与恢复](../../docs/manual/guides/dino_region_search.md#发布与恢复)。
 
 ### 3.1 区域描述子生成
 - 在有效网格内，先提取覆盖全部有效区域的一个最大窗口，再提取 3×3 个半宽、半高的重叠滑动窗口（最多 10 个）。
@@ -92,7 +92,7 @@ DINO 区域检索面向工业缺陷、高分辨率大图及复杂外观形态下
 
 ## 4. 在线检索全流程 (Online Retrieval)
 
-在线查询接收单个查询图像与查询 ROI，依次执行以下流水线：
+路径查询从解码开始。`encode` 从内存帧和 ROI 生成独立查询，启用紧裁复核时同时保存紧裁描述。`search(query, options)` 直接从扫描开始，用一次调用固定的索引版本完成定位和复核。
 
 ```
 [查询输入: Query Image + ROI]
@@ -119,7 +119,7 @@ DINO 区域检索面向工业缺陷、高分辨率大图及复杂外观形态下
        │
        ▼
 [4. 原始维度连续几何定位 (DinoFineMatch::SparseMatcher)]
- - 候选原图裁剪扩边 (1.2×)，单次模型前向提取 D 维特征图 (共享缓存复用)
+ - 候选原图裁剪扩边 (1.2×)，单次模型前向提取 D 维特征图 (同一会话与索引版本内复用)
  - 计算 Query Token 与候选 Patch 的点积相似度标量图 S[t, p]
  - 连续几何尺度扫描 (12 档尺度 × 3 档长宽比 × 1 Patch 步长)
  - 综合定位分数: F_loc = 0.60×外观 + 0.25×覆盖率 + 0.15×空间一致性
@@ -128,7 +128,7 @@ DINO 区域检索面向工业缺陷、高分辨率大图及复杂外观形态下
        │
        ▼
 [5. 原图紧裁结构复核 (DinoFineMatch::tightScore)]
- - 对查询与定位候选分别以 1.04 扩边紧裁提取精确特征图
+ - 用编码时保存的查询描述复核候选，候选按 1.04 扩边紧裁
  - 计算 ROI 面积加权全局向量与 4×4 局部网格池化特征
  - 最终置信度打分: F_final = 0.60×全局余弦 + 0.40×加权网格余弦
  - 最终结果 NMS (0.50)，截取 Top-K 输出
@@ -177,7 +177,7 @@ $$\text{Score}_{\text{pose}} = 0.60 \times \text{Appearance} + 0.25 \times \text
 
 | 流程环节 | 核心类 / 函数 | 源码文件 | 职责与关键逻辑 |
 | :--- | :--- | :--- | :--- |
-| **对外接口** | [`DinoRegionSearch`](include/inferrt/features/DinoRegionSearch.hpp) | [`include/inferrt/features/DinoRegionSearch.hpp`](include/inferrt/features/DinoRegionSearch.hpp) | `readIndexSummary`、`needsRebuild`、`build`、`search`、`releaseRuntime` 顶层公共门面 |
+| **对外接口** | [`DinoRegionSearch`](include/inferrt/features/DinoRegionSearch.hpp) | [`include/inferrt/features/DinoRegionSearch.hpp`](include/inferrt/features/DinoRegionSearch.hpp) | `loadIndex`、`encode`、`search` 和静态建库、摘要及兼容性检查 |
 | **编排核心** | [`DinoEngine`](priv/dino/DinoEngine.cpp) | [`priv/dino/DinoEngine.cpp`](priv/dino/DinoEngine.cpp) | 串联查询提取、扫描、融合、定位与复核全生命周期 |
 | **算法内核** | [`Projection`](priv/dino/DinoRetrievalCore.hpp#L36), [`select`](priv/dino/DinoRetrievalCore.hpp#L91), [`vote`](priv/dino/DinoRetrievalCore.hpp#L159), [`SparseMatcher`](priv/dino/DinoRetrievalCore.hpp#L224) | [`priv/dino/DinoRetrievalCore.hpp`](priv/dino/DinoRetrievalCore.hpp) | 纯算法实现（阿达马投影、代表采样、姿态投票、连续定位） |
 | **CUDA 加速**| `dinoSimilarityReduceViewGroupCuda` | [`priv/dino/DinoSimilarityCuda.cu`](priv/dino/DinoSimilarityCuda.cu) | GPU 视图分组 Top-2 相似度归约核函数 |
@@ -194,13 +194,13 @@ $$\text{Score}_{\text{pose}} = 0.60 \times \text{Appearance} + 0.25 \times \text
 ## 7. 资源控制与运行时预算
 
 1. **显存预算 (GPU VRAM)**：
-   - 骨干网络（DINOv3 ViT-S/16 或 DINOv2 ViT-S/14）常驻 GPU，前向批量分别为 4 或 1。
-   - CUDA 扫描核函数仅分配视图块归约缓冲，显存峰值控制在 4 MiB 以内，无整库 GPU 常驻开销。
+   - 每个会话独立持有模型和工作区，同一骨干的前向串行。跨会话并发时需为各自的模型与工作区留出显存。
+   - CUDA 扫描按块归约，不在设备常驻整个索引。
 2. **主机内存预算 (Host RAM)**：
    - 索引数据采用按块流式读取（默认每次 32,768 个描述子），避免一次性将全库解压进内存；
-   - 内置图像缓存（256 MiB）与候选密集特征缓存（256 MiB），基于 LRU 策略自动回收。
+   - 每个快照独立持有图像缓存（256 MiB）与候选密集特征缓存（256 MiB），基于 LRU 策略自动回收。
 3. **超时控制 (Deadline)**：
-   - 查询请求支持 `deadline_ms`。在粗选分块扫描、定位每档尺度扫描及复核批次边界严格检查截止时间，超时即安全熔断并标记 `status: Incomplete`，杜绝服务挂死。
+   - 查询在阶段和批次边界检查时限，超时返回 `Incomplete`。已提交的工作可能超过预算，详见[接口指南](../../docs/manual/guides/dino_region_search.md)。
 4. **显式后端与错误处理**：
    - 扫描后端 `runtime.scan_backend` 仅显式支持 `Cpu` 或 `Cuda`（默认 `Cuda`），不支持 `Auto` 也不做静默降级；
    - 当指定 `Cuda` 但设备不可用时立即抛出 `ERROR_DEVICE`；配置中若使用 `"auto"` 或非正数 `encoder_edge` 立即抛出 `ERROR_INVALID_ARGUMENT`。
