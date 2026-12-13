@@ -1,8 +1,12 @@
 #include <inferrt/util/FileManifest.hpp>
 
 #include "JsonHelpers.hpp"
+#include "Fnv1a.hpp"
 
+#include <array>
+#include <fstream>
 #include <chrono>
+#include <inferrt/core/Exception.hpp>
 #include <ctime>
 #include <filesystem>
 #include <iomanip>
@@ -30,6 +34,20 @@ std::string normalizeExtension(std::string_view extension)
 }
 
 } // namespace
+
+std::string fileChecksum(const fs::path &path)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in)
+        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Cannot open file: %s", path.string().c_str());
+    std::array<char, 65536> buffer;
+    internal::Fnv1a64 hash;
+    while (in.read(buffer.data(), buffer.size()) || in.gcount())
+        hash.update({buffer.data(), static_cast<size_t>(in.gcount())});
+    if (!in.eof())
+        throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Cannot read file: %s", path.string().c_str());
+    return std::to_string(hash.value());
+}
 
 FileStamp readFileStamp(const fs::path &path)
 {

@@ -10,10 +10,10 @@
 #include <inferrt/util/FileManifest.hpp>
 #include <inferrt/util/Path.hpp>
 
-#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <string>
 
 namespace fs = std::filesystem;
@@ -31,10 +31,12 @@ public:
      */
     TempDir()
     {
-        static std::atomic<int> counter{0};
-        path_ = fs::temp_directory_path()
-              / fs::path("inferrt_util_test_" + std::to_string(counter.fetch_add(1, std::memory_order_relaxed)));
-        fs::create_directories(path_);
+        std::random_device random;
+        do
+        {
+            path_ = fs::temp_directory_path() / ("inferrt_util_test_" + std::to_string(random()));
+        }
+        while (!fs::create_directory(path_));
     }
 
     /**

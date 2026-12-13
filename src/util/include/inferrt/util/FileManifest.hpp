@@ -21,6 +21,9 @@ struct FileStamp
     std::filesystem::file_time_type modified;
 };
 
+/// FNV-1a over all file bytes. Never inferred from timestamps.
+INFERRT_UTIL_API std::string fileChecksum(const std::filesystem::path &path);
+
 INFERRT_UTIL_API FileStamp readFileStamp(const std::filesystem::path &path);
 
 INFERRT_UTIL_API std::string timestampFileStem();
