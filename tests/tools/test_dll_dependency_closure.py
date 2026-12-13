@@ -26,9 +26,10 @@ FORBIDDEN = {
 if "INFERRT_PE_BIN_DIR" in os.environ:
     RUNTIME_DIRS = [Path(os.environ["INFERRT_PE_BIN_DIR"])]
 else:
-    build_bin = ROOT / "build/bin"
+    build = ROOT / "build/full"
+    build_bin = build / "bin"
     build_output = build_bin / "Release" if (build_bin / "Release").is_dir() else build_bin
-    install_prefix = read_cmake_cache_value(ROOT / "build/CMakeCache.txt", "CMAKE_INSTALL_PREFIX")
+    install_prefix = read_cmake_cache_value(build / "CMakeCache.txt", "CMAKE_INSTALL_PREFIX")
     RUNTIME_DIRS = [build_output] if build_output.is_dir() else []
     if install_prefix and (Path(install_prefix) / "bin").is_dir():
         RUNTIME_DIRS.append(Path(install_prefix) / "bin")
@@ -77,3 +78,20 @@ def test_component_runtime_imports(directory, component):
     assert not (wrong := sorted(name for name in imports if name.startswith(FORBIDDEN[component]))), f"{dll}: {wrong}"
     if component == "vision":
         assert {name for name in imports if name.startswith("inferrt_")} == {"inferrt_core.dll"}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows DLL import contract")
+@pytest.mark.parametrize("directory", RUNTIME_DIRS, ids=str)
+def test_faiss_runtime_matches_cuda_package(directory):
+    search = set(imported_dlls(directory / "inferrt_search.dll"))
+    features = set(imported_dlls(directory / "inferrt_features.dll"))
+    for name in sorted(lib for lib in search if lib.startswith("faiss")):
+        dll = directory / name
+        assert dll.is_file(), f"Missing search dependency: {dll}"
+        deps = set(imported_dlls(dll))
+        runtime = ("cudart64_", "cublas64_", "cublaslt64_", "mkl_", "libiomp")
+        missing = sorted(dep for dep in deps if dep.startswith(runtime) and not (directory / dep).is_file())
+        assert not missing, f"{dll} requires unpackaged libraries: {missing}"
+        for prefix in ("cublas64_", "cublaslt64_", "cudart64_"):
+            versions = {dep for dep in features | deps if dep.startswith(prefix)}
+            assert len(versions) <= 1, f"Mixed CUDA libraries for {dll}: {versions}"

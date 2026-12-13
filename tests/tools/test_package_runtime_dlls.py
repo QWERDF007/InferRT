@@ -37,6 +37,21 @@ def test_disabled_dependency_is_not_required(tmp_path):
     assert dependency_files(build_dir, manifest, "Release", strict=True) == []
 
 
+def test_graph_only_deployment_uses_selected_ort_without_cuda_providers(tmp_path, monkeypatch):
+    build_dir = tmp_path / "build"
+    root = tmp_path / "ort"
+    (root / "lib").mkdir(parents=True)
+    for name in ("onnxruntime", "onnxruntime_providers_cuda", "onnxruntime_providers_tensorrt"):
+        (root / "lib" / f"{name}.dll").touch()
+    write_cache(build_dir, ONNXRUNTIME_ROOT=root.as_posix(), INFERRT_BUILD_ONNX="ON",
+                INFERRT_ENABLE_CUDA="OFF", INFERRT_BUILD_TENSORRT="OFF", INFERRT_ENABLE_OPENCV="OFF",
+                INFERRT_BUILD_OPENVINO="OFF", INFERRT_BUILD_SEARCH="OFF", INFERRT_ENABLE_ROI_FP8="OFF")
+    monkeypatch.setenv("ONNXRUNTIME_ROOT", str(tmp_path / "wrong-sdk"))
+    monkeypatch.setattr("tools.package_runtime_dlls.platform_key", lambda: "windows")
+    manifest = Path(__file__).parents[2] / "tools" / "dependencies.json"
+    assert dependency_files(build_dir, manifest, "Release", strict=True) == [root / "lib" / "onnxruntime.dll"]
+
+
 def test_strict_mode_rejects_missing_wildcard(tmp_path):
     build_dir = tmp_path / "build"
     root = tmp_path / "runtime"
