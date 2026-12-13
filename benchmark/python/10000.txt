@@ -1,0 +1,76 @@
+ 10000
+
+  DBSCAN:
+  manhattan      brute 2.99x, kd_tree 2.42x, ball_tree 1.46x
+  chebyshev      brute 2.86x, kd_tree 2.29x, ball_tree 1.62x
+  minkowski_p3   brute 3.09x, kd_tree 2.69x, ball_tree 2.23x
+  cosine         brute 1.97x
+
+  HDBSCAN:
+  manhattan      brute 3.97x, kd_tree 3.17x, ball_tree 3.53x
+  cosine         brute 3.06x
+
+  minkowski_p3   brute 14.72x, kd_tree 7.52x, ball_tree 6.71x
+  cosine         brute 1.47x
+
+  HDBSCAN:
+  manhattan      brute 3.96x, kd_tree 3.60x, ball_tree 3.77x
+  chebyshev      brute 6.69x, kd_tree 5.16x, ball_tree 5.54x
+  minkowski_p3   brute 17.39x, kd_tree 15.16x, ball_tree 15.57x
+  cosine         brute 1.85x
+
+   已改动：
+
+  - benchmark/python/benchmark_clustering.py
+      - N = 10, 100, 1000, 10000
+      - D = 2, 4, 8, 32, 256
+
+  - benchmark/python/plot_benchmark_results.py
+      - 解析 D:<value>
+      - label 包含 metric/algorithm，不再把 brute/kd_tree/ball_tree 合并
+      - 按 DBSCAN_D*.png、HDBSCAN_D*.png 拆图
+      - N 轴默认 log；本次出图也用了 --log-y
+
+  - benchmark/python/README.md 更新了绘图说明
+
+  完整 benchmark 已跑完：
+
+  - 总条目：1040
+  - InferRT/sklearn 成对比较：520
+  - 结果 JSON：benchmark/python/results/clustering_logN_D_avx2.json
+  - 完整 speedup CSV：benchmark/python/results/clustering_logN_D_avx2_speedups.csv
+  - 汇总 Markdown：benchmark/python/results/clustering_logN_D_avx2_summary.md
+  - 图表目录：benchmark/python/plots/clustering_logN_D_avx2/
+
+  N=10000 汇总如下，speedup = sklearn_ms / inferrt_ms，大于 1 表示 InferRT 更快：
+
+   op           D    InferRT wins    geomean speedup    median
+  ━━━━━━━━━  ━━━━━  ━━━━━━━━━━━━━━  ━━━━━━━━━━━━━━━━━  ━━━━━━━━
+   DBSCAN       2           13/13             2.140x    2.112x
+  ─────────  ─────  ──────────────  ─────────────────  ────────
+   DBSCAN       4           10/13             1.548x    1.781x
+  ─────────  ─────  ──────────────  ─────────────────  ────────
+   DBSCAN       8           10/13             1.493x    1.734x
+  ─────────  ─────  ──────────────  ─────────────────  ────────
+   DBSCAN      32           10/13             1.496x    1.784x
+  ─────────  ─────  ──────────────  ─────────────────  ────────
+   DBSCAN     256            8/13             1.540x    1.432x
+  ─────────  ─────  ──────────────  ─────────────────  ────────
+   HDBSCAN      2           13/13             4.011x    3.199x
+  ─────────  ─────  ──────────────  ─────────────────  ────────
+   HDBSCAN      4           13/13             2.611x    1.864x
+  ─────────  ─────  ──────────────  ─────────────────  ────────
+   HDBSCAN      8           12/13             2.583x    1.885x
+  ─────────  ─────  ──────────────  ─────────────────  ────────
+   HDBSCAN     32           12/13             2.692x    1.978x
+  ─────────  ─────  ──────────────  ─────────────────  ────────
+   HDBSCAN    256           10/13             2.339x    1.666x
+
+  主要退化项：
+
+  - DBSCAN/manhattan/brute/D=32：0.325x
+  - DBSCAN/cosine/brute/D=256：0.378x
+  - HDBSCAN/euclidean/brute/D=256：0.445x
+  - HDBSCAN/cosine/brute/D=256：0.507x
+
+  最强项主要在 HDBSCAN/minkowski_p3，D=256 下 kd_tree/brute/ball_tree 都是 21x 到 24x 左右。

@@ -5,7 +5,46 @@
 #include <inferrt/ops/DBSCAN.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <vector>
+
+TEST(DBSCANTest, SharedBorderUsesFirstClusterAtInclusiveRadius)
+{
+    using namespace irt::ops;
+    const float x[]{-1.75f, -1.5f, -1.25f, -1, 0, 1, 1.25f, 1.5f, 1.75f, 4};
+    for (auto algorithm : {ClusteringAlgorithm::Brute, ClusteringAlgorithm::KDTree, ClusteringAlgorithm::BallTree})
+    {
+        DBSCANConfig config;
+        config.algorithm   = algorithm;
+        config.leaf_size   = 1;
+        config.min_samples = 4;
+        config.eps         = 1;
+        const auto result  = dbscan(x, 10, 1, config);
+        EXPECT_EQ(result.core_sample_indices, (std::vector<int64_t>{0, 1, 2, 3, 5, 6, 7, 8}));
+        EXPECT_EQ(result.labels, (std::vector<int64_t>{0, 0, 0, 0, 0, 1, 1, 1, 1, -1}));
+        config.eps = std::nextafter(1.f, 0.f);
+        EXPECT_EQ(dbscan(x, 10, 1, config).labels, (std::vector<int64_t>{0, 0, 0, 0, -1, 1, 1, 1, 1, -1}));
+        config.min_samples = 6;
+        EXPECT_EQ(dbscan(x, 10, 1, config).labels, std::vector<int64_t>(10, -1));
+    }
+}
+
+TEST(DBSCANTest, UniversalNeighborDoesNotMakeEveryPointCore)
+{
+    using namespace irt::ops;
+    DBSCANConfig config;
+    config.algorithm   = ClusteringAlgorithm::Brute;
+    config.min_samples = 3;
+    config.eps         = 1;
+    const float x[]{0, -1, 1};
+    const auto result = dbscan(x, 3, 1, config);
+    EXPECT_EQ(result.core_sample_indices, (std::vector<int64_t>{0}));
+    EXPECT_EQ(result.labels, (std::vector<int64_t>{0, 0, 0}));
+    const float dense[]{0, 0, 0, -1, 1, 1, -1};
+    const auto connected = dbscan(dense, 7, 1, config);
+    EXPECT_EQ(connected.core_sample_indices, (std::vector<int64_t>{0, 1, 2, 3, 4, 5, 6}));
+    EXPECT_EQ(connected.labels, std::vector<int64_t>(7, 0));
+}
 
 TEST(DBSCANTest, DefaultsToKDTreeEuclideanMetric)
 {

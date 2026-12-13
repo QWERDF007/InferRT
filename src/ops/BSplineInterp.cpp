@@ -1,3 +1,5 @@
+#include "priv/CurveStorage.hpp"
+
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/ops/BSplineInterp.hpp>
 #include <inferrt/ops/BezierFit.hpp>
@@ -5,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 #include <vector>
 
 namespace irt::ops {
@@ -12,9 +15,9 @@ namespace {
 
 void validateX(const float *x, int64_t num_points)
 {
-    if (num_points < 0)
+    if (num_points < 0 || num_points > std::numeric_limits<int>::max() - 3)
     {
-        throw Exception(Status::ERROR_INVALID_ARGUMENT, "num_points must be non-negative, got %lld",
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "num_points outside spline index range: %lld",
                         static_cast<long long>(num_points));
     }
     if (num_points > 0 && x == nullptr)
@@ -36,16 +39,12 @@ void validateX(const float *x, int64_t num_points)
 
 void validateY(const float *y, int64_t num_points, int64_t num_dims)
 {
-    if (num_dims <= 0)
-    {
-        throw Exception(Status::ERROR_INVALID_ARGUMENT, "num_dims must be positive, got %lld",
-                        static_cast<long long>(num_dims));
-    }
+    const auto count = detail::curveElements(num_points, num_dims);
     if (num_points > 0 && y == nullptr)
     {
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "y must not be null");
     }
-    for (int64_t i = 0; i < num_points * num_dims; ++i)
+    for (size_t i = 0; i < count; ++i)
     {
         if (!std::isfinite(y[i]))
         {
@@ -82,9 +81,9 @@ void validateSplineInputs(const float *knots, int64_t num_knots, const float *co
     {
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "degree must be non-negative, got %d", degree);
     }
-    if (num_coefficients < degree + 1)
+    if (num_coefficients <= degree || num_coefficients > std::numeric_limits<int>::max() - degree)
     {
-        throw Exception(Status::ERROR_INVALID_ARGUMENT, "num_coefficients must be at least degree + 1");
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid coefficient count for spline degree or index range");
     }
     if (num_knots != num_coefficients + degree + 1)
     {
@@ -92,10 +91,7 @@ void validateSplineInputs(const float *knots, int64_t num_knots, const float *co
                         "num_knots must equal num_coefficients + degree + 1, got knots=%lld coeffs=%lld degree=%d",
                         static_cast<long long>(num_knots), static_cast<long long>(num_coefficients), degree);
     }
-    if (num_dims <= 0)
-    {
-        throw Exception(Status::ERROR_INVALID_ARGUMENT, "num_dims must be positive");
-    }
+    const auto count = detail::curveElements(num_coefficients, num_dims);
     if (knots == nullptr || coefficients == nullptr)
     {
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "knots and coefficients must not be null");
@@ -111,7 +107,7 @@ void validateSplineInputs(const float *knots, int64_t num_knots, const float *co
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "knots must be sorted");
         }
     }
-    for (int64_t i = 0; i < num_coefficients * num_dims; ++i)
+    for (size_t i = 0; i < count; ++i)
     {
         if (!std::isfinite(coefficients[i]))
         {
@@ -173,151 +169,9 @@ void bsplineBasisValues(int span, int degree, double x_value, const float *knots
 
 int findKnotInterval(const float *knots, int64_t num_coefficients, int degree, double x_value);
 
-std::vector<int> factorLinearSystem(std::vector<double> &matrix, int size, const char *singular_message)
+bool fitsCoefficient(double value)
 {
-    std::vector<int> pivots(static_cast<size_t>(size));
-    for (int pivot = 0; pivot < size; ++pivot)
-    {
-        int    best_row = pivot;
-        double best_abs = std::abs(matrix[static_cast<size_t>(pivot) * size + pivot]);
-        for (int row = pivot + 1; row < size; ++row)
-        {
-            const double value_abs = std::abs(matrix[static_cast<size_t>(row) * size + pivot]);
-            if (value_abs > best_abs)
-            {
-                best_abs = value_abs;
-                best_row = row;
-            }
-        }
-        if (best_abs <= std::numeric_limits<double>::epsilon())
-        {
-            throw Exception(Status::ERROR_INVALID_ARGUMENT, singular_message);
-        }
-        pivots[static_cast<size_t>(pivot)] = best_row;
-        if (best_row != pivot)
-        {
-            for (int col = 0; col < size; ++col)
-            {
-                std::swap(matrix[static_cast<size_t>(pivot) * size + col],
-                          matrix[static_cast<size_t>(best_row) * size + col]);
-            }
-        }
-
-        const double pivot_value = matrix[static_cast<size_t>(pivot) * size + pivot];
-        for (int row = pivot + 1; row < size; ++row)
-        {
-            const double factor = matrix[static_cast<size_t>(row) * size + pivot] / pivot_value;
-            if (factor == 0.0)
-            {
-                continue;
-            }
-            matrix[static_cast<size_t>(row) * size + pivot] = factor;
-            for (int col = pivot + 1; col < size; ++col)
-            {
-                matrix[static_cast<size_t>(row) * size + col]
-                    -= factor * matrix[static_cast<size_t>(pivot) * size + col];
-            }
-        }
-    }
-    return pivots;
-}
-
-void solveFactoredLinearSystem(const std::vector<double> &matrix, const std::vector<int> &pivots, double *rhs,
-                               int size)
-{
-    for (int pivot = 0; pivot < size; ++pivot)
-    {
-        const int best_row = pivots[static_cast<size_t>(pivot)];
-        if (best_row != pivot)
-        {
-            std::swap(rhs[pivot], rhs[best_row]);
-        }
-    }
-
-    for (int row = 0; row < size; ++row)
-    {
-        double value = rhs[row];
-        for (int col = 0; col < row; ++col)
-        {
-            value -= matrix[static_cast<size_t>(row) * size + col] * rhs[col];
-        }
-        rhs[row] = value;
-    }
-
-    for (int row = size - 1; row >= 0; --row)
-    {
-        double value = rhs[row];
-        for (int col = row + 1; col < size; ++col)
-        {
-            value -= matrix[static_cast<size_t>(row) * size + col] * rhs[col];
-        }
-        rhs[row] = value / matrix[static_cast<size_t>(row) * size + row];
-    }
-}
-
-std::vector<double> solveLinearSystem(std::vector<double> matrix, std::vector<double> rhs, int size)
-{
-    const auto pivots = factorLinearSystem(matrix, size, "B-spline collocation matrix is singular");
-    solveFactoredLinearSystem(matrix, pivots, rhs.data(), size);
-    return rhs;
-}
-
-std::vector<double> buildNormalMatrix(const std::vector<double> &basis, int64_t num_points, int64_t num_coefficients)
-{
-    std::vector<double> normal(static_cast<size_t>(num_coefficients) * num_coefficients, 0.0);
-    for (int64_t sample = 0; sample < num_points; ++sample)
-    {
-        const double *basis_row = basis.data() + static_cast<size_t>(sample) * num_coefficients;
-        for (int64_t row = 0; row < num_coefficients; ++row)
-        {
-            const double row_value = basis_row[row];
-            if (row_value == 0.0)
-            {
-                continue;
-            }
-            for (int64_t col = row; col < num_coefficients; ++col)
-            {
-                const double col_value = basis_row[col];
-                if (col_value != 0.0)
-                {
-                    normal[static_cast<size_t>(row) * num_coefficients + col] += row_value * col_value;
-                }
-            }
-        }
-    }
-    for (int64_t row = 1; row < num_coefficients; ++row)
-    {
-        for (int64_t col = 0; col < row; ++col)
-        {
-            normal[static_cast<size_t>(row) * num_coefficients + col]
-                = normal[static_cast<size_t>(col) * num_coefficients + row];
-        }
-    }
-    return normal;
-}
-
-std::vector<double> buildRhsMatrix(const std::vector<double> &basis, const float *y, int64_t num_points,
-                                   int64_t num_dims, int64_t num_coefficients)
-{
-    std::vector<double> rhs(static_cast<size_t>(num_dims) * num_coefficients, 0.0);
-    for (int64_t sample = 0; sample < num_points; ++sample)
-    {
-        const double *basis_row = basis.data() + static_cast<size_t>(sample) * num_coefficients;
-        for (int64_t col = 0; col < num_coefficients; ++col)
-        {
-            const double basis_value = basis_row[col];
-            if (basis_value == 0.0)
-            {
-                continue;
-            }
-            for (int64_t dim = 0; dim < num_dims; ++dim)
-            {
-                rhs[static_cast<size_t>(dim) * num_coefficients + col]
-                    += basis_value * static_cast<double>(y[static_cast<size_t>(sample) * num_dims + dim]);
-            }
-        }
-    }
-    return rhs;
+    return std::abs(value) <= std::numeric_limits<float>::max();
 }
 
 class BandedMatrix
@@ -629,7 +483,7 @@ PenalizedSplineSolution solveAffineCoefficientSpline(const LocalBasisRows &basis
                                                      int64_t num_coefficients)
 {
     const int           degree = basis_rows.degree;
-    std::vector<double> normal(4, 0.0);
+    BandedMatrix normal(2, 1, 1);
     std::vector<double> rhs(static_cast<size_t>(num_dims) * 2U, 0.0);
 
     for (int64_t sample = 0; sample < num_points; ++sample)
@@ -653,10 +507,10 @@ PenalizedSplineSolution solveAffineCoefficientSpline(const LocalBasisRows &basis
             }
         }
 
-        normal[0] += basis_sum * basis_sum;
-        normal[1] += basis_sum * weighted_coordinate_sum;
-        normal[2] += weighted_coordinate_sum * basis_sum;
-        normal[3] += weighted_coordinate_sum * weighted_coordinate_sum;
+        normal.add(0, 0, basis_sum * basis_sum);
+        normal.add(0, 1, basis_sum * weighted_coordinate_sum);
+        normal.add(1, 0, weighted_coordinate_sum * basis_sum);
+        normal.add(1, 1, weighted_coordinate_sum * weighted_coordinate_sum);
         for (int64_t dim = 0; dim < num_dims; ++dim)
         {
             const double y_value = static_cast<double>(y[static_cast<size_t>(sample) * num_dims + dim]);
@@ -665,7 +519,7 @@ PenalizedSplineSolution solveAffineCoefficientSpline(const LocalBasisRows &basis
         }
     }
 
-    const auto pivots = factorLinearSystem(normal, 2, "B-spline smoothing affine limit is singular");
+    factorBandedSystem(normal, "B-spline smoothing affine limit is singular");
 
     PenalizedSplineSolution solution;
     solution.coefficients.resize(static_cast<size_t>(num_coefficients) * num_dims);
@@ -674,13 +528,15 @@ PenalizedSplineSolution solveAffineCoefficientSpline(const LocalBasisRows &basis
     {
         affine[0] = rhs[static_cast<size_t>(dim) * 2U];
         affine[1] = rhs[static_cast<size_t>(dim) * 2U + 1U];
-        solveFactoredLinearSystem(normal, pivots, affine, 2);
+        solveFactoredBandedSystem(normal, affine);
         for (int64_t col = 0; col < num_coefficients; ++col)
         {
             const double coordinate
                 = num_coefficients <= 1 ? 0.0 : 2.0 * static_cast<double>(col) / static_cast<double>(num_coefficients - 1) - 1.0;
-            solution.coefficients[static_cast<size_t>(col) * num_dims + dim]
-                = static_cast<float>(affine[0] + affine[1] * coordinate);
+            const double value = affine[0] + affine[1] * coordinate;
+            if (!fitsCoefficient(value))
+                return {{}, std::numeric_limits<double>::infinity()};
+            solution.coefficients[static_cast<size_t>(col) * num_dims + dim] = static_cast<float>(value);
         }
     }
 
@@ -708,116 +564,15 @@ PenalizedSplineSolution solvePenalizedSplineBanded(const BandedSplineSystem &sys
         solveFactoredBandedSystem(normal, rhs.data());
         for (int64_t col = 0; col < num_coefficients; ++col)
         {
-            solution.coefficients[static_cast<size_t>(col) * num_dims + dim]
-                = static_cast<float>(rhs[static_cast<size_t>(col)]);
+            const double value = rhs[static_cast<size_t>(col)];
+            if (!fitsCoefficient(value))
+                return {{}, std::numeric_limits<double>::infinity()};
+            solution.coefficients[static_cast<size_t>(col) * num_dims + dim] = static_cast<float>(value);
         }
     }
 
     solution.residual_sum_squares
         = computeSplineResidualLocal(basis_rows, y, num_points, num_dims, num_coefficients, solution.coefficients);
-    return solution;
-}
-
-std::vector<double> buildBasisMatrix(const std::vector<float> &knots, const float *x, int64_t num_points,
-                                     int64_t num_coefficients, int degree)
-{
-    std::vector<double> basis(static_cast<size_t>(num_points) * num_coefficients, 0.0);
-    std::vector<double> local_basis(static_cast<size_t>(degree + 1));
-    std::vector<double> left(static_cast<size_t>(degree + 1));
-    std::vector<double> right(static_cast<size_t>(degree + 1));
-    for (int64_t row = 0; row < num_points; ++row)
-    {
-        const int span = findKnotInterval(knots.data(), num_coefficients, degree, static_cast<double>(x[row]));
-        bsplineBasisValues(span, degree, static_cast<double>(x[row]), knots.data(), local_basis.data(), left.data(),
-                           right.data());
-        const int first_col = span - degree;
-        for (int j = 0; j <= degree; ++j)
-        {
-            const int64_t col = static_cast<int64_t>(first_col + j);
-            if (col >= 0 && col < num_coefficients)
-            {
-                basis[static_cast<size_t>(row) * num_coefficients + col] = local_basis[static_cast<size_t>(j)];
-            }
-        }
-    }
-    return basis;
-}
-
-std::vector<double> secondDifferencePenalty(int64_t num_coefficients)
-{
-    std::vector<double> penalty(static_cast<size_t>(num_coefficients) * num_coefficients, 0.0);
-    if (num_coefficients < 3)
-    {
-        return penalty;
-    }
-
-    for (int64_t row = 0; row < num_coefficients - 2; ++row)
-    {
-        const int64_t indices[3] = {row, row + 1, row + 2};
-        const double  values[3]  = {1.0, -2.0, 1.0};
-        for (int lhs = 0; lhs < 3; ++lhs)
-        {
-            for (int rhs = 0; rhs < 3; ++rhs)
-            {
-                penalty[static_cast<size_t>(indices[lhs]) * num_coefficients + indices[rhs]]
-                    += values[lhs] * values[rhs];
-            }
-        }
-    }
-    return penalty;
-}
-
-double computeSplineResidual(const std::vector<double> &basis, const float *y, int64_t num_points, int64_t num_dims,
-                             int64_t num_coefficients, const std::vector<float> &coefficients)
-{
-    double residual = 0.0;
-    for (int64_t row = 0; row < num_points; ++row)
-    {
-        for (int64_t dim = 0; dim < num_dims; ++dim)
-        {
-            double predicted = 0.0;
-            for (int64_t col = 0; col < num_coefficients; ++col)
-            {
-                predicted += basis[static_cast<size_t>(row) * num_coefficients + col]
-                           * coefficients[static_cast<size_t>(col) * num_dims + dim];
-            }
-            const double diff = static_cast<double>(y[static_cast<size_t>(row) * num_dims + dim]) - predicted;
-            residual += diff * diff;
-        }
-    }
-    return residual;
-}
-
-PenalizedSplineSolution solvePenalizedSpline(const std::vector<double> &basis, const std::vector<double> &normal_base,
-                                             const std::vector<double> &penalty, const std::vector<double> &rhs_base,
-                                             const float *y, int64_t num_points, int64_t num_dims,
-                                             int64_t num_coefficients, double lambda)
-{
-    auto normal = normal_base;
-    for (size_t i = 0; i < normal.size(); ++i)
-    {
-        normal[i] += lambda * penalty[i];
-    }
-    const auto pivots = factorLinearSystem(normal, static_cast<int>(num_coefficients),
-                                           "B-spline smoothing normal matrix is singular");
-
-    PenalizedSplineSolution solution;
-    solution.coefficients.resize(static_cast<size_t>(num_coefficients) * num_dims);
-    std::vector<double> rhs(static_cast<size_t>(num_coefficients));
-    for (int64_t dim = 0; dim < num_dims; ++dim)
-    {
-        std::copy_n(rhs_base.data() + static_cast<size_t>(dim) * num_coefficients,
-                    static_cast<size_t>(num_coefficients), rhs.data());
-        solveFactoredLinearSystem(normal, pivots, rhs.data(), static_cast<int>(num_coefficients));
-        for (int64_t col = 0; col < num_coefficients; ++col)
-        {
-            solution.coefficients[static_cast<size_t>(col) * num_dims + dim]
-                = static_cast<float>(rhs[static_cast<size_t>(col)]);
-        }
-    }
-
-    solution.residual_sum_squares
-        = computeSplineResidual(basis, y, num_points, num_dims, num_coefficients, solution.coefficients);
     return solution;
 }
 
@@ -838,7 +593,7 @@ PenalizedSplineSolution fitSmoothedSpline(const std::vector<float> &knots, const
         return solvePenalizedSplineBanded(system, basis_rows, y, num_points, num_dims, num_coefficients, 0.0);
     }
 
-    const auto affine_limit = solveAffineCoefficientSpline(basis_rows, y, num_points, num_dims, num_coefficients);
+    auto affine_limit = solveAffineCoefficientSpline(basis_rows, y, num_points, num_dims, num_coefficients);
     if (affine_limit.residual_sum_squares <= smoothing)
     {
         return affine_limit;
@@ -857,18 +612,18 @@ PenalizedSplineSolution fitSmoothedSpline(const std::vector<float> &knots, const
     int                     over_budget_after_best = 0;
     for (int iter = 0; iter < kMaxSearchIterations; ++iter)
     {
-        const auto candidate = solvePenalizedSplineBanded(system, basis_rows, y, num_points, num_dims,
+        auto candidate = solvePenalizedSplineBanded(system, basis_rows, y, num_points, num_dims,
                                                           num_coefficients, lambda);
         if (candidate.residual_sum_squares <= smoothing)
         {
             if (!has_best || candidate.residual_sum_squares > best.residual_sum_squares)
             {
-                best                   = candidate;
+                best                   = std::move(candidate);
                 has_best               = true;
                 best_lambda            = lambda;
                 has_upper_after_best   = false;
                 over_budget_after_best = 0;
-                if (smoothing - candidate.residual_sum_squares <= residual_tolerance)
+                if (smoothing - best.residual_sum_squares <= residual_tolerance)
                 {
                     break;
                 }
@@ -912,16 +667,16 @@ PenalizedSplineSolution fitSmoothedSpline(const std::vector<float> &knots, const
         for (int iter = 0; iter < kMaxRefineIterations; ++iter)
         {
             const double lambda_mid = std::sqrt(lambda_low * lambda_high);
-            const auto   candidate = solvePenalizedSplineBanded(system, basis_rows, y, num_points, num_dims,
+            auto candidate = solvePenalizedSplineBanded(system, basis_rows, y, num_points, num_dims,
                                                                 num_coefficients, lambda_mid);
             if (candidate.residual_sum_squares <= smoothing)
             {
                 lambda_low = lambda_mid;
                 if (candidate.residual_sum_squares > best.residual_sum_squares)
                 {
-                    best        = candidate;
+                    best        = std::move(candidate);
                     best_lambda = lambda_mid;
-                    if (smoothing - candidate.residual_sum_squares <= residual_tolerance)
+                    if (smoothing - best.residual_sum_squares <= residual_tolerance)
                     {
                         break;
                     }
@@ -1017,6 +772,8 @@ BSplineInterpResult makeInterpSpline(const float *x, const float *y, int64_t num
         solveFactoredBandedSystem(collocation, rhs.data());
         for (int64_t row = 0; row < num_coefficients; ++row)
         {
+            if (!fitsCoefficient(rhs[row]))
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "B-spline coefficient exceeds float range");
             result.coefficients[static_cast<size_t>(row) * num_dims + dim]
                 = static_cast<float>(rhs[static_cast<size_t>(row)]);
         }
@@ -1041,31 +798,35 @@ SplPrepResult splPrep(const float *points, int64_t num_points, int64_t num_dims,
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "splPrep requires at least degree + 1 points");
     }
 
-    std::vector<float> owned_parameters;
-    if (parameters == nullptr)
-    {
-        owned_parameters = chordLengthParameters(points, num_points, num_dims);
-        parameters       = owned_parameters.data();
-    }
-    validateX(parameters, num_points);
-
     SplPrepResult result;
     result.degree     = degree;
     result.dimensions = num_dims;
     result.smoothing  = smoothing;
-    result.parameters.assign(parameters, parameters + num_points);
+    if (parameters)
+    {
+        validateX(parameters, num_points);
+        result.parameters.assign(parameters, parameters + num_points);
+    }
+    else
+    {
+        result.parameters = chordLengthParameters(points, num_points, num_dims);
+        validateX(result.parameters.data(), num_points);
+    }
+    parameters = result.parameters.data();
 
     if (smoothing == 0.0F)
     {
-        const auto spline   = makeInterpSpline(parameters, points, num_points, num_dims, degree);
-        result.knots        = spline.knots;
-        result.coefficients = spline.coefficients;
+        auto spline         = makeInterpSpline(parameters, points, num_points, num_dims, degree);
+        result.knots        = std::move(spline.knots);
+        result.coefficients = std::move(spline.coefficients);
         return result;
     }
 
     result.knots        = notAKnotKnots(parameters, num_points, degree);
-    const auto solution = fitSmoothedSpline(result.knots, parameters, points, num_points, num_dims, degree, smoothing);
-    result.coefficients = solution.coefficients;
+    auto solution       = fitSmoothedSpline(result.knots, parameters, points, num_points, num_dims, degree, smoothing);
+    if (!(solution.residual_sum_squares <= smoothing))
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "No representable spline meets the smoothing budget");
+    result.coefficients = std::move(solution.coefficients);
     result.residual_sum_squares = solution.residual_sum_squares;
     return result;
 }
@@ -1073,6 +834,7 @@ SplPrepResult splPrep(const float *points, int64_t num_points, int64_t num_dims,
 void evaluateBSpline(const float *knots, int64_t num_knots, const float *coefficients, int64_t num_coefficients,
                      int64_t num_dims, int degree, const float *x_eval, int64_t num_eval, float *output)
 {
+    detail::curveElements(num_eval, num_dims);
     validateSplineInputs(knots, num_knots, coefficients, num_coefficients, num_dims, degree);
     validateEvalX(x_eval, num_eval);
     if (num_eval > 0 && output == nullptr)
@@ -1123,7 +885,7 @@ std::vector<float> evaluateBSpline(const float *knots, int64_t num_knots, const 
                                    int64_t num_coefficients, int64_t num_dims, int degree, const float *x_eval,
                                    int64_t num_eval)
 {
-    std::vector<float> output(static_cast<size_t>(num_eval) * num_dims);
+    std::vector<float> output(detail::curveElements(num_eval, num_dims));
     evaluateBSpline(knots, num_knots, coefficients, num_coefficients, num_dims, degree, x_eval, num_eval,
                     output.data());
     return output;

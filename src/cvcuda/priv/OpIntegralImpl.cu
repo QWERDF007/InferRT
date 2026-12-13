@@ -67,7 +67,7 @@ void launch_integral_kernels(const T *d_src, CT *d_dst, const int2 &ssize, const
     IRT_CHECK_THROW(cudaPeekAtLastError(), "Integral row-prefix kernel launch failed: ch=%d src=%dx%d", CH, ssize.x,
                     ssize.y);
 
-    const int col_grid_size = (dst_w + block_size - 1) / block_size;
+    const int col_grid_size = 1 + (dst_w - 1) / block_size;
     integral_col_prefix_kernel<CT, CH><<<col_grid_size, block_size, 0, stream>>>(d_dst, ssize, dst_w);
     IRT_CHECK_THROW(cudaPeekAtLastError(), "Integral col-prefix kernel launch failed: ch=%d src=%dx%d", CH, ssize.x,
                     ssize.y);

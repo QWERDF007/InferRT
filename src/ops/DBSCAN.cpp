@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 namespace irt::ops {
@@ -41,13 +42,13 @@ public:
         return root;
     }
 
-    void unite(int64_t lhs, int64_t rhs)
+    bool unite(int64_t lhs, int64_t rhs)
     {
         int64_t lhs_root = find(lhs);
         int64_t rhs_root = find(rhs);
         if (lhs_root == rhs_root)
         {
-            return;
+            return false;
         }
         if (rank_[static_cast<size_t>(lhs_root)] < rank_[static_cast<size_t>(rhs_root)])
         {
@@ -58,6 +59,7 @@ public:
         {
             ++rank_[static_cast<size_t>(lhs_root)];
         }
+        return true;
     }
 
 private:
@@ -75,7 +77,7 @@ public:
     {
         const size_t pair_count = pairCount(num_samples_);
         const size_t word_count = (pair_count + 63ull) / 64ull;
-        if (word_count == 0 || word_count > kMaxCachedAdjacencyBytes / sizeof(uint64_t))
+        if (word_count == 0)
         {
             return;
         }
@@ -106,7 +108,8 @@ public:
 private:
     [[nodiscard]] static size_t pairCount(int64_t num_samples)
     {
-        if (num_samples <= 1)
+        // Check n*(n-1)/2 bits against the budget before multiplying.
+        if (num_samples <= 1 || static_cast<uint64_t>(num_samples) > 16ull * kMaxCachedAdjacencyBytes / (num_samples - 1))
         {
             return 0;
         }
@@ -129,12 +132,68 @@ private:
     std::vector<uint64_t> bits_;
 };
 
+template <typename IsCore, typename VisitNeighbors>
+DBSCANResult labelClusters(int64_t num_samples, IsCore isCore, VisitNeighbors visitNeighbors)
+{
+    DBSCANResult result;
+    result.labels.assign(static_cast<size_t>(num_samples), -1);
+    std::vector<uint8_t> is_core(result.labels.size());
+    for (int64_t sample = 0; sample < num_samples; ++sample)
+    {
+        if (isCore(sample))
+        {
+            is_core[sample] = 1;
+            result.core_sample_indices.push_back(sample);
+        }
+    }
+
+    size_t components = result.core_sample_indices.size();
+    if (!components)
+        return result;
+
+    UnionFind sets(num_samples);
+    for (const auto sample : result.core_sample_indices)
+    {
+        if (components == 1)
+            break;
+        visitNeighbors(sample, sample + 1, is_core, [&](int64_t other)
+        {
+            if (sets.unite(sample, other))
+                --components;
+        });
+    }
+
+    // Assign labels in input order, independent of tree traversal and union roots.
+    std::vector<int64_t> labels(result.labels.size(), -1);
+    int64_t next_label = 0;
+    for (const auto sample : result.core_sample_indices)
+    {
+        auto &label = labels[sets.find(sample)];
+        if (label < 0)
+            label = next_label++;
+        result.labels[sample] = label;
+    }
+    for (int64_t sample = 0; sample < num_samples; ++sample)
+    {
+        if (is_core[sample])
+            continue;
+        auto &label = result.labels[sample];
+        visitNeighbors(sample, 0, is_core, [&](int64_t other)
+        {
+            if (label < 0 || result.labels[other] < label)
+                label = result.labels[other];
+        });
+    }
+    return result;
+}
+
 template <typename Distance>
 [[nodiscard]] DBSCANResult dbscanBruteWithDistance(int64_t num_samples, const DBSCANConfig &config,
                                                    double search_radius, Distance distance)
 {
     std::vector<int64_t> neighbor_counts(static_cast<size_t>(num_samples), int64_t{1});
     PairAdjacencyCache    adjacency(num_samples);
+    int64_t universal_neighbors = 0;
     for (int64_t sample = 0; sample < num_samples; ++sample)
     {
         const auto append_neighbor = [&](int64_t other)
@@ -184,88 +243,27 @@ template <typename Distance>
                 append_neighbor(other);
             }
         }
+        // This row is complete. Every universal point contributes one neighbor to every sample, including itself.
+        if (neighbor_counts[sample] == num_samples && ++universal_neighbors == config.min_samples)
+        {
+            DBSCANResult result;
+            result.labels.assign(num_samples, 0);
+            result.core_sample_indices.resize(num_samples);
+            std::iota(result.core_sample_indices.begin(), result.core_sample_indices.end(), int64_t{0});
+            return result;
+        }
     }
 
-    std::vector<uint8_t> is_core(static_cast<size_t>(num_samples), uint8_t{0});
-    DBSCANResult         result;
-    result.labels.assign(static_cast<size_t>(num_samples), int64_t{-1});
-    for (int64_t sample = 0; sample < num_samples; ++sample)
+    auto isCore = [&](int64_t i) { return neighbor_counts[i] >= config.min_samples; };
+    auto visit = [&](int64_t i, int64_t first, const auto &core, auto accept)
     {
-        if (neighbor_counts[static_cast<size_t>(sample)] >= config.min_samples)
+        for (int64_t j = first; j < num_samples; ++j)
         {
-            is_core[static_cast<size_t>(sample)] = uint8_t{1};
-            result.core_sample_indices.push_back(sample);
+            if (core[j] && (adjacency.enabled() ? adjacency.test(i, j) : distance(i, j) <= search_radius))
+                accept(j);
         }
-    }
-
-    UnionFind union_find(num_samples);
-    for (int64_t sample = 0; sample < num_samples; ++sample)
-    {
-        if (!is_core[static_cast<size_t>(sample)])
-        {
-            continue;
-        }
-
-        for (int64_t other = sample + 1; other < num_samples; ++other)
-        {
-            if (!is_core[static_cast<size_t>(other)])
-            {
-                continue;
-            }
-            const bool within_radius
-                = adjacency.enabled() ? adjacency.test(sample, other) : distance(sample, other) <= search_radius;
-            if (within_radius)
-            {
-                union_find.unite(sample, other);
-            }
-        }
-    }
-
-    std::vector<int64_t> component_labels(static_cast<size_t>(num_samples), int64_t{-1});
-    int64_t              next_label = 0;
-    for (int64_t sample = 0; sample < num_samples; ++sample)
-    {
-        if (!is_core[static_cast<size_t>(sample)])
-        {
-            continue;
-        }
-        const int64_t root = union_find.find(sample);
-        auto         &label = component_labels[static_cast<size_t>(root)];
-        if (label == -1)
-        {
-            label = next_label++;
-        }
-        result.labels[static_cast<size_t>(sample)] = label;
-    }
-
-    for (int64_t sample = 0; sample < num_samples; ++sample)
-    {
-        if (is_core[static_cast<size_t>(sample)])
-        {
-            continue;
-        }
-
-        int64_t best_label = std::numeric_limits<int64_t>::max();
-        for (int64_t other = 0; other < num_samples; ++other)
-        {
-            if (!is_core[static_cast<size_t>(other)])
-            {
-                continue;
-            }
-            const bool within_radius
-                = adjacency.enabled() ? adjacency.test(sample, other) : distance(sample, other) <= search_radius;
-            if (within_radius)
-            {
-                best_label = std::min(best_label, result.labels[static_cast<size_t>(other)]);
-            }
-        }
-        if (best_label != std::numeric_limits<int64_t>::max())
-        {
-            result.labels[static_cast<size_t>(sample)] = best_label;
-        }
-    }
-
-    return result;
+    };
+    return labelClusters(num_samples, isCore, visit);
 }
 
 [[nodiscard]] DBSCANResult dbscanBrute(const float *samples, int64_t num_samples, int64_t num_features,
@@ -291,77 +289,19 @@ template <typename Distance>
     auto index = detail::makeRadiusNeighborhoodIndex(samples, num_samples, num_features, config.algorithm,
                                                      config.leaf_size, config.metric, config.minkowski_p);
 
-    std::vector<uint8_t> is_core(static_cast<size_t>(num_samples), uint8_t{0});
-    DBSCANResult         result;
-    result.labels.assign(static_cast<size_t>(num_samples), int64_t{-1});
-    for (int64_t sample = 0; sample < num_samples; ++sample)
-    {
-        if (index->radiusNeighborCount(sample, config.eps, config.min_samples) >= config.min_samples)
-        {
-            is_core[static_cast<size_t>(sample)] = uint8_t{1};
-            result.core_sample_indices.push_back(sample);
-        }
-    }
-
-    UnionFind            union_find(num_samples);
     std::vector<int64_t> neighbors;
-    for (int64_t sample = 0; sample < num_samples; ++sample)
+    auto isCore = [&](int64_t i)
     {
-        if (!is_core[static_cast<size_t>(sample)])
-        {
-            continue;
-        }
-
-        index->radiusNeighbors(sample, config.eps, neighbors, false);
-        for (const int64_t other : neighbors)
-        {
-            if (other > sample && is_core[static_cast<size_t>(other)])
-            {
-                union_find.unite(sample, other);
-            }
-        }
-    }
-
-    std::vector<int64_t> component_labels(static_cast<size_t>(num_samples), int64_t{-1});
-    int64_t              next_label = 0;
-    for (int64_t sample = 0; sample < num_samples; ++sample)
+        return index->radiusNeighborCount(i, config.eps, config.min_samples) >= config.min_samples;
+    };
+    auto visit = [&](int64_t i, int64_t first, const auto &core, auto accept)
     {
-        if (!is_core[static_cast<size_t>(sample)])
-        {
-            continue;
-        }
-        const int64_t root = union_find.find(sample);
-        auto         &label = component_labels[static_cast<size_t>(root)];
-        if (label == -1)
-        {
-            label = next_label++;
-        }
-        result.labels[static_cast<size_t>(sample)] = label;
-    }
-
-    for (int64_t sample = 0; sample < num_samples; ++sample)
-    {
-        if (is_core[static_cast<size_t>(sample)])
-        {
-            continue;
-        }
-
-        int64_t best_label = std::numeric_limits<int64_t>::max();
-        index->radiusNeighbors(sample, config.eps, neighbors, false);
-        for (const int64_t other : neighbors)
-        {
-            if (is_core[static_cast<size_t>(other)])
-            {
-                best_label = std::min(best_label, result.labels[static_cast<size_t>(other)]);
-            }
-        }
-        if (best_label != std::numeric_limits<int64_t>::max())
-        {
-            result.labels[static_cast<size_t>(sample)] = best_label;
-        }
-    }
-
-    return result;
+        index->radiusNeighbors(i, config.eps, neighbors, false);
+        for (const auto j : neighbors)
+            if (j >= first && core[j])
+                accept(j);
+    };
+    return labelClusters(num_samples, isCore, visit);
 }
 
 void validateInputs(const float *samples, int64_t num_samples, int64_t num_features, const DBSCANConfig &config)

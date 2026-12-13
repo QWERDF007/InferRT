@@ -42,11 +42,23 @@ struct CondensedNode
     int64_t cluster_size{0};
 };
 
-struct PairwiseDistanceData
+size_t pairCount(size_t n)
 {
-    std::vector<double> distances;
-    std::vector<double> core_distances;
-};
+    if (n > std::numeric_limits<size_t>::max() / (n - 1))
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Too many samples for condensed distances");
+    return n * (n - 1) / 2;
+}
+
+template <typename Values>
+auto condensedDistance(const Values &values, size_t n)
+{
+    return [&values, n](size_t i, size_t j) -> double
+    {
+        if (i > j)
+            std::swap(i, j);
+        return i == j ? 0.0 : values[i * (2 * n - i - 1) / 2 + (j - i - 1)];
+    };
+}
 
 class LinkageUnionFind final
 {
@@ -197,6 +209,9 @@ private:
 
 void validateClusterConfig(int64_t num_samples, const HDBSCANConfig &config)
 {
+    if (config.cluster_selection_method != HDBSCANClusterSelectionMethod::Eom
+        && config.cluster_selection_method != HDBSCANClusterSelectionMethod::Leaf)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid HDBSCAN cluster selection method");
     if (num_samples <= 1)
     {
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "HDBSCAN requires more than one sample, got %lld",
@@ -302,129 +317,108 @@ private:
     std::vector<int64_t> max_indices_;
 };
 
-template <typename Distance>
-PairwiseDistanceData pairwiseDistancesAndCoreDistancesWithDistance(int64_t num_samples, int64_t min_samples,
-                                                                   double alpha_search_scale, Distance distance)
+template <typename Distance, typename Record>
+void scanPairRow(int64_t num_samples, int64_t lhs, int64_t rhs, int64_t stop, double alpha_search_scale,
+                 const Distance &distance, Record record)
 {
-    PairwiseDistanceData result;
-    result.distances.assign(static_cast<size_t>(num_samples * num_samples), 0.0);
-    result.core_distances.assign(static_cast<size_t>(num_samples), 0.0);
-
-    SmallestKDistances smallest(num_samples, min_samples);
-
-    for (int64_t lhs = 0; lhs < num_samples; ++lhs)
+    if constexpr (requires(const Distance &kernel, int64_t left, int64_t right) {
+                      kernel.canUseBlock4();
+                      kernel.block4(left, right);
+                  })
     {
-        int64_t rhs = lhs + 1;
-        if constexpr (requires(const Distance &kernel, int64_t left, int64_t right) {
-                          kernel.canUseBlock4();
-                          kernel.block4(left, right);
-                      })
+        if (distance.canUseBlock4())
         {
-            if (distance.canUseBlock4())
+            // Keep each pair in its original SIMD group, including the final scalar tail.
+            rhs = lhs + 1 + (rhs - lhs - 1) / 4 * 4;
+            const double inv_alpha_search_scale = 1.0 / alpha_search_scale;
+            for (; rhs < stop && rhs + 3 < num_samples; rhs += 4)
             {
-                const double inv_alpha_search_scale = 1.0 / alpha_search_scale;
-                for (; rhs + 3 < num_samples; rhs += 4)
-                {
-                    const auto   distances = distance.block4(lhs, rhs);
-                    const double d0        = distances.first * inv_alpha_search_scale;
-                    const double d1        = distances.second * inv_alpha_search_scale;
-                    const double d2        = distances.third * inv_alpha_search_scale;
-                    const double d3        = distances.fourth * inv_alpha_search_scale;
-                    result.distances[static_cast<size_t>(lhs * num_samples + rhs)]       = d0;
-                    result.distances[static_cast<size_t>(rhs * num_samples + lhs)]       = d0;
-                    result.distances[static_cast<size_t>(lhs * num_samples + rhs + 1)]   = d1;
-                    result.distances[static_cast<size_t>((rhs + 1) * num_samples + lhs)] = d1;
-                    result.distances[static_cast<size_t>(lhs * num_samples + rhs + 2)]   = d2;
-                    result.distances[static_cast<size_t>((rhs + 2) * num_samples + lhs)] = d2;
-                    result.distances[static_cast<size_t>(lhs * num_samples + rhs + 3)]   = d3;
-                    result.distances[static_cast<size_t>((rhs + 3) * num_samples + lhs)] = d3;
-                    smallest.update(lhs, d0);
-                    smallest.update(rhs, d0);
-                    smallest.update(lhs, d1);
-                    smallest.update(rhs + 1, d1);
-                    smallest.update(lhs, d2);
-                    smallest.update(rhs + 2, d2);
-                    smallest.update(lhs, d3);
-                    smallest.update(rhs + 3, d3);
-                }
+                const auto   distances = distance.block4(lhs, rhs);
+                record(lhs, rhs, distances.first * inv_alpha_search_scale);
+                record(lhs, rhs + 1, distances.second * inv_alpha_search_scale);
+                record(lhs, rhs + 2, distances.third * inv_alpha_search_scale);
+                record(lhs, rhs + 3, distances.fourth * inv_alpha_search_scale);
             }
         }
-        for (; rhs < num_samples; ++rhs)
-        {
-            const double search_distance = distance(lhs, rhs) / alpha_search_scale;
-            result.distances[static_cast<size_t>(lhs * num_samples + rhs)] = search_distance;
-            result.distances[static_cast<size_t>(rhs * num_samples + lhs)] = search_distance;
-            smallest.update(lhs, search_distance);
-            smallest.update(rhs, search_distance);
-        }
     }
-
-    for (int64_t sample = 0; sample < num_samples; ++sample)
+    for (; rhs < stop; ++rhs)
     {
-        result.core_distances[static_cast<size_t>(sample)] = smallest.coreDistance(sample);
+        record(lhs, rhs, distance(lhs, rhs) / alpha_search_scale);
+    }
+}
+
+// For modest k, sharing each distance between both endpoints beats recomputing it in strips.
+constexpr int64_t kMaxStreamingNeighbors = 160;
+constexpr int64_t kCoreRows = 32;
+
+template <typename Distance>
+std::vector<double> selectCoreDistances(int64_t n, int64_t k, double scale, const Distance &distance,
+                                        std::vector<double> *cache)
+{
+    std::vector<double> result(n);
+    std::vector<double> rows(static_cast<size_t>(n) * kCoreRows);
+    for (int64_t first = 0; first < n; first += kCoreRows)
+    {
+        const auto end = std::min(n, first + kCoreRows);
+        const auto row = [&](int64_t i) { return rows.data() + (i - first) * n; };
+
+        // Earlier rows have already contributed their upper triangle to the optional cache.
+        if (cache)
+        {
+            const auto stored = condensedDistance(*cache, n);
+            for (int64_t i = 0; i < first; ++i)
+                for (int64_t j = first; j < end; ++j)
+                    row(j)[i] = stored(i, j);
+        }
+        else
+        {
+            for (int64_t i = 0; i < first; ++i)
+                scanPairRow(n, i, first, end, scale, distance, [&](int64_t, int64_t j, double d)
+                {
+                    if (j >= first && j < end)
+                        row(j)[i] = d;
+                });
+        }
+
+        for (int64_t i = first; i < end; ++i)
+        {
+            row(i)[i] = 0;
+            scanPairRow(n, i, i + 1, n, scale, distance, [&](int64_t, int64_t j, double d)
+            {
+                row(i)[j] = d;
+                if (j < end)
+                    row(j)[i] = d;
+                if (cache)
+                    cache->push_back(d);
+            });
+            auto *values = row(i);
+            std::nth_element(values, values + k - 1, values + n);
+            result[i] = values[k - 1];
+        }
     }
     return result;
 }
 
-PairwiseDistanceData pairwiseDistancesAndCoreDistances(const float *samples, int64_t num_samples, int64_t num_features,
-                                                       int64_t min_samples, double alpha, ClusteringMetric metric,
-                                                       double minkowski_p)
-{
-    const double alpha_search_scale = detail::clusteringSearchRadius(alpha, metric, minkowski_p);
-    if (metric == ClusteringMetric::Cosine)
-    {
-        const auto inverse_norms = detail::cosineInverseNorms(samples, num_samples, num_features);
-        return pairwiseDistancesAndCoreDistancesWithDistance(
-            num_samples, min_samples, alpha_search_scale,
-            detail::SearchDistanceCalculator(samples, num_features, metric, minkowski_p, &inverse_norms));
-    }
-
-    return pairwiseDistancesAndCoreDistancesWithDistance(
-        num_samples, min_samples, alpha_search_scale,
-        detail::SearchDistanceCalculator(samples, num_features, metric, minkowski_p));
-}
-
 template <typename Distance>
 std::vector<double> bruteCoreSearchDistancesWithDistance(int64_t num_samples, int64_t min_samples,
-                                                         double alpha_search_scale, Distance distance)
+                                                         double alpha_search_scale, Distance distance,
+                                                         std::vector<double> *cache = nullptr)
 {
+    if (min_samples == 1 && !cache)
+        return std::vector<double>(num_samples, 0.0);
+    if (min_samples > kMaxStreamingNeighbors)
+        return selectCoreDistances(num_samples, min_samples, alpha_search_scale, distance, cache);
+
     SmallestKDistances smallest(num_samples, min_samples);
-    for (int64_t lhs = 0; lhs < num_samples; ++lhs)
+    const auto record = [&](int64_t i, int64_t j, double d)
     {
-        int64_t rhs = lhs + 1;
-        if constexpr (requires(const Distance &kernel, int64_t left, int64_t right) {
-                          kernel.canUseBlock4();
-                          kernel.block4(left, right);
-                      })
-        {
-            if (distance.canUseBlock4())
-            {
-                const double inv_alpha_search_scale = 1.0 / alpha_search_scale;
-                for (; rhs + 3 < num_samples; rhs += 4)
-                {
-                    const auto   distances = distance.block4(lhs, rhs);
-                    const double d0        = distances.first * inv_alpha_search_scale;
-                    const double d1        = distances.second * inv_alpha_search_scale;
-                    const double d2        = distances.third * inv_alpha_search_scale;
-                    const double d3        = distances.fourth * inv_alpha_search_scale;
-                    smallest.update(lhs, d0);
-                    smallest.update(rhs, d0);
-                    smallest.update(lhs, d1);
-                    smallest.update(rhs + 1, d1);
-                    smallest.update(lhs, d2);
-                    smallest.update(rhs + 2, d2);
-                    smallest.update(lhs, d3);
-                    smallest.update(rhs + 3, d3);
-                }
-            }
-        }
-        for (; rhs < num_samples; ++rhs)
-        {
-            const double search_distance = distance(lhs, rhs) / alpha_search_scale;
-            smallest.update(lhs, search_distance);
-            smallest.update(rhs, search_distance);
-        }
-    }
+        if (cache)
+            cache->push_back(d);
+        smallest.update(i, d);
+        smallest.update(j, d);
+    };
+    for (int64_t lhs = 0; lhs < num_samples; ++lhs)
+        scanPairRow(num_samples, lhs, lhs + 1, num_samples, alpha_search_scale, distance, record);
 
     std::vector<double> result(static_cast<size_t>(num_samples), 0.0);
     for (int64_t sample = 0; sample < num_samples; ++sample)
@@ -436,7 +430,7 @@ std::vector<double> bruteCoreSearchDistancesWithDistance(int64_t num_samples, in
 
 std::vector<double> bruteCoreSearchDistances(const float *samples, int64_t num_samples, int64_t num_features,
                                              int64_t min_samples, double alpha, ClusteringMetric metric,
-                                             double minkowski_p)
+                                             double minkowski_p, std::vector<double> *cache)
 {
     const double alpha_search_scale = detail::clusteringSearchRadius(alpha, metric, minkowski_p);
     if (metric == ClusteringMetric::Cosine)
@@ -444,12 +438,12 @@ std::vector<double> bruteCoreSearchDistances(const float *samples, int64_t num_s
         const auto inverse_norms = detail::cosineInverseNorms(samples, num_samples, num_features);
         return bruteCoreSearchDistancesWithDistance(
             num_samples, min_samples, alpha_search_scale,
-            detail::SearchDistanceCalculator(samples, num_features, metric, minkowski_p, &inverse_norms));
+            detail::SearchDistanceCalculator(samples, num_features, metric, minkowski_p, &inverse_norms), cache);
     }
 
     return bruteCoreSearchDistancesWithDistance(
         num_samples, min_samples, alpha_search_scale,
-        detail::SearchDistanceCalculator(samples, num_features, metric, minkowski_p));
+        detail::SearchDistanceCalculator(samples, num_features, metric, minkowski_p), cache);
 }
 
 [[nodiscard]] bool useMatrixFreeBrute(ClusteringMetric metric, double minkowski_p)
@@ -497,77 +491,6 @@ std::vector<double> coreSearchDistances(const float *samples, int64_t num_sample
 double outputReachability(double search_distance, ClusteringMetric metric, double minkowski_p)
 {
     return detail::clusteringOutputDistance(search_distance, metric, minkowski_p);
-}
-
-double mutualReachabilitySearch(const float *samples, const std::vector<double> &core_search_distances, int64_t lhs,
-                                int64_t rhs, int64_t num_features, double alpha_search_scale, ClusteringMetric metric,
-                                double minkowski_p)
-{
-    return max3(core_search_distances[static_cast<size_t>(lhs)], core_search_distances[static_cast<size_t>(rhs)],
-                detail::clusteringSearchDistance(samples, lhs, rhs, num_features, metric, minkowski_p)
-                    / alpha_search_scale);
-}
-
-double mutualReachabilityFromMatrix(const std::vector<double> &distances, const std::vector<double> &core_distances,
-                                    int64_t num_samples, int64_t lhs, int64_t rhs)
-{
-    return max3(core_distances[static_cast<size_t>(lhs)], core_distances[static_cast<size_t>(rhs)],
-                distances[static_cast<size_t>(lhs * num_samples + rhs)]);
-}
-
-std::vector<MSTEdge> minimumSpanningTreeFromDistances(const std::vector<double> &distances,
-                                                      const std::vector<double> &core_distances, int64_t num_samples,
-                                                      ClusteringMetric metric, double minkowski_p)
-{
-    std::vector<MSTEdge> mst;
-    mst.reserve(static_cast<size_t>(num_samples - 1));
-
-    OrderedUnvisitedNodes unvisited(num_samples);
-    std::vector<double>   min_reachability(static_cast<size_t>(num_samples), std::numeric_limits<double>::infinity());
-    std::vector<int64_t>  current_sources(static_cast<size_t>(num_samples), int64_t{1});
-
-    int64_t current_node = 0;
-    for (int64_t edge_index = 0; edge_index < num_samples - 1; ++edge_index)
-    {
-        unvisited.remove(current_node);
-
-        double  new_reachability = std::numeric_limits<double>::max();
-        int64_t source_node      = 0;
-        int64_t new_node         = 0;
-
-        for (int64_t next_node = unvisited.first(); next_node >= 0; next_node = unvisited.next(next_node))
-        {
-            const double  next_node_min_reach = min_reachability[static_cast<size_t>(next_node)];
-            const int64_t next_node_source    = current_sources[static_cast<size_t>(next_node)];
-            const double  reachability
-                = mutualReachabilityFromMatrix(distances, core_distances, num_samples, current_node, next_node);
-
-            if (reachability < next_node_min_reach)
-            {
-                min_reachability[static_cast<size_t>(next_node)] = reachability;
-                current_sources[static_cast<size_t>(next_node)]  = current_node;
-                if (reachability < new_reachability)
-                {
-                    new_reachability = reachability;
-                    source_node      = current_node;
-                    new_node         = next_node;
-                }
-            }
-            else if (next_node_min_reach < new_reachability)
-            {
-                new_reachability = next_node_min_reach;
-                source_node      = next_node_source;
-                new_node         = next_node;
-            }
-        }
-
-        mst.push_back({source_node, new_node, outputReachability(new_reachability, metric, minkowski_p)});
-        current_node = new_node;
-    }
-
-    std::stable_sort(mst.begin(), mst.end(),
-                     [](const MSTEdge &lhs, const MSTEdge &rhs) { return lhs.distance < rhs.distance; });
-    return mst;
 }
 
 template <typename Distance>
@@ -1370,22 +1293,18 @@ HDBSCANResult hdbscan(const float *samples, int64_t num_samples, int64_t num_fea
             const auto condensed_tree = condenseTree(linkage, config.min_cluster_size);
             return getClusters(condensed_tree, config);
         }
-        if (useMatrixFreeBrute(config.metric, config.minkowski_p))
-        {
-            const auto core_search_distances = bruteCoreSearchDistances(samples, num_samples, num_features,
-                                                                        min_samples, config.alpha, config.metric,
-                                                                        config.minkowski_p);
-            const auto mst = minimumSpanningTree(samples, num_samples, num_features, config.alpha, config.metric,
-                                                 config.minkowski_p, core_search_distances);
-            const auto linkage        = makeSingleLinkage(mst, num_samples);
-            const auto condensed_tree = condenseTree(linkage, config.min_cluster_size);
-            return getClusters(condensed_tree, config);
-        }
-
-        const auto pairwise = pairwiseDistancesAndCoreDistances(samples, num_samples, num_features, min_samples,
-                                                                config.alpha, config.metric, config.minkowski_p);
-        const auto mst = minimumSpanningTreeFromDistances(pairwise.distances, pairwise.core_distances, num_samples,
-                                                          config.metric, config.minkowski_p);
+        // Expensive metrics reuse the exact scaled distances from the core pass, once per unordered pair.
+        std::vector<double> packed;
+        const bool cache = !useMatrixFreeBrute(config.metric, config.minkowski_p);
+        if (cache)
+            packed.reserve(pairCount(num_samples));
+        const auto core = bruteCoreSearchDistances(samples, num_samples, num_features, min_samples, config.alpha,
+                                                   config.metric, config.minkowski_p, cache ? &packed : nullptr);
+        const auto mst = cache
+            ? minimumSpanningTreeWithDistance(num_samples, 1.0, config.metric, config.minkowski_p, core,
+                                              condensedDistance(packed, num_samples))
+            : minimumSpanningTree(samples, num_samples, num_features, config.alpha, config.metric, config.minkowski_p,
+                                  core);
         const auto linkage        = makeSingleLinkage(mst, num_samples);
         const auto condensed_tree = condenseTree(linkage, config.min_cluster_size);
         return getClusters(condensed_tree, config);
@@ -1417,15 +1336,10 @@ HDBSCANResult hdbscanPrecomputed(std::span<const float> distances, int64_t num_s
 {
     validateClusterConfig(num_samples, config);
     const auto n = static_cast<size_t>(num_samples);
-    if (n > std::numeric_limits<size_t>::max() / (n - 1) || distances.size() != n * (n - 1) / 2
+    if (distances.size() != pairCount(n)
         || std::any_of(distances.begin(), distances.end(), [](float d) { return !std::isfinite(d) || d < 0; }))
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid condensed distance matrix");
-    const auto distance = [&](size_t i, size_t j) -> double
-    {
-        if (i > j)
-            std::swap(i, j);
-        return i == j ? 0.0 : distances[distances.size() - (n - i) * (n - i - 1) / 2 + j - i - 1];
-    };
+    const auto distance = condensedDistance(distances, n);
     const auto k    = config.min_samples ? config.min_samples : config.min_cluster_size;
     const auto core = bruteCoreSearchDistancesWithDistance(num_samples, k, config.alpha, distance);
     // Distances are already in output units; Manhattan uses the identity reachability transform.

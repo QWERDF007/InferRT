@@ -195,3 +195,12 @@ TEST(IntegralFunctionEdgeCaseTest, RejectsStrideOverflow)
         cv::Size(std::numeric_limits<int>::max(), 3), 3, nullptr);
     EXPECT_EQ(ret, IRT_ERROR_INVALID_ARGUMENT);
 }
+
+TEST(IntegralFunctionEdgeCaseTest, RejectsPotentialUint32SumOverflowBeforeLaunch)
+{
+    // 4096 x 4113 all-white pixels exceed UINT32_MAX in a single channel.
+    uint8_t src{};
+    uint32_t dst{};
+    EXPECT_EQ((irt::cvcuda::integral<uint8_t, uint32_t>(&src, &dst, {4096, 4113}, 1, nullptr)),
+              IRT_ERROR_INVALID_ARGUMENT);
+}

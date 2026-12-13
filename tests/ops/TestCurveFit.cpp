@@ -4,6 +4,7 @@
 #include <inferrt/ops/BezierFit.hpp>
 
 #include <cmath>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -18,6 +19,32 @@ void expectNearVector(const std::vector<float> &actual, const std::vector<float>
 }
 
 } // namespace
+
+TEST(CurveFitTest, ChordLengthsAreIndependentOfUnits)
+{
+    for (float unit : {1.e-30f, 1.f, std::numeric_limits<float>::max()})
+    {
+        const float points[]{-unit, unit, 0};
+        const std::vector<float> expected{0, 2.f / 3, 1};
+        expectNearVector(irt::ops::chordLengthParameters(points, 3, 1), expected, 1.e-7f);
+        expectNearVector(irt::ops::splPrep(points, 3, 1, 0, 1).parameters, expected, 1.e-7f);
+    }
+    const float constant[]{7, 7, 7};
+    expectNearVector(irt::ops::chordLengthParameters(constant, 3, 1), {0, 0.5f, 1}, 0);
+}
+
+TEST(BezierFitTest, ResolvesClusteredParametersButRejectsRankDeficiency)
+{
+    // u^3 has Bernstein coefficients [0, 0, 0, 1]. All sample coordinates are exact binary fractions.
+    const float u[]{0, 1.f / 4096, 2.f / 4096, 3.f / 4096};
+    const float y[]{0, 0x1p-36f, 8 * 0x1p-36f, 27 * 0x1p-36f};
+    const auto fit = irt::ops::fitBezierCurve(y, 4, 1, 3, u);
+    expectNearVector(fit.control_points, {0, 0, 0, 1}, 1.e-6f);
+    EXPECT_LT(fit.residual_sum_squares, 1.e-32);
+
+    const float repeated[]{0, 0.25f, 0.25f, 1};
+    EXPECT_THROW((void)irt::ops::fitBezierCurve(y, 4, 1, 3, repeated), irt::Exception);
+}
 
 TEST(BezierFitTest, RecoversQuadraticBezierWithExplicitParameters)
 {
@@ -50,6 +77,17 @@ TEST(BezierFitTest, UsesChordLengthParametersByDefault)
     const auto params = irt::ops::chordLengthParameters(points.data(), 3, 2);
 
     expectNearVector(params, {0.0F, 0.625F, 1.0F}, 1.0e-6F);
+}
+
+TEST(CurveFitTest, RejectsUnrepresentableCoefficients)
+{
+    const float m = std::numeric_limits<float>::max();
+    const float u[]{0, 0.25f, 0.75f, 1};
+    const float y[]{m, -m, m, -m};
+    EXPECT_THROW((void)irt::ops::makeInterpSpline(u, y, 4, 1, 3), irt::Exception);
+    EXPECT_THROW((void)irt::ops::splPrep(y, 4, 1, 0, 3, u), irt::Exception);
+    EXPECT_THROW((void)irt::ops::splPrep(y, 4, 1, 1, 3, u), irt::Exception);
+    EXPECT_THROW((void)irt::ops::fitBezierCurve(y, 4, 1, 3, u), irt::Exception);
 }
 
 TEST(BSplineInterpTest, LinearSplineInterpolatesSamples)
@@ -136,6 +174,17 @@ TEST(SplPrepTest, SmoothingHonorsResidualBudget)
     EXPECT_GT(spline.residual_sum_squares, 1.0e-5);
     EXPECT_LE(spline.residual_sum_squares, static_cast<double>(smoothing) * 1.001 + 1.0e-6);
     EXPECT_NEAR(spline.residual_sum_squares, residual, 1.0e-5);
+}
+
+TEST(CurveFitTest, RejectsInvalidOutputSizesBeforeAllocation)
+{
+    const float controls[]{0, 1};
+    const float knots[]{0, 0, 1, 1};
+    for (const auto count : {int64_t{-1}, std::numeric_limits<int64_t>::max()})
+    {
+        EXPECT_THROW((void)irt::ops::evaluateBezierCurve(controls, 2, 1, nullptr, count), irt::Exception);
+        EXPECT_THROW((void)irt::ops::evaluateBSpline(knots, 4, controls, 2, 1, 1, nullptr, count), irt::Exception);
+    }
 }
 
 TEST(CurveFitTest, RejectsInvalidArguments)

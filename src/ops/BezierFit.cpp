@@ -1,3 +1,5 @@
+#include "priv/CurveStorage.hpp"
+
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/ops/BezierFit.hpp>
 
@@ -11,21 +13,12 @@ namespace {
 
 void validatePointMatrix(const float *points, int64_t num_points, int64_t num_dims)
 {
-    if (num_points < 0)
-    {
-        throw Exception(Status::ERROR_INVALID_ARGUMENT, "num_points must be non-negative, got %lld",
-                        static_cast<long long>(num_points));
-    }
-    if (num_dims <= 0)
-    {
-        throw Exception(Status::ERROR_INVALID_ARGUMENT, "num_dims must be positive, got %lld",
-                        static_cast<long long>(num_dims));
-    }
+    const auto count = detail::curveElements(num_points, num_dims);
     if (num_points > 0 && points == nullptr)
     {
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "points must not be null");
     }
-    for (int64_t i = 0; i < num_points * num_dims; ++i)
+    for (size_t i = 0; i < count; ++i)
     {
         if (!std::isfinite(points[i]))
         {
@@ -73,6 +66,15 @@ void fillBernsteinBasis(int degree, double u, double *basis)
     }
 
     const double one_minus_u = 1.0 - u;
+    if (degree == 3)
+    {
+        const double v = one_minus_u;
+        basis[0] = v * v * v;
+        basis[1] = 3 * v * v * u;
+        basis[2] = 3 * v * u * u;
+        basis[3] = u * u * u;
+        return;
+    }
     basis[0]                 = 1.0;
     for (int j = 1; j <= degree; ++j)
     {
@@ -87,94 +89,34 @@ void fillBernsteinBasis(int degree, double u, double *basis)
     }
 }
 
-std::vector<int> factorLinearSystem(std::vector<double> &matrix, int size, const char *singular_message)
+// Reduce [previous R | Q^T y] stacked above a block of fresh observations.
+// Columns are contiguous. Each reflector acts on every remaining coordinate.
+void reduceBlock(double *matrix, size_t stride, size_t rows, size_t controls, size_t width)
 {
-    std::vector<int> pivots(static_cast<size_t>(size));
-    for (int pivot = 0; pivot < size; ++pivot)
+    for (size_t i = 0; i < controls; ++i)
     {
-        int    best_row = pivot;
-        double best_abs = std::abs(matrix[static_cast<size_t>(pivot) * size + pivot]);
-        for (int row = pivot + 1; row < size; ++row)
+        auto *v = matrix + i * stride;
+        double squared = 0;
+        for (size_t r = i; r < rows; ++r)
+            squared += v[r] * v[r];
+        if (squared == 0)
+            continue;
+        const double diagonal = -std::copysign(std::sqrt(squared), v[i]);
+        v[i] -= diagonal;
+        const double divisor = -diagonal * v[i];
+        for (size_t j = i + 1; j < width; ++j)
         {
-            const double value_abs = std::abs(matrix[static_cast<size_t>(row) * size + pivot]);
-            if (value_abs > best_abs)
-            {
-                best_abs = value_abs;
-                best_row = row;
-            }
+            auto *column = matrix + j * stride;
+            double dot = 0;
+            for (size_t r = i; r < rows; ++r)
+                dot += v[r] * column[r];
+            const double scale = dot / divisor;
+            for (size_t r = i; r < rows; ++r)
+                column[r] -= scale * v[r];
         }
-        if (best_abs <= std::numeric_limits<double>::epsilon())
-        {
-            throw Exception(Status::ERROR_INVALID_ARGUMENT, singular_message);
-        }
-        pivots[static_cast<size_t>(pivot)] = best_row;
-        if (best_row != pivot)
-        {
-            for (int col = 0; col < size; ++col)
-            {
-                std::swap(matrix[static_cast<size_t>(pivot) * size + col],
-                          matrix[static_cast<size_t>(best_row) * size + col]);
-            }
-        }
-
-        const double pivot_value = matrix[static_cast<size_t>(pivot) * size + pivot];
-        for (int row = pivot + 1; row < size; ++row)
-        {
-            const double factor = matrix[static_cast<size_t>(row) * size + pivot] / pivot_value;
-            if (factor == 0.0)
-            {
-                continue;
-            }
-            matrix[static_cast<size_t>(row) * size + pivot] = factor;
-            for (int col = pivot + 1; col < size; ++col)
-            {
-                matrix[static_cast<size_t>(row) * size + col]
-                    -= factor * matrix[static_cast<size_t>(pivot) * size + col];
-            }
-        }
+        v[i] = diagonal;
+        std::fill(v + i + 1, v + controls, 0.0);
     }
-    return pivots;
-}
-
-void solveFactoredLinearSystem(const std::vector<double> &matrix, const std::vector<int> &pivots, double *rhs,
-                               int size)
-{
-    for (int pivot = 0; pivot < size; ++pivot)
-    {
-        const int best_row = pivots[static_cast<size_t>(pivot)];
-        if (best_row != pivot)
-        {
-            std::swap(rhs[pivot], rhs[best_row]);
-        }
-    }
-
-    for (int row = 0; row < size; ++row)
-    {
-        double value = rhs[row];
-        for (int col = 0; col < row; ++col)
-        {
-            value -= matrix[static_cast<size_t>(row) * size + col] * rhs[col];
-        }
-        rhs[row] = value;
-    }
-
-    for (int row = size - 1; row >= 0; --row)
-    {
-        double value = rhs[row];
-        for (int col = row + 1; col < size; ++col)
-        {
-            value -= matrix[static_cast<size_t>(row) * size + col] * rhs[col];
-        }
-        rhs[row] = value / matrix[static_cast<size_t>(row) * size + row];
-    }
-}
-
-std::vector<double> solveLinearSystem(std::vector<double> matrix, std::vector<double> rhs, int size)
-{
-    const auto pivots = factorLinearSystem(
-        matrix, size, "Bezier least-squares system is singular; provide more distinct samples or lower degree");
-    solveFactoredLinearSystem(matrix, pivots, rhs.data(), size);
-    return rhs;
 }
 
 } // namespace
@@ -188,8 +130,7 @@ std::vector<float> chordLengthParameters(const float *points, int64_t num_points
         return parameters;
     }
 
-    double total = 0.0;
-    for (int64_t i = 1; i < num_points; ++i)
+    const auto length = [&](int64_t i)
     {
         double squared = 0.0;
         for (int64_t dim = 0; dim < num_dims; ++dim)
@@ -198,22 +139,19 @@ std::vector<float> chordLengthParameters(const float *points, int64_t num_points
                               - static_cast<double>(points[(i - 1) * num_dims + dim]);
             squared += diff * diff;
         }
-        total += std::sqrt(squared);
-        parameters[static_cast<size_t>(i)] = static_cast<float>(total);
-    }
+        return std::sqrt(squared);
+    };
 
-    if (total <= std::numeric_limits<double>::epsilon())
-    {
-        for (int64_t i = 0; i < num_points; ++i)
-        {
-            parameters[static_cast<size_t>(i)] = static_cast<float>(static_cast<double>(i) / (num_points - 1));
-        }
-        return parameters;
-    }
+    double total = 0;
+    for (int64_t i = 1; i < num_points; ++i)
+        total += length(i);
 
-    for (auto &value : parameters)
+    // Normalize before narrowing. Even a single chord can exceed the float range.
+    double prefix = 0;
+    for (int64_t i = 1; i < num_points - 1; ++i)
     {
-        value = static_cast<float>(static_cast<double>(value) / total);
+        prefix += length(i);
+        parameters[i] = static_cast<float>(total == 0 ? static_cast<double>(i) / (num_points - 1) : prefix / total);
     }
     parameters.front() = 0.0f;
     parameters.back()  = 1.0f;
@@ -235,67 +173,66 @@ BezierFitResult fitBezierCurve(const float *points, int64_t num_points, int64_t 
                         static_cast<long long>(num_points), degree);
     }
 
-    std::vector<float> owned_parameters;
-    if (parameters == nullptr)
-    {
-        owned_parameters = chordLengthParameters(points, num_points, num_dims);
-        parameters       = owned_parameters.data();
-    }
-    else
-    {
-        validateParameters(parameters, num_points);
-    }
-
-    const int           control_count = degree + 1;
-    std::vector<double> ata(static_cast<size_t>(control_count) * control_count, 0.0);
-    std::vector<double> aty_matrix(static_cast<size_t>(num_dims) * control_count, 0.0);
-    std::vector<double> basis_values(static_cast<size_t>(num_points) * control_count);
-    std::vector<double> basis(static_cast<size_t>(control_count));
-    for (int64_t sample = 0; sample < num_points; ++sample)
-    {
-        fillBernsteinBasis(degree, static_cast<double>(parameters[sample]), basis.data());
-        for (int row = 0; row < control_count; ++row)
-        {
-            basis_values[static_cast<size_t>(sample) * control_count + row] = basis[static_cast<size_t>(row)];
-            for (int col = 0; col < control_count; ++col)
-            {
-                ata[static_cast<size_t>(row) * control_count + col]
-                    += basis[static_cast<size_t>(row)] * basis[static_cast<size_t>(col)];
-            }
-            for (int64_t dim = 0; dim < num_dims; ++dim)
-            {
-                aty_matrix[static_cast<size_t>(dim) * control_count + row]
-                    += basis[static_cast<size_t>(row)]
-                     * static_cast<double>(points[static_cast<size_t>(sample) * num_dims + dim]);
-            }
-        }
-    }
-
     BezierFitResult result;
     result.degree     = degree;
     result.dimensions = num_dims;
-    result.parameters.assign(parameters, parameters + num_points);
-    result.control_points.resize(static_cast<size_t>(control_count) * num_dims);
-
-    auto       lu     = ata;
-    const auto pivots = factorLinearSystem(
-        lu, control_count, "Bezier least-squares system is singular; provide more distinct samples or lower degree");
-    std::vector<double> aty(static_cast<size_t>(control_count));
-    for (int64_t dim = 0; dim < num_dims; ++dim)
+    if (parameters)
     {
-        std::copy_n(aty_matrix.data() + static_cast<size_t>(dim) * control_count,
-                    static_cast<size_t>(control_count), aty.data());
-        solveFactoredLinearSystem(lu, pivots, aty.data(), control_count);
-        for (int row = 0; row < control_count; ++row)
+        validateParameters(parameters, num_points);
+        result.parameters.assign(parameters, parameters + num_points);
+    }
+    else
+    {
+        result.parameters = chordLengthParameters(points, num_points, num_dims);
+    }
+
+    const int control_count = checkedSizeToInt(static_cast<size_t>(degree) + 1, "Bezier controls");
+    const size_t width = static_cast<size_t>(control_count) + num_dims;
+    constexpr int64_t block_size = 256;
+    const size_t stride = static_cast<size_t>(control_count) + std::min(num_points, block_size);
+    std::vector<double> matrix(checkedSizeMul(width, stride, "Bezier QR workspace"));
+    std::vector<double> row(control_count);
+    for (int64_t first = 0; first < num_points; first += block_size)
+    {
+        const int64_t count = std::min(block_size, num_points - first);
+        for (int64_t r = 0; r < count; ++r)
         {
-            result.control_points[static_cast<size_t>(row) * num_dims + dim]
-                = static_cast<float>(aty[static_cast<size_t>(row)]);
+            fillBernsteinBasis(degree, result.parameters[first + r], row.data());
+            auto *dest = matrix.data() + control_count + r;
+            for (int i = 0; i < control_count; ++i)
+                dest[i * stride] = row[i];
+            for (int64_t dim = 0; dim < num_dims; ++dim)
+                dest[(control_count + dim) * stride] = points[(first + r) * num_dims + dim];
+        }
+        reduceBlock(matrix.data(), stride, control_count + count, control_count, width);
+    }
+
+    result.control_points.resize(static_cast<size_t>(control_count) * num_dims);
+    const double tolerance = std::numeric_limits<double>::epsilon() * control_count * std::sqrt(double(num_points));
+    for (int i = control_count - 1; i >= 0; --i)
+    {
+        const double diagonal = matrix[i * stride + i];
+        if (std::abs(diagonal) <= tolerance)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT,
+                            "Bezier least-squares system is singular; provide more distinct samples or lower degree");
+        for (size_t j = control_count; j < width; ++j)
+        {
+            double value = matrix[j * stride + i];
+            for (int k = i + 1; k < control_count; ++k)
+                value -= matrix[k * stride + i] * matrix[j * stride + k];
+            value /= diagonal;
+            matrix[j * stride + i] = value;
+            if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Bezier control point exceeds float range");
+            result.control_points[i * num_dims + (j - control_count)] = static_cast<float>(value);
         }
     }
 
+    // Report the residual of the returned float controls, not of the double precision solve.
     for (int64_t sample = 0; sample < num_points; ++sample)
     {
-        const auto *sample_basis = basis_values.data() + static_cast<size_t>(sample) * control_count;
+        fillBernsteinBasis(degree, result.parameters[sample], row.data());
+        const auto *sample_basis = row.data();
         for (int64_t dim = 0; dim < num_dims; ++dim)
         {
             double fitted = 0.0;
@@ -314,6 +251,8 @@ BezierFitResult fitBezierCurve(const float *points, int64_t num_points, int64_t 
 void evaluateBezierCurve(const float *control_points, int64_t num_control_points, int64_t num_dims,
                          const float *parameters, int64_t num_parameters, float *output)
 {
+    detail::curveElements(num_parameters, num_dims);
+    const int count = checkedSizeToInt(checkedInt64ToSize(num_control_points, "Bezier controls"), "Bezier controls");
     validatePointMatrix(control_points, num_control_points, num_dims);
     validateParameters(parameters, num_parameters);
     if (num_control_points < 2)
@@ -325,7 +264,7 @@ void evaluateBezierCurve(const float *control_points, int64_t num_control_points
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "output must not be null");
     }
 
-    const int degree = static_cast<int>(num_control_points - 1);
+    const int degree = count - 1;
     std::vector<double> basis(static_cast<size_t>(num_control_points));
     for (int64_t sample = 0; sample < num_parameters; ++sample)
     {
@@ -345,7 +284,7 @@ void evaluateBezierCurve(const float *control_points, int64_t num_control_points
 std::vector<float> evaluateBezierCurve(const float *control_points, int64_t num_control_points, int64_t num_dims,
                                        const float *parameters, int64_t num_parameters)
 {
-    std::vector<float> output(static_cast<size_t>(num_parameters) * num_dims);
+    std::vector<float> output(detail::curveElements(num_parameters, num_dims));
     evaluateBezierCurve(control_points, num_control_points, num_dims, parameters, num_parameters, output.data());
     return output;
 }

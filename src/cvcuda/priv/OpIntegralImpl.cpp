@@ -3,6 +3,8 @@
 #include <inferrt/core/Exception.hpp>
 
 #include <cstdint>
+#include <limits>
+#include <type_traits>
 
 namespace irt::cvcuda::priv {
 
@@ -27,6 +29,11 @@ void IntegralImpl<T, CT>::operator()(const T *d_src, CT *d_dst, const int2 ssize
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid channel count (must be 1 or 3)");
     }
 
+    if (ssize.y == INT_MAX)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Integral output height exceeds int range");
+    if constexpr (std::is_integral_v<CT>)
+        if (uint64_t(ssize.x) * ssize.y > std::numeric_limits<CT>::max() / std::numeric_limits<T>::max())
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Integral sum can exceed destination range");
     RunIntegral(d_src, d_dst, ssize, sstride, CH, stream);
 }
 
