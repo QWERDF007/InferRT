@@ -26,7 +26,8 @@ class DocumentationToolingTests(unittest.TestCase):
             self.assertEqual(len(staged["components"]), 10)
             self.assertGreaterEqual(staged["model_count"], 156)
             self.assertEqual(staged["preset_count"], 4)
-            self.assertEqual(staged["sample_count"], 17)
+            self.assertEqual(staged["sample_count"], 18)
+            self.assertIn("inferrt_sample_graph", (staged_dir / "samples/index.md").read_text(encoding="utf-8"))
             for md in staged_dir.rglob("*.md"):
                 text = md.read_text(encoding="utf-8")
                 self.assertNotIn("<!-- AUTO_", text, f"unexpanded marker in {md}")
@@ -43,6 +44,12 @@ class DocumentationToolingTests(unittest.TestCase):
         self.assertEqual(len(keys), len(set(keys)))
         self.assertTrue(all(keys))
         self.assertEqual({m["family"] for m in models}, set(docs.FAMILY_META.keys()))
+        aliases = {m["key"]: m["alias_of"] for m in models}
+        self.assertEqual(aliases["sam2"], "sam2_hiera_large")
+        self.assertEqual(aliases["yolov8-seg"], "yolov8n_seg")
+        self.assertIsNone(aliases["vit_small_patch16_dinov3"])
+        for target in filter(None, aliases.values()):
+            self.assertIsNone(aliases[target])
 
     def test_source_drift_fails_fast(self) -> None:
         import tempfile
@@ -87,6 +94,7 @@ class DocumentationToolingTests(unittest.TestCase):
             inc_core = install / "include/inferrt/core"
             inc_core.mkdir(parents=True)
             (inc_core / "Tensor.hpp").write_bytes(header_bytes)
+            inc_core.with_suffix(".hpp").write_bytes(header_bytes)
             (inc_core / "Export.h").write_text("// generated\n", encoding="utf-8")
             (inc_core / "VersionDef.h").write_text("// generated\n", encoding="utf-8")
 
@@ -102,6 +110,7 @@ class DocumentationToolingTests(unittest.TestCase):
                         "title": "核心契约",
                         "url": "components/core.html",
                         "headers": [
+                            {"kind": "public_header", "rel_path": "inferrt/core.hpp", "sha256": header_sha},
                             {"kind": "public_header", "rel_path": "inferrt/core/Tensor.hpp", "sha256": header_sha}
                         ],
                     }
@@ -113,6 +122,13 @@ class DocumentationToolingTests(unittest.TestCase):
             (site / "searchindex.js").write_text("Search.setIndex({});", encoding="utf-8")
             (site / "components/core.html").write_text("<html><body>core</body></html>", encoding="utf-8")
 
+            self.assertEqual([], docs.verify_documentation_integrity(site, install_dir=install))
+
+            inventory = install / "share/InferRT/components.json"
+            inventory.parent.mkdir(parents=True)
+            inventory.write_text('{"core":["Missing.hpp"]}', encoding="utf-8")
+            self.assertTrue(docs.verify_documentation_integrity(site, install_dir=install))
+            inventory.write_text('{"core":["Tensor.hpp"]}', encoding="utf-8")
             self.assertEqual([], docs.verify_documentation_integrity(site, install_dir=install))
 
             # 注入多种合规违例

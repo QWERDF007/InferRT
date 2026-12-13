@@ -23,15 +23,52 @@
 | 测试报告门禁 | `tools/validate_test_report.py` | 解析 JUnit XML，强制校验执行数、零失败、必测用例与 `--allow-skip-regex` 允许列表。 |
 | 离线文档门禁 | `tools/build_docs.py --check-only` | 校验离线 HTML 链接/锚点/资源，并逐文件核对安装包 `include/inferrt/` 公共头 SHA-256。 |
 
+## 分代发布与故障恢复
+
+开启测试并构建 TensorRT 或检索组件后，运行 `ctest --test-dir build/full -C Release -R inferrt_test_generation_recovery --output-on-failure`。
+`tests/packaging/generation_recovery.cmake` 让写进程在封存后、切换 `CURRENT` 前退出。新进程先读旧版，再提交新版，并确认旧读者仍可读。测试使用小文件覆盖 Faiss、DINO、引擎和可移植图共用的发布协议，载荷内容由各组件单独校验。
+
+Linux 上可在允许非特权用户命名空间的环境中额外验证磁盘写满。按实际构建目录替换下列路径。
+
+```bash
+cmake --build build/full --target inferrt_generation_probe
+bash tests/packaging/check_disk_full.sh build/full/bin/inferrt_generation_probe
+```
+
+脚本在私有挂载空间内创建 1 MiB 的 tmpfs。挂载失败即停止。每种格式分别检查两种情况。元数据写失败后，即使腾出空间也不能直接发布该候选。载荷写满后进程退出，下次写入须先回收无主候选，再完成提交。这些检查不覆盖物理断电。
+
+### Linux 提交持久性
+
+首次建库或准备构建缓存时，SDK 从已有目录开始逐级创建缺失的目录，每新增一级就同步它的父目录。同步失败会中止本次目录准备，并尝试撤销本次新建的空目录。已存在的上级目录由调用方负责持久化。Linux 恢复测试在两条路径上分别向三级父目录连续注入两次 `fsync` 错误，再解除故障验证首次提交。
+
+测试还分别向重命名涉及的两个目录注入一次 `fsync` 错误。指针已经切换时，新版本仍可见，清理延迟到后续成功提交。此时不能保证重启后一定看到新版本。
+
+在允许 loop 挂载的隔离 Linux 测试机上，可额外运行 ext4 日志回放。以下命令由 root 执行，最后一个参数替换为能运行探针的普通账户。
+
+```bash
+bash tests/packaging/check_ext4_recovery.sh build/full/bin/inferrt_generation_probe testuser
+```
+
+脚本只挂载自己创建的 32 MiB 临时镜像，在正常卸载前复制底层镜像，重新挂载副本触发日志回放。它以 Faiss 布局的小文件验证共享协议，每次恢复都须能再次提交并通过 `e2fsck`。
+
+| 中断时点 | 恢复后允许读到的版本 |
+| --- | --- |
+| 从空目录开始，首次提交成功后 | 新版，含新建的三级目录 |
+| 更新已有库，封存后、重命名前 | 旧版 |
+| 重命名后、目录同步前 | 完整旧版或完整新版 |
+| 正常发布返回后 | 新版 |
+
+复制时内核仍可能写回数据。实验不模拟所有写入重排、设备缓存失效或硬件断电。
+
 ## 公共入口迁移决策表
 
 | 入口 | 合同判定 | 决策与现状 |
 | --- | --- | --- |
 | `InferenceEngine(EngineConfig, PipelinePlan)` / `create(...)` | 唯一 Engine 构造入口 | Pipeline 必须由调用方在 C++ 显式编译；单参数 legacy 入口已删除，测试专用 legacy pipeline 仅保留在 `src/engine/priv/EngineTestHooks.hpp`。 |
-| `DinoRegionSearch` 五静态入口 | 区域检索公共门面 | 摘要仅从 `index.json` 读取；采用 9 组模块化配置与 `int64_t image_id`；`scan_backend` 仅显式支持 `Cpu`/`Cuda`（不静默回退）；硬参数变更触发重建，动态调优无需重建。 |
+| `DinoRegionSearch` | 区域检索会话和静态兼容入口 | 重新编译调用方，旧索引另目录重建。重复查询复用会话，`releaseRuntime` 保留为空操作。见 {doc}`../guides/dino_region_search`。 |
 | `describePatchTokens` | 无需创建运行时的注册模型描述 | 模型构造与描述复用同一静态规格 `patchTokenSpec()`，供 DINO 索引合同提前派生与校验。 |
 | `RoiFeatureEncoder` / `RoiSearch` / `RoiCluster` | 已移除 `LegacyRoiAlign` / `RoiFeatureMode` / 逐图 PCA | 统一采用 `CropMaskedMean` 语义特征；底层通用 `ops::RoIAlign` 与 `cvcuda::RoIAlign` 保持独立不变。 |
-| `RoiPatchLibrary` | 显存驻留 CLS+Patch ROI 库 | 原生支持直接传入 `.engine` 或 `.wts`/`.safetensors`/`.pt`/`.pth`（按 `RoiPatchConfig` 自动构建并缓存独立命名 `.roi_patch_*.engine`）。 |
+| `RoiPatchLibrary` | 显存驻留 CLS+Patch ROI 库 | 原生支持直接传入 `.engine` 或 `.wts`/`.safetensors`/`.pt`/`.pth`（方形引擎按 `RoiPatchConfig` 分代缓存）。 |
 | 模型族别名 | 权重与模型选择合同 | 保留经真实模型门禁覆盖的 156 个注册键；SAM3 原生 TensorRT 主干返回 `ERROR_NOT_IMPLEMENTED`。 |
 | 工业视觉几何与模板 | `inferrt/vision/Vision.hpp` | 标量及 AVX2/AVX512 SIMD 选择由内部实现负责，不导出 ISA 头文件。 |
 

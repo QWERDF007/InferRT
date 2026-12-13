@@ -19,7 +19,7 @@
 | `sam3` 调用 `build()` 返回 `ERROR_NOT_IMPLEMENTED` | SAM3 原生 TensorRT 主干构建器尚未实现。 | 使用 `sam_export_onnx.py` 导出 5 输入 3 输出 `.onnx` 图后交由 ONNX Runtime / OpenVINO / TensorRT ONNX 路径运行。 |
 | 更改了模型参数或 `featureOnly` 却看似仍用旧模型 | 若手动传入 `.engine` 而跳过清单校验，可能加载与当前配置不符的旧缓存。 | 传权重文件由 `buildOrLoad` 自动管理 `.manifest.json`（不同 `engineCacheVersion` 与配置隔离），或手动删除旧 `.engine` 重建。 |
 | OpenVINO GPU FP16 数值偏差较大 | OpenVINO 内部 FP16 推理精度与用户 FP32 I/O 张量类型相互独立。 | 对精度敏感的模型优先使用 TensorRT 或 OpenVINO CPU FP32，并对照 PyTorch 参考实测数值门限。 |
-| 只读模型目录运行示例报错无法写出 `.engine` | 多数示例默认在权重文件同目录生成 `.engine` 与 `.manifest.json`。 | 将权重文件复制到可写工作目录后再运行示例，或显式指定可写缓存目录（如 `RoiPatchConfig::cache_dir`）。 |
+| 权重目录只读时无法写出 `.engine` | 普通 TensorRT 模型仍会在权重旁生成引擎。 | 对普通模型使用可写副本。特征模式、ROI Patch 方形引擎和可移植图可设置[用户缓存](../concepts/runtime_and_weights.md)。 |
 
 ## 3. Engine、DINO 与检索运行时问题
 

@@ -12,8 +12,8 @@ cmake --preset full
 cmake --build --preset full-release
 
 # 2. 安装产物并显式部署第三方运行库
-cmake --install build --prefix F:/tmp/InferRT
-& 'D:\Software\anaconda3\envs\py312\python.exe' tools/package_runtime_dlls.py --build-dir build --install-dir F:/tmp/InferRT
+cmake --install build/full --config Release --prefix F:/tmp/InferRT
+& 'D:\Software\anaconda3\envs\py312\python.exe' tools/package_runtime_dlls.py --build-dir build/full --install-dir F:/tmp/InferRT
 
 # 3. 运行静态质量门禁与工具契约测试
 & 'D:\Software\anaconda3\envs\py312\python.exe' tools/quality_gates.py --install-dir F:/tmp/InferRT

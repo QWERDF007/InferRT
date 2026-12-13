@@ -27,7 +27,7 @@ CropMaskedMean
   `RoiFeatureEncoder`、`RoiSearch` 与 `RoiCluster` 统一采用的 ROI 语义特征提取方式：按原图裁剪加留边上下文，通过精确几何覆盖掩膜权重对 DINO `x_norm_patchtokens` 加权平均并执行 L2 归一化。
 
 RoiPatchLibrary
-  `InferRT::features` 提供的驻显存独立 FP16 ROI 库，支持 `.engine` 或权重直载自动缓存 `.roi_patch_*.engine`，通过 cuBLAS 粗排与 GPU 双向 patch 精排完成毫秒级搜索与聚类，不依赖 Faiss。
+  `InferRT::features` 提供的驻显存独立 FP16 ROI 库，支持 `.engine` 或权重直载，方形引擎可复用用户缓存，通过 cuBLAS 粗排与 GPU 双向 patch 精排完成毫秒级搜索与聚类，不依赖 Faiss。
 
 DinoRegionSearch
   `InferRT::features` 提供的冻结 DINO 区域检索引擎，使用独立紧凑二进制向量与 `index.json` 存储，结合区域滑窗与四叉树局部姿态投票双通道粗排及 `SparseMatcher` 原维精定位，不依赖 Faiss。

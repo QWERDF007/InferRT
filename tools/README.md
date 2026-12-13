@@ -10,24 +10,24 @@
 ## 1. 链接依赖
 
 开发阶段使用，把第三方运行时文件链接到所选构建目录的 `bin/`。
-- `CMakePresets.json` 中的 `core-only`、`cuda`、`full` 共享同一个 `build` 构建树；可执行文件和 DLL 输出到 `build/bin`，库输出到 `build/lib`，不再使用 `build/presets/<name>`。
+- [构建预设](../CMakePresets.json) 分别使用 `build/<预设名>`。所有脚本应指定同一个 `--build-dir`。下文以 `full` 为例。
 
 ```powershell
-& 'D:\Software\anaconda3\envs\py312\python.exe' tools\link_dependencies.py
+& 'D:\Software\anaconda3\envs\py312\python.exe' tools\link_dependencies.py --build-dir build/full
 ```
 
 常用参数：
 
 ```powershell
-& 'D:\Software\anaconda3\envs\py312\python.exe' tools\link_dependencies.py --config Release
-& 'D:\Software\anaconda3\envs\py312\python.exe' tools\link_dependencies.py --config Debug
-& 'D:\Software\anaconda3\envs\py312\python.exe' tools\link_dependencies.py --mode hardlink
-& 'D:\Software\anaconda3\envs\py312\python.exe' tools\link_dependencies.py --mode copy
+& 'D:\Software\anaconda3\envs\py312\python.exe' tools\link_dependencies.py --build-dir build/full --config Release
+& 'D:\Software\anaconda3\envs\py312\python.exe' tools\link_dependencies.py --build-dir build/full --config Debug
+& 'D:\Software\anaconda3\envs\py312\python.exe' tools\link_dependencies.py --build-dir build/full --mode hardlink
+& 'D:\Software\anaconda3\envs\py312\python.exe' tools\link_dependencies.py --build-dir build/full --mode copy
 ```
 
 说明：
 
-- 默认目标是 `build/bin`
+- 示例目标是 `build/full/bin`
 - 默认只处理 `release` 配置
 - `--mode symlink` 先尝试符号链接，再回退到硬链接和复制
 - `--mode hardlink` 只尝试硬链接，失败后复制
@@ -36,12 +36,12 @@
 需要把构建目录作为可交付运行目录时，使用 `--mode copy`，避免程序依赖开发机绝对路径或符号链接权限：
 
 ```powershell
-& 'D:\Software\anaconda3\envs\py312\python.exe' tools\link_dependencies.py --config Release --mode copy
+& 'D:\Software\anaconda3\envs\py312\python.exe' tools\link_dependencies.py --build-dir build/full --config Release --mode copy
 ```
 
 ## 2. 打包运行时文件
 
-用于把 `build/bin` 里的 InferRT 运行库（DLL）、`.pyd` 和第三方依赖部署到安装目录。
+用于把 `build/full/bin` 里的 InferRT 运行库（DLL）、`.pyd` 和第三方依赖部署到安装目录。
 
 可执行文件等 InferRT 自身安装目标仍由 `cmake --install` 安装；本脚本不参与
 CMake 构建或安装钩子。
@@ -53,9 +53,9 @@ DLL；CTest 只把构建输出目录加入进程搜索路径。运行 CTest 或�
 请先完成下面对应的显式部署步骤。
 
 ```powershell
-cmake --install build --config Release
+cmake --install build/full --config Release
 & 'D:\Software\anaconda3\envs\py312\python.exe' tools/package_runtime_dlls.py `
-    --build-dir build `
+    --build-dir build/full `
     --config Release `
     --strict
 ```
@@ -78,8 +78,8 @@ CTest 运行前也要显式把同一套第三方运行库部署到构建输出�
 在构建钩子中复制 DLL。Windows 下这样可以避免系统目录中的同名 DLL 被加载：
 ```powershell
 & 'D:\Software\anaconda3\envs\py312\python.exe' tools/package_runtime_dlls.py `
-    --build-dir build `
-    --install-bin-dir build\bin `
+    --build-dir build/full `
+    --install-bin-dir build\full\bin `
     --config Release `
     --strict
 ```
@@ -94,7 +94,7 @@ CTest 运行前也要显式把同一套第三方运行库部署到构建输出�
 - 已显式指定的安装前缀在后续重新配置时保持不变
 - 运行库脚本读取已配置构建树中的 `CMAKE_INSTALL_PREFIX`；没有该缓存或变量时必须传入 `--install-dir`
 - 实际复制目标是安装目录下的 `bin`
-- 只复制 `build/bin` 下的 `inferrt*.dll` 和 `inferrt*_py*.pyd`
+- 只复制 `build/full/bin` 下的 `inferrt*.dll` 和 `inferrt*_py*.pyd`
 - 如果构建缓存包含 `PYTHON_MODULE_EXTENSION`，Python 扩展只部署与该 ABI 匹配的 `.pyd`
 - 其余第三方运行时依赖从 `tools/dependencies.json` 读取
 - `--strict` 会在已启用依赖的根目录或清单模式缺失时失败，发布验收必须使用该选项

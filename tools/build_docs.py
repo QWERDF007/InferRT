@@ -26,12 +26,13 @@ DOC_DIR_NAME = CONTRACT["doc_dir_name"]
 DOC_ENTRY_FILE = CONTRACT["doc_entry_file"]
 COMPONENT_DOC_URL_PATTERN = CONTRACT["component_doc_url_pattern"]
 MANIFEST = "doc_manifest.json"
+HEADER_SUFFIXES = {".h", ".hpp", ".hh", ".hxx"}
 GENERATED_HEADER_NAMES = {"Export.h", "VersionDef.h"}
 
 FAMILY_META = OrderedDict(
     [
         ("AlexNet", ("AlexNet 分类", "固定输入（由权重反推池化尺寸）", "是（featureOnly）")),
-        ("GoogLeNet", ("GoogLeNet (Inception v1)", "固定输入，ceil_mode=True 池化", "是（stem/inception/avgpool）")),
+        ("GoogLeNet", ("GoogLeNet (Inception v1)", "支持动态 batch，ceil_mode=True 池化", "是（stem/inception/avgpool）")),
         ("VGG", ("VGG 11/13/16/19", "固定输入（自适应 512x7x7）", "是（blockN/avgpool/fc）")),
         ("ResNet", ("ResNet / WideResNet", "支持动态 batch（V1.5 stride）", "是（stem/layer1..4/avgpool）")),
         ("MobileNet", ("MobileNet V2 / V3", "支持动态 batch（通道 8 对齐）", "是（stem/features.N/classifier）")),
@@ -93,8 +94,8 @@ def parse_component_closure(root: Path = ROOT) -> dict[str, dict]:
         result[comp] = {"closure": deps, "external_deps": ext}
 
     result["python"] = {
-        "closure": ["core", "util", "ops", "cvcuda", "model"],
-        "external_deps": ["Python (pybind11)", "NumPy / DLPack", "CUDAToolkit", "OpenCV"],
+        "closure": ["core", "ops"],
+        "external_deps": ["Python (pybind11)", "NumPy / DLPack"],
     }
     return result
 
@@ -128,7 +129,7 @@ def collect_component_sources(root: Path, component_id: str) -> list[dict]:
         raise DocumentationError(f"组件公共头目录缺失：{inc_root}")
     items = []
     for header in sorted(inc_root.rglob("*")):
-        if not header.is_file() or header.suffix.lower() not in {".h", ".hpp", ".hh", ".hxx"}:
+        if not header.is_file() or header.suffix.lower() not in HEADER_SUFFIXES:
             continue
         rel_inside = header.relative_to(inc_root)
         if "detail" in rel_inside.parts:
@@ -185,6 +186,8 @@ def parse_registered_models(root: Path = ROOT) -> list[dict]:
     alias_pattern = re.compile(
         r'INFERRT_\w+_ALIAS_CLASS\s*\(\s*(\w+)\s*,\s*(\w+)\s*,\s*"([^"]+)"\s*\)'
     )
+    canonical_pattern = re.compile(r'canonicalKey\s*\(\s*\)[^{]*\{\s*return\s+"([^"]+)"\s*;')
+    canonical_keys: dict[str, str] = {}
 
     for path in sorted(list(priv_dir.glob("*.hpp")) + list(priv_dir.glob("*.cpp"))):
         text = path.read_text(encoding="utf-8")
@@ -193,6 +196,8 @@ def parse_registered_models(root: Path = ROOT) -> list[dict]:
             m = key_pattern.search(body)
             if m:
                 class_keys[cls] = (m.group(1), family, None)
+                if target := canonical_pattern.search(body):
+                    canonical_keys[m.group(1)] = target.group(1)
         for cls, base, key_lit in alias_pattern.findall(text):
             class_keys[cls] = (key_lit, family, base)
 
@@ -208,17 +213,32 @@ def parse_registered_models(root: Path = ROOT) -> list[dict]:
             if key_lit in seen_keys:
                 raise DocumentationError(f"发现重复模型注册 key：{key_lit}")
             seen_keys.add(key_lit)
-            alias_of = class_keys[alias_base][0] if alias_base and alias_base in class_keys else None
+            if alias_base:
+                if alias_base not in class_keys:
+                    raise DocumentationError(f"未找到模型别名 {key_lit} 的目标类 {alias_base}")
+                canonical_keys[key_lit] = class_keys[alias_base][0]
             registered.append(
                 {
                     "class_name": cls,
                     "key": key_lit,
                     "family": cpp.stem,
-                    "alias_of": alias_of,
+                    "alias_of": None,
                 }
             )
     if not registered:
         raise DocumentationError("未发现任何 INFERRT_REGISTER_MODEL 注册条目")
+    for model in registered:
+        key = model["key"]
+        visited = set()
+        while key in canonical_keys:
+            if key in visited:
+                raise DocumentationError(f"模型别名循环引用 {key}")
+            visited.add(key)
+            key = canonical_keys[key]
+        if key not in seen_keys:
+            raise DocumentationError(f"模型别名 {model['key']} 指向未注册的 {key}")
+        if visited:
+            model["alias_of"] = key
     return registered
 
 
@@ -526,23 +546,41 @@ def verify_documentation_integrity(
             if not inc_root.is_dir():
                 errors.append(f"安装目录缺少 include 目录：{inc_root}")
             else:
+                inventory = install_dir / "share/InferRT/components.json"
+                # Older installations have no inventory. Keep their full-package checks.
+                enabled = json.loads(inventory.read_text(encoding="utf-8")) if inventory.is_file() else dict.fromkeys(comps)
+                if not isinstance(enabled, dict) or "core" not in enabled or enabled.keys() - comps.keys():
+                    raise ValueError(f"安装组件清单无效：{inventory}")
                 for cid, row in comps.items():
                     if cid == "python":
+                        continue
+                    comp_inc = inc_root / "inferrt" / cid
+                    if cid not in enabled:
+                        if comp_inc.exists() or any(comp_inc.parent.glob(f"{cid}.*")):
+                            errors.append(f"未启用的组件残留公共头：{cid}")
                         continue
                     expected_headers = {
                         h["rel_path"]: h["sha256"]
                         for h in row.get("headers", [])
                         if h.get("kind") == "public_header"
                     }
-                    comp_inc = inc_root / "inferrt" / cid
+                    subset = enabled[cid]
+                    if subset is not None:
+                        if not isinstance(subset, list) or not subset or not all(isinstance(h, str) for h in subset):
+                            raise ValueError(f"组件头文件清单无效：{cid}")
+                        selected = {f"inferrt/{cid}/{h}" for h in subset}
+                        if selected - expected_headers.keys():
+                            errors.append(f"{cid} 安装清单声明了文档中不存在的头文件")
+                        expected_headers = {k: v for k, v in expected_headers.items()
+                                            if k in selected or Path(k).parent == Path("inferrt")}
                     if not comp_inc.is_dir():
                         errors.append(f"安装目录缺少组件头文件目录：{comp_inc}")
                         continue
                     actual_headers: dict[str, Path] = {}
-                    for h in sorted(comp_inc.rglob("*")):
-                        if not h.is_file() or h.suffix.lower() not in {".h", ".hpp", ".hh", ".hxx"}:
+                    for h in (*comp_inc.rglob("*"), *comp_inc.parent.glob(f"{cid}.*")):
+                        if not h.is_file() or h.suffix.lower() not in HEADER_SUFFIXES:
                             continue
-                        if h.name in GENERATED_HEADER_NAMES or "detail" in h.relative_to(comp_inc).parts:
+                        if h.name in GENERATED_HEADER_NAMES or "detail" in h.relative_to(inc_root).parts:
                             continue
                         actual_headers[h.relative_to(inc_root).as_posix()] = h
                     if set(actual_headers) != set(expected_headers):

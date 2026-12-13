@@ -5,6 +5,8 @@
 
 <!-- AUTO_COMPONENT_SPEC -->
 
+`irt::Inspection::explain()` 按量具添加顺序展示 CPU 定位方式、判定范围、采样通道、边缘阈值和指定的卡尺数量或间距。双线测距分别展示两条线的配置，宽度量具区分亮带和暗带。单件记录和离线重放见 [Python 组件手册](python.md)。
+
 ![InferRT::vision 纯 CPU 测量、对齐变换与模板匹配体系](../_images/vision_metrology_matching.svg)
 
 ## 核心能力概览
@@ -27,6 +29,10 @@
 - `fitCircle`：支持 `AlgebraicHyper`、`AlgebraicHuber`、`AlgebraicTukey`、`GeometricLM`、`GeometricHuber`、`GeometricTukey`、`MsacLoRansac`，返回圆心、半径、弧角覆盖与内点下标。
 - 点线二维对齐：`pointLineToTransform2D`（输出 `effective_rank` 与 `condition_number`，支持 Huber IRLS 稳健配准）、`segmentsToRigidTransform2D`（有向线段约束唯一旋转半周）、`vectorAngleToRigid`。
 
+两种拟合都先校验全部输入坐标，再按 `clipping_end_points` 从两端各去掉指定数量的点，最后按 `max_num_points` 均匀取样。默认值 `-1` 保留全部可用点。限制点数时，迭代和残差统计只使用入选点，`inlier_indices` 仍指向原数组。直线端点是原输入首尾点到拟合直线的投影。圆弧方向按入选内点的输入顺序计算。
+
+有效点不足或全部重合时返回空结果。未知算法、负迭代次数、非正或非有限的裁剪因子，以及负值或 NaN 的距离阈值、圆拟合 RMS 上限或闭合距离会抛出参数异常。`computeAngularCoverageDeg` 要求有限角度。
+
 ### 4. Metrology 测量组与仿射变换 (`Metrology.hpp` / `ImageTransform.hpp`)
 
 - `MetrologyModel`：通过 `addLineMeasure` / `addCircleMeasure` 布置卡尺组（优先使用 `num_measures > 0`，否则按 `measure_distance` 计算），支持 `align(ref_to_cur)` 对齐跟随与 `adaptive_refine_pass` 二次重对齐；结果的 `score` 定义为实际参与拟合卡尺数除以计划卡尺数。
@@ -36,6 +42,47 @@
 
 - **`ShapeModel`**：提取多尺度定向轮廓，在角度与尺度空间搜索并支持二次插值与 IRLS 最小二乘（`LeastSquares`..`LeastSquaresVeryHigh`）亚像素精化，支持 `UsePolarity` / `IgnoreGlobalPolarity` / `IgnoreLocalPolarity` / `IgnoreColorPolarity`（Di Zenzo 多通道结构张量），返回刚体与相似对齐变换及序列化接口。
 - **`NccModel`**：构建带掩膜的多尺度灰度相关金字塔，支持 `QuadraticInterpolation` 与 `InverseCompositionalGN` 连续精化，支持 `IgnoreGlobalPolarity`（`|ZNCC|`）与二进制序列化/反序列化。
+
+## 同一帧上多次查找
+
+同一个模板需要在一帧上比较多组条件时，`ShapeMatcher` 和 `NccMatcher` 都可以先准备一次搜索数据。
+
+```cpp
+auto matcher = irt::ShapeMatcher::learn(image, roi, {.angle_extent_rad = 0});
+auto scene = matcher.prepare(image);
+auto best = scene.find({.min_score = .8, .top_k = 1});
+auto others = scene.find({.min_score = .65, .top_k = 5, .exclude = roi});
+```
+
+`scene` 保留模板和本帧的金字塔特征，返回后即可改写或释放输入。每次查找独立执行候选搜索和位姿精化，可并发使用不同的选项和掩膜。最后一个副本释放时回收特征。按各层像素数之和估算，Shape 的梯度与幅值占每像素 12 字节，NCC 的灰度及平方值占 8 字节，另需搜索临时空间。每帧只查一次时直接用 `matcher.find(image)`。
+
+## 组合定位和测量
+
+同一帧上有多个量具时，将它们放在一个 `Inspection` 中。一次 `run` 或 `runEach` 内，测量阶段按需提取亮度、首通道或红通道，同通道的量具和实例共享转换结果。距离量具的两条线可以使用不同通道。`MetrologyModel::apply` 也按本次调用复用通道。灰度输入直接借用，彩色输入每种用到的通道约占宽 × 高字节，调用结束即释放。下一次调用重新读取像素。
+
+各量具仍按自己的几何、极性、阈值和搜索范围采样与选边。非法通道编号会报参数错误。低层 `sampleIntensityProfile` 即使显式放大采样预算，也要求轴向和横向样本数分别能用 `int` 表示。
+
+使用 `<inferrt/vision.hpp>` 访问以下入口。图像仍由 OpenCV 持有。匹配位姿将模板局部像素中心映射到输入图，角度为顺时针弧度。量具仅接受有限的刚体变换。
+
+```cpp
+irt::InspectionResult inspect(const cv::Mat &sample, const cv::Mat &image)
+{
+    irt::Inspection task(irt::NccMatcher::learn(sample, {}, {.angle_extent_rad = 0}), .9);
+    irt::vision::MetrologyObjectParams options;
+    options.num_measures = 48;
+    options.measure_length2 = 2;
+    options.transition = irt::vision::MetrologyTransition::Positive;
+    options.select = irt::vision::EdgeSelect::First;
+    irt::CircleGauge bore({85, 70}, 23, options, 0, 2 * CV_PI, std::pair{17., 25.});
+    task.add("bore", bore, {22.5, 23.5});
+    return task.run(image);
+}
+```
+
+- `CircleGauge::measure` 返回独立的 `CircleMeasurement`。先检查 `valid()`，再从 `value->circle` 读取圆。无读数时检查 `reason`。传入起止角可测圆弧。指定半径区间后，采样余量依据高斯核与亚像素算法确定，在选边前过滤区间外的候选。诊断模式提供原图中的采样矩形和候选点。
+- `LineGauge` 以有向基准线的右法线为正，返回拟合线段中点相对于基准的偏移。`DistanceGauge` 测第一条拟合线段的中点到第二条拟合直线的垂距。`WidthGauge` 沿基准线放置卡尺，取仅有一对有效边的各处宽度中位数，默认测亮带。
+- `run` 返回单工件结果，`runEach` 逐目标执行。通过 `std::get<irt::CircleMeasurement>(result["bore"])` 读取圆测量，未定位时测量表为空。观测结果不借用输入图像。
+- 低层 `MetrologyModel` 的对齐、设定尺寸与执行失败都会清空旧读数。预建 `CaliperHandle` 支持省略参数，显式提供参数时步长必须与网格一致。边对只接受 All、First、Last。
 
 ## 最小使用示例
 

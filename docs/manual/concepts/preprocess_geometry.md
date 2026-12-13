@@ -44,4 +44,4 @@
 对于需要做目标框反算或掩码还原的模型（如 RF-DETR、YOLO、SAM），后处理解码必须使用同一份 `PreprocessGeometry` 的 `scale`、`pad_left`/`pad_top` 或 `resized_width`/`resized_height`，不要在业务侧重复假设固定缩放比例。
 ```
 
-模型样例、特征提取与检索可用 `--preprocess-backend cpu|cuda` 切换；推理后端与预处理独立。对 Host 推理后端，CUDA 路径包含模型输入回传。源代码入口与实测见[CPU 写入器](../../../src/vision/include/inferrt/vision/CpuImagePreprocessor.hpp)、[CUDA 上传与渲染](../../../src/model/include/inferrt/model/ImagePreprocessor.hpp)和[预处理基准](../../../benchmark/cvcuda/preprocess.md)。
+模型样例、特征提取与检索可用 `--preprocess-backend cpu|cuda` 切换；推理后端与预处理独立。对 Host 推理后端，CUDA 路径包含模型输入回传。在 [vision](../components/vision.md) 中查阅 `CpuImagePreprocessor.hpp`，在 [model](../components/model.md) 中查阅 `ImagePreprocessor.hpp`。参照[计时边界](../samples/benchmarks.md)解读源码仓库中的 `benchmark/cvcuda/preprocess.md`。

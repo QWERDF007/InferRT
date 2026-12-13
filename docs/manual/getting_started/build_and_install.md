@@ -5,9 +5,41 @@ InferRT 采用 **CMake Presets + 显式 Python 打包** 分离模式：CMake 只
 
 ## CMake 构建预设矩阵
 
-仓库根目录 `CMakePresets.json` 定义了四组标准 Release 预设，共享 `${sourceDir}/build` 构建树（MSVC 输出扁平化至 `build/bin` 与 `build/lib`）：
+仓库根目录 `CMakePresets.json` 定义了四组标准 Release 预设，分别使用 `${sourceDir}/build/${presetName}`。下文以 `full` 为例。
 
 <!-- AUTO_PRESETS_TABLE -->
+
+### 只部署 CPU 推理
+
+以下命令在 Windows 上构建不依赖 CUDA、TensorRT、Faiss 和 OpenCV 的 C++ 图运行时。将 SDK 根目录替换为本机路径。两个后端可分别开启，部署前请使用空的安装前缀。
+
+```powershell
+cmake --preset core-only -B build/graph -DINFERRT_BUILD_TESTS=OFF -DINFERRT_BUILD_ONNX=ON -DONNXRUNTIME_ROOT=D:/Software/onnxruntime-gpu-1.26.0 -DINFERRT_BUILD_OPENVINO=ON -DINFERRT_OPENVINO_ROOT=D:/Software/openvino_toolkit
+cmake --build build/graph --config Release
+cmake --install build/graph --config Release --prefix build/graph-sdk
+python tools/package_runtime_dlls.py --build-dir build/graph --config Release --install-dir build/graph-sdk --strict
+```
+
+将应用放入安装包的 `bin`，或把匹配的运行库部署到应用旁。Windows 系统自带的旧版 `onnxruntime.dll` 可能先于 PATH 中的版本加载。遇到 API 版本错误时检查应用目录和实际装载版本。关闭 CUDA 后，部署脚本只选取 ONNX Runtime 主库。OpenVINO 使用工具包自带的插件和 TBB。
+
+需要图像样例时，另建构建目录，改用 `cpu-vision` 预设并保留上述后端选项。安装和部署后运行 `inferrt_sample_graph onnxruntime:cpu features.onnx shape2.jpg`。样例用 OpenCV 读取 BGR 图像，直接缩放并按 ImageNet 均值和标准差写入 RGB 平面。仅支持单张三通道、固定空间尺寸的 NCHW 浮点输入与 FP32 输出。每行显示端口名、元素数和前四个值，追加 `--values` 打印全部值。
+
+### 在 CPU 上编码和检索
+
+开启 OpenCV 和任一图后端即可使用 [features](../components/features.md) 的整图与 ROI 编码、聚类。要持久化图库并按相似度查询，再开启 [search](../components/search.md)。这两种构建均不提供引擎与 Python 模型扩展。
+
+下面使用 ONNX Runtime。将 `Faiss_HOME` 指向单独安装的 CPU 共享库（`FAISS_ENABLE_GPU=OFF`、`BUILD_SHARED_LIBS=ON`），并指定匹配的 MKL。GPU 版 Faiss DLL 可能在加载时请求 CUDA，即使查询只使用 CPU。
+
+```powershell
+cmake --preset cpu-vision -B build/cpu-search -DINFERRT_BUILD_ONNX=ON -DONNXRUNTIME_ROOT=D:/Software/onnxruntime-gpu-1.26.0 -DINFERRT_BUILD_SEARCH=ON -DFaiss_HOME=D:/Github/faiss/install-cpu -DMKL_ROOT=D:/Software/mkl/mkl
+cmake --build build/cpu-search --config Release
+cmake --install build/cpu-search --config Release --prefix build/cpu-search-sdk
+python tools/package_runtime_dlls.py --build-dir build/cpu-search --config Release --install-dir build/cpu-search-sdk --strict
+```
+
+消费端使用 `find_package(InferRT CONFIG REQUIRED COMPONENTS search)` 并链接 `InferRT::search`。提供 OpenCV 开发包即可编译应用，Faiss、MKL 和模型运行库随应用部署。
+
+### 完整构建
 
 ```powershell
 # 查看全部预设
@@ -19,7 +51,7 @@ cmake --build --preset full-release
 ```
 
 ```{note}
-CMake 依赖图约束（由顶层 `CMakeLists.txt` 强制校验）：开启 `INFERRT_ENABLE_CUDA` 必须同时开启 `INFERRT_ENABLE_OPENCV`；开启 `INFERRT_BUILD_TENSORRT` 必须开启 `INFERRT_ENABLE_CUDA`；开启 `INFERRT_BUILD_SEARCH`、`INFERRT_BUILD_ONNX` 或 `INFERRT_BUILD_OPENVINO` 均要求 `INFERRT_BUILD_TENSORRT=ON`。
+CUDA 算子要求启用 OpenCV，TensorRT 要求启用 CUDA。ONNX Runtime 与 OpenVINO 可独立启用。检索要求 OpenCV、Faiss 和至少一个模型后端。
 ```
 
 ## 外部依赖清单与开关控制
@@ -30,27 +62,38 @@ CMake 依赖图约束（由顶层 `CMakeLists.txt` 强制校验）：开启 `INF
 
 若开发机上的依赖路径与清单默认值不同，可通过 `-D<ROOT_VAR>=<path>` 或环境变量传入；在启用对应能力且未找到依赖时，CMake 配置阶段会立即报错终止。
 
+### Windows 下切换 Faiss GPU
+
+为每套 CUDA 工具链单独安装 Faiss。先在 x64 开发者终端用对应的 `nvcc` 构建 Release，共享库需要 `BUILD_SHARED_LIBS=ON` 和 `FAISS_ENABLE_GPU=ON`。将 `CMAKE_CUDA_ARCHITECTURES` 设为目标显卡架构，例如 RTX 4090 使用 `89`。只用 C++ 时可关闭 `FAISS_ENABLE_PYTHON`。
+
+```powershell
+cmake --preset full -DFaiss_HOME=D:/Github/faiss/install-cu135 -DMKL_ROOT=D:/Software/mkl/mkl
+cmake --build --preset full-release
+```
+
+`Faiss_HOME` 应同时包含 `include/faiss/Index.h`、`lib/faiss.lib` 和 `bin/faiss.dll`。切换工具链后向空目录部署，避免旧 DLL 影响验证。完成下方严格部署后，将 `INFERRT_PE_BIN_DIR` 设为安装包的 `bin` 目录，运行 `python -m pytest tests/tools/test_dll_dependency_closure.py` 检查运行库版本和缺失依赖。
+
 ## 开发期与发布期运行库部署
 
 ### 1. 开发构建树链接（调试 / 本地运行 CTest）
 
 ```powershell
-# 将匹配当前 build/CMakeCache.txt 的第三方运行库链接至 build/bin
-python tools/link_dependencies.py --config Release
+# 将匹配当前 build/full/CMakeCache.txt 的第三方运行库链接至 build/full/bin
+python tools/link_dependencies.py --build-dir build/full --config Release
 
-# 若需把 build/bin 当作独立可拷贝目录，改用 copy 模式替换符号链接
-python tools/link_dependencies.py --config Release --mode copy
+# 若需把 build/full/bin 当作独立可拷贝目录，改用 copy 模式替换符号链接
+python tools/link_dependencies.py --build-dir build/full --config Release --mode copy
 ```
 
 ### 2. 发布包安装与严格部署（三步标准流程）
 
 ```powershell
 # 第一步：CMake 安装 InferRT 自身头、库、CMake 包与示例（默认前缀为 InferRT-<version>）
-cmake --install build --config Release --prefix <INSTALL_PREFIX>
+cmake --install build/full --config Release --prefix <INSTALL_PREFIX>
 
-# 第二步：按 build/CMakeCache.txt 启用开关严格收集 DLL 与匹配 ABI 的 .pyd 至 bin/
+# 第二步：按 build/full/CMakeCache.txt 启用开关严格收集 DLL 与匹配 ABI 的 .pyd 至 bin/
 python tools/package_runtime_dlls.py `
-    --build-dir build `
+    --build-dir build/full `
     --install-dir <INSTALL_PREFIX> `
     --config Release `
     --strict
@@ -65,10 +108,10 @@ python -B tools/build_docs.py --check-only <INSTALL_PREFIX>/doc --install-dir <I
 当需要由构建系统驱动文档生成时，可开启顶层开关 `INFERRT_BUILD_DOCS=ON` 并指定装有 `docs/requirements.txt` 的 Python 解释器：
 
 ```powershell
-cmake -S . -B build -DINFERRT_BUILD_DOCS=ON -DINFERRT_DOCS_PYTHON="<DOCS_PYTHON>"
-cmake --build build --config Release --target inferrt_docs
+cmake --preset full -DINFERRT_BUILD_DOCS=ON -DINFERRT_DOCS_PYTHON="<DOCS_PYTHON>"
+cmake --build build/full --config Release --target inferrt_docs
 ```
 
 ```{important}
-Windows 下运行 CTest 之前也必须先部署第三方运行库到 `build/bin`（使用 `--install-bin-dir build/bin`），否则可能意外加载系统目录中版本不匹配的同名 DLL。
+Windows 下运行 CTest 之前也必须先部署第三方运行库到 `build/full/bin`（使用 `--install-bin-dir build/full/bin`），否则可能意外加载系统目录中版本不匹配的同名 DLL。
 ```

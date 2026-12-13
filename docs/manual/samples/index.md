@@ -16,7 +16,7 @@
 - `--help` / `-h`：打印该示例完整参数说明与默认值；
 - `--warmup N` / `--repeat N`：设置预热次数与计时迭代次数；
 - `--runtime <spec>`：选择运行后端与设备（如 `tensorrt:0`、`onnxruntime:cpu`、`onnxruntime:0`、`openvino:cpu`）；
-- **只读权重目录提示**：当示例开启缓存功能时，会在权重文件旁写出 `.engine` 与 `.manifest.json`；若源模型目录只读，请先将权重复制到可写目录后再运行示例。
+- **只读权重目录**。TensorRT 特征模式、ROI Patch 方形引擎和可移植图使用[用户缓存](../concepts/runtime_and_weights.md)。普通 TensorRT 模型仍可能写到权重旁，请为这些样例准备可写副本。显式导出需要可写的目标目录。
 
 按主题查看详细用法与参数说明：
 - {doc}`inference_and_engine`：分类、检测、分割、SAM、ONNX、CVCUDA 缩放与异步 Engine 示例。

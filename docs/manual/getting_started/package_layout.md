@@ -10,12 +10,13 @@ InferRT 安装包为绿色可重定位目录结构：安装配置文件中不包
 | 路径 | 写入来源 | 内容与作用 |
 | --- | --- | --- |
 | `bin/inferrt_*.dll`、`bin/inferrt_sample_*.exe` | `cmake --install` | 已启用组件的共享库与示例可执行文件。 |
-| `bin/inferrt_*_py*.pyd` | `package_runtime_dlls.py` | 仅在 `INFERRT_BUILD_PYTHON` + `CUDA` + `TensorRT` 启用时部署，按 `PYTHON_MODULE_EXTENSION` 过滤 ABI。 |
+| `bin/inferrt_*_py*.pyd` | `cmake --install` 和 `package_runtime_dlls.py` | 基础绑定由 Python 开关控制，模型扩展依赖完整引擎。部署按 `PYTHON_MODULE_EXTENSION` 过滤 ABI。 |
 | `bin/*.dll`（第三方） | `package_runtime_dlls.py` | 依据 `tools/dependencies.json` 与 `CMakeCache.txt` 启用开关按需收集，杜绝未启用后端污染安装包。 |
 | `include/inferrt/<component>/` | `cmake --install` | 各组件公共头文件，以及构建期生成的 `Export.h` 和 `core/VersionDef.h`；私有 `priv/` 与 `detail/` 头绝不安装。 |
 | `lib/inferrt_*.lib` | `cmake --install` | 9 个组件的导入库；不包含 `3rdparty/` 中的静态测试或工具库。 |
 | `lib/cmake/InferRT/` | `cmake --install` | `InferRTConfig.cmake`、`InferRTConfigVersion.cmake` 及按启用组件拆分的 `InferRT_<comp>Targets.cmake`。 |
-| `share/licenses/` | `cmake --install` | 随模型库静态编入的第三方源码许可文件（如 `miniz-LICENSE`）。 |
+| `share/InferRT/components.json` | `cmake --install` | 从实际导出目标生成。每个 C++ 组件对应完整公共头目录（`null`）或明确的头文件子集。手册校验据此识别缺失、过期或多装的头文件。 |
+| `share/licenses/` | `cmake --install` | 随原生模型构建编入的第三方源码许可文件（如 `miniz-LICENSE`）。 |
 | `doc/` | `build_docs.py` | 本离线 HTML 说明手册、离线搜索索引与绑定公共头 SHA-256 的 `doc_manifest.json`。 |
 
 ## 安装包质量门禁

@@ -44,10 +44,10 @@
     {
       "id": "model",
       "title": "model 模型与运行时",
-      "layer": "GPU 加速层",
+      "layer": "模型执行层",
       "cmake_target": "InferRT::model",
-      "enable_condition": "INFERRT_ENABLE_CUDA & INFERRT_BUILD_TENSORRT",
-      "summary": "统一 IModel/ModelFactory 门面、原生权重直载与多后端执行（TensorRT、可选 ONNX Runtime 与 OpenVINO）。"
+      "enable_condition": "INFERRT_BUILD_TENSORRT | INFERRT_BUILD_ONNX | INFERRT_BUILD_OPENVINO",
+      "summary": "按需运行 ONNX Runtime 或 OpenVINO 外部图，TensorRT 构建另提供原生权重、模型工厂与图像任务。"
     },
     {
       "id": "engine",
@@ -62,8 +62,8 @@
       "title": "features 特征与视觉服务",
       "layer": "高阶服务层",
       "cmake_target": "InferRT::features",
-      "enable_condition": "INFERRT_ENABLE_CUDA & INFERRT_BUILD_TENSORRT",
-      "summary": "整图/ROI 语义编码、图像/ROI 聚类、驻显存 RoiPatchLibrary、SAMImagePredictor 与 DINO 区域检索。"
+      "enable_condition": "INFERRT_ENABLE_OPENCV & (INFERRT_BUILD_TENSORRT | INFERRT_BUILD_ONNX | INFERRT_BUILD_OPENVINO)",
+      "summary": "整图与 ROI 编码、聚类。TensorRT 构建另提供区域匹配、显存图库、SAM 与 DINO 区域检索。"
     },
     {
       "id": "search",
@@ -77,9 +77,9 @@
       "id": "python",
       "title": "Python 扩展绑定",
       "layer": "Python 绑定层",
-      "cmake_target": "inferrt_model_py / inferrt_ops_py",
-      "enable_condition": "INFERRT_BUILD_PYTHON & CUDA & TensorRT",
-      "summary": "基于 pybind11 暴露模型推理（NumPy / DLPack 零拷贝与外部 CUDA 流）及 CPU/CUDA 算子接口。"
+      "cmake_target": "inferrt_ops_py / inferrt_vision_py / inferrt_model_py",
+      "enable_condition": "INFERRT_BUILD_PYTHON",
+      "summary": "基础算子可独立使用。按构建能力提供 OpenCV 视觉、CUDA 算子及模型推理。"
     }
   ]
 }

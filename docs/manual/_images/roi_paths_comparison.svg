@@ -24,7 +24,7 @@
   <text class="d" x="34" y="132">- 输入：磁盘图像路径 + 矩形/多边形 ROI</text>
   <text class="d" x="34" y="153">- 编码：CropMaskedMean 跨图合批推理</text>
   <text class="d" x="34" y="174">- 索引：Faiss FlatIP / IVF（CPU 或 GPU）</text>
-  <text class="d" x="34" y="195">- 特色：searchByRoiId / repeatSearch 复用</text>
+  <text class="d" x="34" y="195">- 特色：encodeByRoiId / search 复用</text>
   <text class="d" x="34" y="216">- 适用：大规模持久化 ROI 库与离线建库</text>
   <text class="d" x="34" y="237">- 依赖：需要 Faiss + MKL</text>
 
@@ -33,7 +33,7 @@
   <text class="sub-g" x="360" y="105">InferRT::features / RoiPatchLibrary.hpp</text>
   <text class="d" x="360" y="132">- 输入：已解码 BGR / 灰度帧 + 批 ROI</text>
   <text class="d" x="360" y="153">- 权重：.engine 或 .wts / .safetensors / .pt</text>
-  <text class="d" x="360" y="174">- 缓存：独立命名 .roi_patch_*.engine</text>
+  <text class="d" x="360" y="174">- 方形引擎使用分代用户缓存</text>
   <text class="d" x="360" y="195">- 检索：cuBLAS FP16 粗排 + GPU 精排</text>
   <text class="d" x="360" y="216">- 特色：同库同时支持 search 与 cluster</text>
   <text class="d" x="360" y="237">- 适用：低延迟实时帧检索，不依赖 Faiss</text>

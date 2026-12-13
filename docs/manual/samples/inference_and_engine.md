@@ -47,6 +47,32 @@
 
 ## 4. 异步 Engine 与高吞吐压测示例
 
+### 用 C++ 和 Python 跑同一组图片
+
+完整构建开启样例后，安装目录的 `samples/detection_stream` 包含 `detect.cpp`、`detect.py` 和独立的 CMake 工程。两份样例都使用 OpenCV 读取 BGR 图像。准备一个支持批量 1 和 2 的 YOLOv8n 检测引擎，按实际位置设置以下路径。Python 需要带模型绑定的 SDK、匹配的解释器、NumPy 和 OpenCV。
+
+```powershell
+$sdk = "D:/InferRT"
+$model = "D:/models/yolov8n.engine"
+$images = @("bus.jpg", "empty.png", "dog.jpg")
+$env:PYTHONPATH = "$sdk/bin"
+& "$sdk/bin/inferrt_sample_detection_stream.exe" $model @images
+python "$sdk/samples/detection_stream/detect.py" $model @images
+```
+
+两种语言都只保留一组最多两个请求。C++ 先提交再按顺序调用 `result()`，Python 用 `asyncio.gather` 等待这一组。末尾只剩一张图时单独处理。每帧输出 `frame 序号 命中数`，从 0 开始，空结果也占一帧。随后每行 `hit 序号 类别编号 分数 x1 y1 x2 y2` 使用原图像素坐标。读图失败时程序报告路径并以非零状态退出。
+
+已配置 OpenCV 和 CUDA 开发环境时，可以单独重新编译安装包中的 C++ 源码。
+
+```powershell
+cmake -S "$sdk/samples/detection_stream" -B build/pair -DCMAKE_PREFIX_PATH="$sdk"
+cmake --build build/pair --config Release
+$env:PATH = "$sdk/bin;$env:PATH"
+& "./build/pair/Release/inferrt_sample_detection_stream.exe" $model @images
+```
+
+### 自定义流水线和压测
+
 - **`inferrt_sample_engine`**：使用代码定义 DAG（支持 `resnet18`、`yolov8n`、`dinov2_vits14`），提供 `model`、`engine`、`compare` 三种模式对比直接 `IModel` 与异步 `InferenceEngine` 的数值与吞吐：
 
 ```powershell

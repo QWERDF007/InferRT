@@ -41,7 +41,43 @@ InferRT 通过 `ModelRuntime` 统一描述“执行后端 + 计算设备”，�
 - 指向 TensorRT 运行时时，`GraphBuilder` 直接构建 `nvinfer1::INetworkDefinition`；
 - 指向 ONNX Runtime 或 OpenVINO 运行时时，`GraphBuilder` 在内存中通过 `OnnxGraph` 序列化为独立包含权重初始化器的标准 ONNX 字节流，无需调用 Python 导出即可交由图运行时编译执行。
 
-## 4. 缓存清单与强异常安全事务
+## 4. 构建精度和缓存清单
 
-- **缓存与 `.manifest.json` 隔离**：`buildOrLoad(weights_file)` 会在同目录（或指定缓存路径）生成 `.engine` 与 `.manifest.json`，记录模型键、输入形状、动态 batch 范围、精度、`engineCacheVersion` 与特征配置。只有清单完全匹配时才复用 `.engine`，防止不同模型或不同 `featureOnly` 配置串用缓存。
+`ModelConfig.precision` 表示请求。[构建预检](../models/catalog.md) 的 `precision_policy` 说明构建器实际采用的策略。
+
+| Python 策略 | 本库控制的行为 |
+| --- | --- |
+| `FLOAT32_NO_TF32` | 原生 TensorRT 浮点图关闭 TF32。TensorRT 11 及以上的通用原生构图即使请求 FP16 也采用此路径。 |
+| `ALLOW_FLOAT16` | TensorRT 11 之前的 FP16 请求允许选择半精度实现，各层仍可采用不同精度。 |
+| `GRAPH_TYPES` | ONNX Runtime 或未开启半精度策略的 TensorRT 外部图沿用图类型。 |
+| `INFERENCE_HINT` | OpenVINO 接收浮点精度提示，执行策略取决于设备和插件。 |
+
+默认允许后端按上表处理请求。要求可落实的构建策略时设置 `request.strict_precision = True`，C++ 用 `setStrictPrecision(true)`。当前只接受原生 TensorRT FP32 且关闭 TF32。严格模式不推断每条硬件指令的实际精度，拒绝直接 `load` 裸引擎。请使用原始权重调用 `build` 或 `build_or_load`。通用模型入口始终拒绝未标定的 FP8，专用 ROI Patch 路径另有标定契约。
+
+TensorRT 清单以 `requested_precision` 和 `precision_policy` 取代旧的 `precision`。旧缓存首次按权重打开时会重建，请使用可写目录。实际端口名称在 `resolved_inputs`、`resolved_outputs`，对应类型在 `input_dtypes`、`output_dtypes`。未测得逐层运算精度时 `compute_precision` 为 `unknown`。单独调用 `save` 缺少构建来源，策略也记为 `unknown`。严格模式复用缓存时额外比较引擎内容摘要，缺失或不匹配会触发重建。
+
+- **普通模型**的 TensorRT `buildOrLoad` 沿用源文件旁的 `.engine` 与 `.manifest.json`，显式 `save` 沿用调用者指定的路径。
+- **外置 ONNX 数据**。TensorRT 的普通和特征模式都只在能排除外置数据时使用磁盘缓存。图文件中出现 `location` 字节串即按可能引用外置权重处理，每次从图构建。即使只是节点名或注释也会触发这项保守检查。
 - **强异常安全替换**：调用 `load()` 或 `setModelConfig()` 时，模型先创建临时 `IBackendRuntime` 完成加载与校验；成功后再原子提交至 `active_runtime_`，失败则释放临时对象，保证原有运行态与配置完全无损。
+
+### 构建缓存和显式导出
+
+TensorRT 特征模式、ROI Patch 方形引擎以及由原生权重生成的可移植图都支持只读权重目录。请使用受信任的缓存根目录。Windows 默认根为 `%LOCALAPPDATA%`，Linux 优先使用绝对路径 `$XDG_CACHE_HOME`，否则使用 `$HOME/.cache`。在启动进程前可设置以下环境变量。
+
+| 变量 | 用法 |
+|---|---|
+| `INFERRT_CACHE_DIR` | 指定缓存根的绝对路径，例如 `D:\InferCache`。无法创建锁或暂存目录时记录警告，继续在内存构建。 |
+| `INFERRT_FEATURE_CACHE_BYTES` | 同一根下 TensorRT 特征引擎和 ROI Patch 方形引擎的共享预算，目录为 `InferRT/trt-features-v1/`。 |
+| `INFERRT_GRAPH_CACHE_BYTES` | ONNX Runtime 和 OpenVINO 共用的可移植图预算，目录为 `InferRT/onnx-v1/`。 |
+
+两类预算各自默认 4294967296（4 GiB），单位为十进制字节。设为 0 禁用该类缓存的读写，保留已有文件。单个新产物超过预算时不发布。`RoiPatchConfig::cache_dir` 可单独指定 Patch 的缓存根，不同根分别计量。
+
+**可移植图**。具备原生构图能力的版本对支持的权重调用 `buildOrLoad` 时，按权重内容和构图请求复用独立 ONNX 图。同目录已有的同名图及其清单不会被加载或改写。OpenVINO 从内存图编译，不再在权重旁创建 `.ov_cache`。直接传入外部图时，仍由选定后端读取。
+
+**导出文件**。需要独立 ONNX 文件时，调用 `model.save("export.onnx")`。导出路径与自动缓存互相独立，请一并保留 `export.onnx.manifest.json`。已有文件仅在图与清单成对存在且摘要一致时允许替换。对缺少摘要的旧版导出，请换新文件名。显式导出按文件替换，请串行写入并在成功返回后使用这两个文件。
+
+如果整图和 ROI 经常交替使用，预算应覆盖两份引擎及其他进程仍在使用的版本。否则，加载整图时可能淘汰暂时空闲的 ROI 引擎，下一次使用 ROI 时就需要重建。
+
+**TensorRT 特征引擎**。同一单文件模型改名或搬迁后仍可复用。原构建路径保留在清单中，命中日志显示本次来源。内容、端口、形状、批次范围、模型版本、精度策略或 TensorRT 编译版本变化会区分请求。旧的平铺文件和模型旁的 `.inferrt-cache` 目录不会自动导入或删除。
+
+**发布和回收**。同一请求的进程依次检查缓存，复用前核对请求和产物摘要。候选文件和清单刷盘并复核后才切换 `CURRENT`。构建中断后，下次重建可回收无主候选。命中或发布后，按请求最近使用时间优先回收较久未使用的产物。预算仅统计引擎或图文件，属于软上限。当前产物、在用版本及含未知文件的候选代受保护，可能暂时超额。锁文件和目录可保留。需要彻底清理时，请停用相关进程后删除对应的版本目录。

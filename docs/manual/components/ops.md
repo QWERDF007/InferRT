@@ -14,9 +14,13 @@
 - **近邻算法 (`ClusteringAlgorithm`)**：`Brute`、`KDTree`、`BallTree`。
   - **关键约束**：`ClusteringMetric::Cosine` **仅支持 `ClusteringAlgorithm::Brute`**；`KDTree` 与 `BallTree` 禁止 `Cosine`，且 `Minkowski` 要求 `minkowski_p >= 1.0`。
 - **DBSCAN (`dbscan`)**：默认 `eps=0.5f`、`min_samples=5`、`KDTree` + `Euclidean`，返回 `core_sample_indices` 与 `labels`。
+  - 邻域包含自身及距离恰为 `eps` 的点。按各簇首个核心点的输入顺序编号，多个簇共享的边界点取最小编号。边界点不会把两个簇连在一起。
 - **HDBSCAN (`hdbscan` / `hdbscanPrecomputed`)**：
   - `HDBSCANConfig` 支持 `min_cluster_size`（默认 `5`）、`min_samples`（`0` 表示跟随 `min_cluster_size`）、`cluster_selection_epsilon`、`max_cluster_size`、`alpha`、`cluster_selection_method`（`Eom` / `Leaf`）、`allow_single_cluster`。
   - `hdbscanPrecomputed` 接收逐行严格上三角非负有限距离数组 `std::span<const float>`。
+    例如四个样本依次传入 `d01, d02, d03, d12, d13, d23`，无需对角线或镜像副本。两个入口都拒绝未知选簇方式。
+  - 特征输入使用暴力余弦距离时，内部距离缓存占 `8 × n × (n - 1) / 2` 字节。这个数字不含近邻工作区和输出，样本数翻倍时距离缓存约增至四倍。
+  - 暴力搜索和预计算距离的核心距离计算都把样本自身计入近邻。有效 `min_samples` 较大时分批选取第 k 小距离，近邻工作区随样本数线性增长。预计算数组仍由调用方持有，计算不会改写数组。
 
 ### 2. 曲线拟合与插值 (`BezierFit.hpp` / `BSplineInterp.hpp`)
 
@@ -24,10 +28,12 @@
   - `chordLengthParameters`：生成归一化 `[0, 1]` 弦长参数；
   - `fitBezierCurve`：要求 `degree >= 1` 且样本数 `>= degree + 1`，返回控制点 `[degree + 1, D]` 与残差平方和；
   - `evaluateBezierCurve`：在 `[0, 1]` 参数上求值（要求控制点数 `>= 2`）。
+  - 弦长在双精度下归一化后才转为单精度。多点全部重合时使用均匀参数。分块 QR 只保留当前批次和三角系统，结果仍保留每个样本的参数。残差用实际交付的单精度控制点计算，数值秩不足或控制点超出单精度范围时抛出异常。
 - **B-spline**：
   - `makeInterpSpline(x, y, num_points, num_dims, degree=3)`：构造一维严格递增自变量插值样条，目前支持 `degree = 1` 或 `3`（其他次数抛出 `ERROR_NOT_IMPLEMENTED`）；
   - `splPrep(points, num_points, num_dims, smoothing=0.0f, degree=3, parameters=nullptr)`：参数曲线拟合（`smoothing=0` 为精确插值，对齐 SciPy `splprep`）；
   - `evaluateBSpline`：要求 `num_knots == num_coefficients + degree + 1` 且节点非降序。
+  - 自动参数也须严格递增。若局部重复点导致参数相同，请合并重复点或显式给出递增参数。正平滑预算约束用返回系数在采样参数处计算的残差平方和。找不到预算内的可表示结果时抛出 `ERROR_INVALID_ARGUMENT`。
 
 ### 3. CPU 检测与池化算子 (`NMS.hpp` / `RoIAlign.hpp`)
 
