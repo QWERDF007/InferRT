@@ -47,10 +47,19 @@ foreach(_inferrt_requested_component IN LISTS _inferrt_requested_components)
     endif()
 endforeach()
 list(REMOVE_DUPLICATES _inferrt_load_components)
+if(NOT INFERRT_BUILD_TENSORRT AND NOT cvcuda IN_LIST _inferrt_requested_components)
+    list(REMOVE_ITEM _inferrt_load_components cvcuda)
+endif()
 
 set(_inferrt_need_cuda OFF)
 set(_inferrt_need_opencv OFF)
 foreach(_inferrt_component IN LISTS _inferrt_load_components)
+    if(NOT INFERRT_BUILD_TENSORRT AND _inferrt_component STREQUAL features)
+        set(_inferrt_need_opencv ON)
+        continue()
+    elseif(_inferrt_component STREQUAL model AND NOT INFERRT_BUILD_TENSORRT)
+        continue()
+    endif()
     if(_inferrt_component STREQUAL cvcuda
        OR _inferrt_component STREQUAL model
        OR _inferrt_component STREQUAL engine

@@ -26,8 +26,9 @@ if (MSVC)
     set(INFERRT_CXX_COMPILE_OPTIONS /EHa /utf-8 /bigobj /W4 /wd4251)
     set(INFERRT_C_COMPILE_OPTIONS /W4)
     # nvcc 的预处理由宿主 cl 执行：按系统代码页读 UTF-8 源会把多字节序列错误配对并吞掉换行，
-    # 产生错位的语法错误（C4819 是前兆）。与 CXX 一致显式声明源字符集为 UTF-8。
-    set(INFERRT_CUDA_COMPILE_OPTIONS -Xcompiler=/utf-8)
+    # 产生错位的语法错误（C4819 是前兆）。与 CXX 一致显式声明源字符集为 UTF-8，并启用
+    # CUDA 13.x CCCL 要求的标准预处理器 /Zc:preprocessor。
+    set(INFERRT_CUDA_COMPILE_OPTIONS -Xcompiler=/utf-8 -Xcompiler=/Zc:preprocessor)
     # set(CXX_WARNING_FLAGS "/permissive-")
 else ()
     set(INFERRT_CXX_COMPILE_OPTIONS ${C_WARNING_ERROR_FLAG} -Wall -Wno-unknown-pragmas -Wpointer-arith -Wmissing-declarations -Wredundant-decls -Wmultichar -Wno-unused-local-typedefs -Wunused -Wsuggest-override)

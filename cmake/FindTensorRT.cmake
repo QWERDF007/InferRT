@@ -213,7 +213,10 @@ if(WIN32)
   # dispatch/lean 是部署用的裁剪运行时，二者导出 stub API；与完整 nvinfer
   # 同时链接会使 createInferRuntime 等符号解析到 stub 实现。
   if(${TRT_MAJOR_VERSION} GREATER_EQUAL 10)
-    set(_modules nvinfer_10 nvinfer_plugin_10 nvonnxparser_10)
+    set(_modules
+        nvinfer_${TRT_MAJOR_VERSION}
+        nvinfer_plugin_${TRT_MAJOR_VERSION}
+        nvonnxparser_${TRT_MAJOR_VERSION})
     message(DEBUG "Using ${_modules}")
   else()
     set(_modules nvinfer nvinfer_plugin nvonnxparser)

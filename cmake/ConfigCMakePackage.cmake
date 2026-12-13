@@ -4,27 +4,26 @@ if(NOT DEFINED INFERRT_INSTALL_CMAKEDIR)
     set(INFERRT_INSTALL_CMAKEDIR "lib/cmake/${PROJECT_NAME}" CACHE STRING "InferRT CMake package install directory")
 endif()
 
-set(_INFERRT_PACKAGE_COMPONENTS core util ops)
-if(INFERRT_ENABLE_OPENCV)
-    list(APPEND _INFERRT_PACKAGE_COMPONENTS vision)
-endif()
-if(${PROJECT_NAME_UPPER}_ENABLE_CUDA)
-    list(APPEND _INFERRT_PACKAGE_COMPONENTS cvcuda)
-    if(${PROJECT_NAME_UPPER}_BUILD_TENSORRT)
-        list(APPEND _INFERRT_PACKAGE_COMPONENTS model engine features)
-        if(INFERRT_BUILD_SEARCH)
-            list(APPEND _INFERRT_PACKAGE_COMPONENTS search)
-        endif()
-    endif()
-endif()
-
+get_property(_INFERRT_PACKAGE_COMPONENTS GLOBAL PROPERTY INFERRT_PACKAGE_COMPONENTS)
+set(_inventory "{}")
 foreach(_inferrt_component IN LISTS _INFERRT_PACKAGE_COMPONENTS)
+    # A null entry denotes the whole public header tree of this component.
+    get_target_property(_subset inferrt_${_inferrt_component} INFERRT_HEADER_SUBSET)
+    if(_subset)
+        list(JOIN _subset "\",\"" _names)
+        string(JSON _inventory SET "${_inventory}" "${_inferrt_component}" "[\"${_names}\"]")
+    else()
+        string(JSON _inventory SET "${_inventory}" "${_inferrt_component}" null)
+    endif()
     install(EXPORT "${PROJECT_NAME}_${_inferrt_component}Targets"
         FILE "${PROJECT_NAME}_${_inferrt_component}Targets.cmake"
         NAMESPACE ${PROJECT_NAME}::
         DESTINATION "${INFERRT_INSTALL_CMAKEDIR}"
     )
 endforeach()
+
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/components.json" "${_inventory}\n")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/components.json" DESTINATION "${CMAKE_INSTALL_DATADIR}/InferRT")
 
 configure_package_config_file(
     "${CMAKE_CURRENT_LIST_DIR}/${PROJECT_NAME}Config.cmake.in"

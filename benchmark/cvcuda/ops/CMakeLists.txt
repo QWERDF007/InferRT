@@ -6,7 +6,7 @@ add_inferrt_benchmark(cuda_ops
         opencv_imgproc
 )
 
-if(TARGET inferrt_model)
+if(INFERRT_BUILD_TENSORRT)
     target_sources(inferrt_benchmark_cuda_ops PRIVATE ../preprocess/BenchmarkPreprocess.cpp)
     target_link_libraries(inferrt_benchmark_cuda_ops PRIVATE inferrt_model)
 endif()

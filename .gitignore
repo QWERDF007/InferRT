@@ -51,6 +51,7 @@ inferrt-*
 *.wts
 *.plan
 *.engine
+*.inferrt-cache/
 *.onnx
 *.bin
 *.log

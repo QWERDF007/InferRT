@@ -10,7 +10,7 @@
       "name": "core-only",
       "displayName": "Core-only Release",
       "description": "Build core, util and CPU operators without CUDA, TensorRT, OpenCV or Python.",
-      "binaryDir": "${sourceDir}/build",
+      "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "INFERRT_INSTALL_CMAKEDIR": "lib/cmake/InferRT",
@@ -30,7 +30,7 @@
       "name": "cpu-vision",
       "displayName": "CPU Vision Release",
       "description": "Build OpenCV vision algorithms, samples and benchmarks without GPU dependencies.",
-      "binaryDir": "${sourceDir}/build",
+      "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "INFERRT_INSTALL_CMAKEDIR": "lib/cmake/InferRT",
@@ -50,7 +50,7 @@
       "name": "cuda",
       "displayName": "CUDA Release",
       "description": "Build CPU vision and CUDA operators without TensorRT or Python.",
-      "binaryDir": "${sourceDir}/build",
+      "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "INFERRT_INSTALL_CMAKEDIR": "lib/cmake/InferRT",
@@ -70,7 +70,7 @@
       "name": "full",
       "displayName": "Full Release",
       "description": "Build all required InferRT modules and Python bindings; ONNX Runtime/OpenVINO are opt-in.",
-      "binaryDir": "${sourceDir}/build",
+      "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "INFERRT_INSTALL_CMAKEDIR": "lib/cmake/InferRT",

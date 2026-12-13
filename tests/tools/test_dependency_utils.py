@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 import pytest
 
-from tools.dependency_utils import link_file, resolve_dependency_root
+from tools.dependency_utils import link_file, load_dependencies, resolve_dependency_root
 
 
 def test_copy_mode_replaces_existing_symlink(tmp_path):
@@ -49,12 +50,34 @@ def test_manifest_default_precedes_stale_cmake_cache(tmp_path, monkeypatch):
     )
 
 
+@pytest.mark.parametrize(("name", "root"), [
+    ("faiss", "Faiss_HOME"),
+    ("faiss-mkl-runtime", "MKL_ROOT"),
+    ("python-torch-zlib", "Python_ROOT_DIR"),
+])
+def test_deploy_uses_configured_sdk_even_when_defaults_exist(tmp_path, monkeypatch, name, root):
+    manifest = Path(__file__).resolve().parents[2] / "tools/dependencies.json"
+    dep = next(item for item in load_dependencies(manifest) if item["name"] == name)
+    default = tmp_path / "other-sdk"
+    default.mkdir()
+    dep["default"] = default.as_posix()
+    monkeypatch.setenv(root, default.as_posix())
+    configured = tmp_path / "linked-sdk"
+    configured.mkdir()
+    marker = "PYTHON_ROOT" if root == "Python_ROOT_DIR" else root.upper()
+    (tmp_path / "CMakeCache.txt").write_text(
+        f"{root}:PATH={configured.as_posix()}\n"
+        f"INFERRT_DEPENDENCY_{marker}_LAST_VALUE:INTERNAL={configured.as_posix()}\n",
+        encoding="utf-8",
+    )
+    assert resolve_dependency_root(dep, tmp_path, platform="windows") == configured
+
+
 def test_link_runtime_uses_selected_build_tree(tmp_path):
     import json
     import shutil
     import subprocess
     import sys
-    from pathlib import Path
 
     tools = tmp_path / "tools"
     tools.mkdir()

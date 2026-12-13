@@ -344,10 +344,9 @@ def resolve_dependency_root(
 ) -> Path | None:
     """解析依赖条目的根目录。
 
-    解析顺序为：直接路径、环境变量、JSON ``default`` 字段、
-    ``CMakeCache.txt``、JSON 指定的 CMake 配置文件。设置 ``<platform>_root``
-    时，该字段优先于通用 ``root``。清单默认值优先于无法静态展开的 CMake
-    表达式。
+    直接路径、已配置的平台根目录或由 CMake 确认的构建路径优先。
+    其余依次取环境变量、存在的清单默认目录、历史缓存和配置文件。
+    已确认路径失效时由部署方报告缺失，避免替换成另一套 SDK。
 
     Args:
         dep: 依赖条目。
@@ -367,23 +366,17 @@ def resolve_dependency_root(
     if is_direct_root(root_spec) or not dep.get("cmake"):
         return resolve_project_path(root_spec, repo_root)
 
+    cache_file = build_dir / "CMakeCache.txt"
+    cache_value = read_cmake_cache_value(cache_file, root_spec)
+    if cache_value and (platform_root or cache_value == read_cmake_cache_value(
+        cache_file, f"INFERRT_DEPENDENCY_{root_spec.upper()}_LAST_VALUE"
+    )):
+        return resolve_project_path(cache_value, repo_root)
+
     for env_name in _candidate_env_names(dep, root_spec):
         value = os.environ.get(env_name)
         if value:
             return resolve_project_path(value, repo_root)
-
-    # A platform-specific root describes a different filesystem location than
-    # the dependency's generic installation root.  For example, OpenCV's
-    # CMake package lives beside ``bin`` while Windows runtime DLLs live in
-    # ``OpenCV_BIN_DIR``.  Once configure has resolved that location, the
-    # cache value is the authoritative platform root; applying the generic
-    # default here would point the runtime collector at the wrong directory.
-    if platform_root not in (None, ""):
-        cache_value = read_cmake_cache_value(build_dir / "CMakeCache.txt", root_spec)
-        if cache_value:
-            cache_root = resolve_project_path(cache_value, repo_root)
-            if cache_root.exists():
-                return cache_root
 
     default_value = dep.get("default")
     if default_value:
@@ -391,7 +384,6 @@ def resolve_dependency_root(
         if candidate.exists():
             return candidate
 
-    cache_value = read_cmake_cache_value(build_dir / "CMakeCache.txt", root_spec)
     if cache_value:
         return resolve_project_path(cache_value, repo_root)
 

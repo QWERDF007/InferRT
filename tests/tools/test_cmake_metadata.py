@@ -39,12 +39,12 @@ def test_preset_minimum_matches_project_minimum() -> None:
 
     assert _version_tuple(preset) == _version_tuple(match.group(1))
 
-def test_presets_share_standard_build_tree() -> None:
+def test_presets_isolate_build_trees() -> None:
     presets = json.loads((ROOT / "CMakePresets.json").read_text(encoding="utf-8"))
 
     binary_dirs = {str(preset["binaryDir"]) for preset in presets["configurePresets"]}
 
-    assert binary_dirs == {"${sourceDir}/build"}
+    assert binary_dirs == {"${sourceDir}/build/${presetName}"}
 
 
 def test_package_config_uses_standard_prefix_layout() -> None:
@@ -311,11 +311,17 @@ def test_faiss_config_caches_manifest_mkl_default(tmp_path: Path, monkeypatch) -
     (fake_faiss / "include" / "faiss").mkdir(parents=True)
     (fake_faiss / "lib").mkdir()
     (fake_faiss / "bin").mkdir()
-    (fake_faiss / "include" / "faiss" / "Index.h").write_text("", encoding="utf-8")
+    (fake_faiss / "include" / "faiss" / "Index.h").write_text(
+        "#define FAISS_VERSION_MAJOR 1\n#define FAISS_VERSION_MINOR 16\n#define FAISS_VERSION_PATCH 1\n",
+        encoding="utf-8",
+    )
     (fake_faiss / "lib" / "faiss.lib").write_bytes(b"import")
     (fake_faiss / "bin" / "faiss.dll").write_bytes(b"runtime")
     stale_faiss = tmp_path / "stale-faiss"
     stale_faiss.mkdir()
+    (stale_faiss / "FaissConfig.cmake").write_text("add_library(Faiss::faiss INTERFACE IMPORTED)\n", encoding="utf-8")
+    for variable in ("Faiss_HOME", "Faiss_ROOT", "FAISS_ROOT"):
+        monkeypatch.delenv(variable, raising=False)
     fake_mkl = tmp_path / "mkl"
     (fake_mkl / "lib").mkdir(parents=True)
 
@@ -335,10 +341,13 @@ def test_faiss_config_caches_manifest_mkl_default(tmp_path: Path, monkeypatch) -
     (source / "CMakeLists.txt").write_text(
         "cmake_minimum_required(VERSION 3.25)\n"
         "project(FaissDefaultProbe NONE)\n"
+        f'set(Faiss_DIR "{stale_faiss.as_posix()}" CACHE PATH "old config package")\n'
+        f'set(Faiss_LIB_RELEASE "{stale_faiss.as_posix()}/lib/faiss.lib" CACHE FILEPATH "old import library")\n'
+        f'set(Faiss_LIB_DEBUG "{stale_faiss.as_posix()}/lib/faissd.lib" CACHE FILEPATH "old debug library")\n'
         f'set(Faiss_HOME "{stale_faiss.as_posix()}" CACHE PATH "Faiss installation directory")\n'
         f'set(INFERRT_DEPENDENCY_MANIFEST "{manifest.as_posix()}")\n'
         f'include("{config_module}")\n'
-        'file(WRITE "${CMAKE_BINARY_DIR}/faiss-values.txt" "${Faiss_HOME}\n${MKL_ROOT}\n")\n',
+        'file(WRITE "${CMAKE_BINARY_DIR}/faiss-values.txt" "${Faiss_HOME}\n${MKL_ROOT}\n${Faiss_LIBS}\n${Faiss_VERSION}\n")\n',
         encoding="utf-8",
     )
 
@@ -349,8 +358,10 @@ def test_faiss_config_caches_manifest_mkl_default(tmp_path: Path, monkeypatch) -
         text=True,
     )
 
-    faiss_home, mkl_root = (build / "faiss-values.txt").read_text(encoding="utf-8").splitlines()
+    faiss_home, mkl_root, link_lib, version = (build / "faiss-values.txt").read_text(encoding="utf-8").splitlines()
     assert Path(faiss_home).resolve() == fake_faiss.resolve()
+    assert Path(link_lib).resolve() == (fake_faiss / "lib/faiss.lib").resolve()
+    assert version == "1.16.1"
     assert Path(mkl_root).resolve() == fake_mkl.resolve()
     cache = (build / "CMakeCache.txt").read_text(encoding="utf-8")
     assert f"MKL_ROOT:PATH={fake_mkl.as_posix()}" in cache

@@ -7,24 +7,40 @@ function(add_plugin_library PLUGIN_NAME)
     # 解析函数参数
     set(options "")
     set(oneValueArgs "")
-    set(multiValueArgs PRIVATE_LIBS PUBLIC_LIBS PRIVATE_INCS PUBLIC_INCS EXCLUDE_SOURCES)
+    set(multiValueArgs PRIVATE_LIBS PUBLIC_LIBS PRIVATE_INCS PUBLIC_INCS EXCLUDE_SOURCES SOURCES PUBLIC_HEADERS)
     cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
     
     set(TARGET_NAME "${PROJECT_NAME_LOWER}_${PLUGIN_NAME}")
     set(TARGET_EXPORT_SET "${PROJECT_NAME}_${PLUGIN_NAME}Targets")
 
-    # 获取所有源文件的相对路径
-    file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} *.cpp *.cu)
+    if(ARG_SOURCES)
+        set(SOURCES ${ARG_SOURCES})
+    else()
+        file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} *.cpp *.cu)
+    endif()
 
     if(ARG_EXCLUDE_SOURCES)
         list(REMOVE_ITEM SOURCES ${ARG_EXCLUDE_SOURCES})
     endif()
 
-    # 获取所有头文件的相对路径
-    file(GLOB_RECURSE HEADERS CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} *.h *.hpp *.cuh)
+    set(public_root "${CMAKE_CURRENT_SOURCE_DIR}/include")
+    set(HEADERS)
+    if(ARG_PUBLIC_HEADERS)
+        # Keep the build interface as narrow as the installed subset.
+        set(public_root "${CMAKE_CURRENT_BINARY_DIR}/public")
+        foreach(header IN LISTS ARG_PUBLIC_HEADERS)
+            set(relative "${PROJECT_NAME_LOWER}/${PLUGIN_NAME}/${header}")
+            configure_file("include/${relative}" "${public_root}/${relative}" COPYONLY)
+            list(APPEND HEADERS "${public_root}/${relative}")
+        endforeach()
+    else()
+        file(GLOB_RECURSE HEADERS CONFIGURE_DEPENDS RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} *.h *.hpp *.cuh)
+    endif()
 
     add_library(${TARGET_NAME} SHARED ${SOURCES} ${HEADERS})
     add_library(${PROJECT_NAME}::${PLUGIN_NAME} ALIAS ${TARGET_NAME})
+    set_property(GLOBAL APPEND PROPERTY INFERRT_PACKAGE_COMPONENTS "${PLUGIN_NAME}")
+    set_property(TARGET ${TARGET_NAME} PROPERTY INFERRT_HEADER_SUBSET "${ARG_PUBLIC_HEADERS}")
 
     inferrt_apply_compile_options(${TARGET_NAME})
 
@@ -53,9 +69,9 @@ function(add_plugin_library PLUGIN_NAME)
         PRIVATE
             ${ARG_PRIVATE_INCS}
         PUBLIC
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<BUILD_INTERFACE:${public_root}>
             $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
-            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include/${PLUGIN_NAME}> 
+            $<BUILD_INTERFACE:${public_root}/${PLUGIN_NAME}>
             $<INSTALL_INTERFACE:include>
             ${ARG_PUBLIC_INCS}
     )
@@ -81,7 +97,7 @@ function(add_plugin_library PLUGIN_NAME)
     # DIRECTORY path/to/dir 会安装 dir 目录本身及其内容
     # DIRECTORY path/to/dir/ - 只安装 dir 目录的内容（不包含 dir 本身）
     install(
-        DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/include/${PROJECT_NAME_LOWER}/${PLUGIN_NAME}/ 
+        DIRECTORY ${public_root}/${PROJECT_NAME_LOWER}/${PLUGIN_NAME}/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/${PROJECT_NAME_LOWER}/${PLUGIN_NAME} # e.g. <install-prefix>/include/inferrt/cvcuda
         COMPONENT dev
         FILES_MATCHING
