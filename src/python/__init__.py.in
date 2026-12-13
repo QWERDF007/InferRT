@@ -1,0 +1,16 @@
+"""InferRT. Optional modules match the installed CMake components."""
+from inferrt_ops_py import *
+
+if @PYTHON_VISION@:
+    from inferrt_vision_py import *
+    from .inspection import Inspection as Inspection
+    from .replay import InspectionReplay as InspectionReplay
+    from .comparison import Comparison as Comparison, InspectionSample as InspectionSample
+
+if @PYTHON_ENGINE@:
+    from inferrt_model_py import *
+    from typing import TYPE_CHECKING as _TYPE_CHECKING
+
+    if _TYPE_CHECKING:
+        from ._streams import *
+        from ._streams import __getattr__ as __getattr__

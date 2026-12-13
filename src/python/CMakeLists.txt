@@ -1,76 +1,45 @@
-# Python 配置现在由 cmake/ConfigPython.cmake 统一处理
-
 find_package(Python COMPONENTS Interpreter Development.Module NumPy REQUIRED)
 
-pybind11_add_module(inferrt_model_py MODULE InferRTModelPybind.cpp)
-pybind11_add_module(inferrt_ops_py MODULE InferRTOpsPybind.cpp)
+function(inferrt_python_module target source)
+    pybind11_add_module(${target} MODULE ${source})
+    inferrt_apply_compile_options(${target})
+    target_link_libraries(${target} PRIVATE inferrt_core Python::NumPy ${ARGN})
+    set_target_properties(${target} PROPERTIES
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+    foreach(config IN LISTS CMAKE_CONFIGURATION_TYPES)
+        string(TOUPPER "${config}" config_upper)
+        set_property(TARGET ${target} PROPERTY LIBRARY_OUTPUT_DIRECTORY_${config_upper} "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+    endforeach()
+    install(TARGETS ${target}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR}
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+endfunction()
 
-inferrt_apply_compile_options(inferrt_model_py)
-inferrt_apply_compile_options(inferrt_ops_py)
-
-set_target_properties(inferrt_model_py PROPERTIES
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-)
-
-set_target_properties(inferrt_ops_py PROPERTIES
-    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-)
-
-if(MSVC)
-    set_target_properties(inferrt_model_py PROPERTIES
-        LIBRARY_OUTPUT_DIRECTORY_DEBUG "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-        LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-        LIBRARY_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-        LIBRARY_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-    )
-    set_target_properties(inferrt_ops_py PROPERTIES
-        LIBRARY_OUTPUT_DIRECTORY_DEBUG "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-        LIBRARY_OUTPUT_DIRECTORY_RELEASE "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-        LIBRARY_OUTPUT_DIRECTORY_MINSIZEREL "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-        LIBRARY_OUTPUT_DIRECTORY_RELWITHDEBINFO "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-    )
+inferrt_python_module(inferrt_ops_py InferRTOpsPybind.cpp inferrt_ops dlpack::dlpack)
+if(TARGET inferrt_cvcuda)
+    target_link_libraries(inferrt_ops_py PRIVATE inferrt_cvcuda CUDA::cudart)
 endif()
 
-target_link_libraries(inferrt_model_py
-    PRIVATE
-        inferrt_core
-        inferrt_model
-        inferrt_util
-        CUDA::cudart
-        Python::NumPy
-        dlpack::dlpack
-)
+set(python_files)
+set(PYTHON_VISION False)
+set(PYTHON_ENGINE False)
+if(TARGET inferrt_vision)
+    inferrt_python_module(inferrt_vision_py InferRTVisionPybind.cpp inferrt_vision)
+    set(PYTHON_VISION True)
+    list(APPEND python_files inspection.py comparison.py replay.py)
+endif()
+if(TARGET inferrt_engine)
+    inferrt_python_module(inferrt_model_py InferRTModelPybind.cpp inferrt_model inferrt_engine inferrt_features inferrt_util CUDA::cudart dlpack::dlpack)
+    target_sources(inferrt_model_py PRIVATE PySegmenter.cpp PyRoiEncoder.cpp PyEncoder.cpp)
+    set(PYTHON_ENGINE True)
+    list(APPEND python_files _streams.pyi py.typed)
+endif()
 
-target_link_libraries(inferrt_ops_py
-    PRIVATE
-        inferrt_core
-        inferrt_ops
-        inferrt_cvcuda
-        CUDA::cudart
-        Python::NumPy
-        dlpack::dlpack
-)
-
-target_include_directories(inferrt_model_py
-    PRIVATE
-        ${Python_INCLUDE_DIRS}
-)
-
-target_include_directories(inferrt_ops_py
-    PRIVATE
-        ${Python_INCLUDE_DIRS}
-)
-
-install(
-    TARGETS inferrt_model_py
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR}
-    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-)
-
-install(
-    TARGETS inferrt_ops_py
-    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    LIBRARY DESTINATION ${CMAKE_INSTALL_BINDIR}
-    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-)
+foreach(module IN LISTS python_files)
+    configure_file("${module}" "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/inferrt/${module}" COPYONLY)
+    install(FILES "${module}" DESTINATION ${CMAKE_INSTALL_BINDIR}/inferrt)
+endforeach()
+set(package_init "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/inferrt/__init__.py")
+configure_file(__init__.py.in "${package_init}" @ONLY)
+install(FILES "${package_init}" DESTINATION ${CMAKE_INSTALL_BINDIR}/inferrt)

@@ -10,6 +10,23 @@ def _as_matrix(values: list[float], dims: int) -> np.ndarray:
     return np.asarray(values, dtype=np.float32).reshape(-1, dims)
 
 
+@pytest.mark.parametrize("degree,n", [(1, 255), (3, 256), (5, 257), (9, 1025)])
+def test_bezier_least_squares_matches_reference(ops_module, degree, n):
+    interpolate = pytest.importorskip("scipy.interpolate")
+    rng = np.random.default_rng(131)
+    u = np.linspace(0, 1, n, dtype=np.float32)
+    if n > 512:
+        u[:256] = 0  # The first block alone cannot identify all controls.
+    points = rng.normal(size=(n, 3)).astype(np.float32)
+    design = interpolate.BPoly(np.eye(degree + 1)[:, None, :], [0, 1])(u)
+    expected = np.linalg.lstsq(design, points, rcond=None)[0]
+    fit = ops_module.fit_bezier_curve(points, degree, u)
+    actual = _as_matrix(fit.control_points, 3)
+    np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=1e-6)
+    rss = np.sum((design @ actual - points) ** 2)
+    np.testing.assert_allclose(fit.residual_sum_squares, rss, rtol=1e-10)
+
+
 def test_fit_bezier_curve_matches_scipy_bpoly_evaluation(ops_module) -> None:
     scipy_interpolate = pytest.importorskip("scipy.interpolate")
 

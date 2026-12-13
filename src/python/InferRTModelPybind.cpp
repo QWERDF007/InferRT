@@ -11,6 +11,11 @@
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/Tensor.hpp>
 #include <inferrt/model/Buffers.hpp>
+#include <inferrt/model/Classifier.hpp>
+#include <inferrt/model/Detector.hpp>
+#include <inferrt/model/InstanceSegmenter.hpp>
+#include "PyImageView.hpp"
+#include "PyImageStream.hpp"
 #include <inferrt/model/ModelFactory.hpp>
 #include <inferrt/model/Utils.hpp>
 #include <inferrt/util/CudaCheckError.hpp>
@@ -94,6 +99,7 @@ std::unique_ptr<irt::model::IModelConfig> cloneModelConfig(const irt::model::IMo
     }
     cloned->setRuntime(config.runtime());
     cloned->setPrecision(config.precision());
+    cloned->setStrictPrecision(config.strictPrecision());
     return cloned;
 }
 
@@ -210,7 +216,7 @@ size_t tensorElementCount(const irt::Shape &shape, const std::string &tensor_nam
  */
 py::array asContiguousArray(const py::handle &input, irt::TensorDataType data_type)
 {
-    static py::object numpy = py::module_::import("numpy");
+    const py::object numpy = py::module_::import("numpy");
     return py::array(numpy.attr("ascontiguousarray")(input, dataTypeToPyDType(data_type)));
 }
 
@@ -1579,6 +1585,151 @@ PYBIND11_MODULE(inferrt_model_py, m)
 
     /** Python 侧 InferRT 异常类型，对应 C++ `irt::Exception`。 */
     py::register_exception<irt::Exception>(m, "InferRTError");
+    extern void bindSegmenter(py::module_ &);
+    bindSegmenter(m);
+    extern void bindEncoder(py::module_ &);
+    bindEncoder(m);
+    extern void bindRoiEncoder(py::module_ &);
+    bindRoiEncoder(m);
+    using Metrics = irt::engine::EngineMetricsSnapshot;
+    py::class_<Metrics>(m, "EngineMetrics")
+        .def_readonly("accepted_requests", &Metrics::accepted_requests)
+        .def_readonly("completed_requests", &Metrics::completed_requests)
+        .def_readonly("completed_batches", &Metrics::completed_batches)
+        .def_readonly("failed_requests", &Metrics::failed_requests)
+        .def_readonly("cancelled_requests", &Metrics::cancelled_requests)
+        .def_readonly("timed_out_requests", &Metrics::timed_out_requests)
+        .def_readonly("queued_requests", &Metrics::queued_requests)
+        .def_readonly("inflight_batches", &Metrics::inflight_batches);
+    irt::python::bindImageStream<irt::Classifications>(m, "ClassificationStream", "ClassificationRequest");
+    irt::python::bindImageStream<irt::Detections>(m, "DetectionStream", "DetectionRequest");
+    irt::python::bindImageStream<irt::Instances>(m, "InstanceStream", "InstanceRequest");
+
+    m.def("read_imagenet_labels", &irt::model::readImagenetLabels, py::arg("path"));
+    py::class_<irt::Classification>(m, "Classification")
+        .def_readonly("class_id", &irt::Classification::class_id)
+        .def_readonly("label", &irt::Classification::label)
+        .def_readonly("logit", &irt::Classification::logit)
+        .def_readonly("score", &irt::Classification::score);
+    py::class_<irt::Classifier>(m, "Classifier")
+        .def("stream", [](const irt::Classifier &task, size_t limit, int batch, int wait, int top_k) {
+            py::gil_scoped_release release;
+            return irt::engine::openStream(task, {limit, batch, std::chrono::milliseconds(wait)}, top_k);
+        }, py::kw_only(), py::arg("max_inflight") = 8, py::arg("batch_size") = 1, py::arg("batch_wait_ms") = 0,
+           py::arg("top_k") = 1)
+        .def_static("load", [](const std::string &path, std::string runtime, std::string model,
+                               std::vector<std::string> labels, std::optional<std::pair<int, int>> size,
+                               int classes, int max_batch) {
+            irt::ClassifierConfig config;
+            config.runtime = std::move(runtime);
+            config.model = std::move(model);
+            config.max_batch = max_batch;
+            if (size) config.input_size = cv::Size(size->first, size->second);
+            config.classes = classes;
+            config.labels = std::move(labels);
+            py::gil_scoped_release release;
+            return irt::Classifier::load(path, std::move(config));
+        }, py::arg("path"), py::kw_only(), py::arg("runtime") = "tensorrt", py::arg("model") = "",
+           py::arg("labels") = std::vector<std::string>{}, py::arg("input_size") = py::none(),
+           py::arg("classes") = 0, py::arg("max_batch") = 1)
+        .def_property_readonly("input_size", [](const irt::Classifier &classifier) {
+            const auto size = classifier.inputSize();
+            return py::make_tuple(size.width, size.height);
+        })
+        .def("__call__", [](irt::Classifier &classifier, py::array image, int k, bool copy) {
+            const auto view = irt::python::imageView(image, copy);
+            py::gil_scoped_release release;
+            return classifier.classify(view, k);
+        }, py::arg("image").noconvert(), py::kw_only(), py::arg("top_k") = 1, py::arg("copy") = true)
+        .def("batch", [](irt::Classifier &classifier, std::vector<py::array> images, int k, bool copy) {
+            const auto views = irt::python::imageViews(images, copy);
+            py::gil_scoped_release release;
+            return classifier.classifyBatch(views, k);
+        }, py::arg("images").noconvert(), py::kw_only(), py::arg("top_k") = 1, py::arg("copy") = true);
+
+    py::class_<irt::Detection>(m, "Detection")
+        .def_readonly("score", &irt::Detection::score)
+        .def_readonly("class_id", &irt::Detection::class_id)
+        .def_readonly("label", &irt::Detection::label)
+        .def_property_readonly("box", [](const irt::Detection &d) {
+            return py::make_tuple(d.x1, d.y1, d.x2, d.y2);
+        });
+    py::class_<irt::Instance, irt::Detection>(m, "Instance")
+        .def_property_readonly("mask", [](py::object owner) {
+            const auto &mask = owner.cast<const irt::Instance &>().mask;
+            return py::array_t<uint8_t>({mask.rows, mask.cols}, {py::ssize_t(mask.step[0]), py::ssize_t(1)},
+                                        mask.data, owner);
+        });
+    py::class_<irt::InstanceSegmenter>(m, "InstanceSegmenter")
+        .def("stream", &irt::python::openImageStream<irt::InstanceSegmenter>, py::kw_only(),
+             py::arg("max_inflight") = 8, py::arg("batch_size") = 1, py::arg("batch_wait_ms") = 0)
+        .def_static("load", [](const std::string &path, std::string runtime, std::string model,
+                               std::vector<std::string> labels, float score, float nms, int limit,
+                               std::optional<std::pair<int,int>> size, int classes, int max_batch, float threshold) {
+            irt::InstanceSegmenterConfig config;
+            config.runtime = std::move(runtime);
+            config.model = std::move(model);
+            config.max_batch = max_batch;
+            config.options = {score, nms, limit, std::move(labels)};
+            if (size) config.options.input_size = cv::Size(size->first, size->second);
+            config.options.classes = classes;
+            config.mask_threshold = threshold;
+            py::gil_scoped_release release;
+            return irt::InstanceSegmenter::load(path, std::move(config));
+        }, py::arg("path"), py::kw_only(), py::arg("runtime") = "tensorrt", py::arg("model") = "",
+           py::arg("labels") = std::vector<std::string>{}, py::arg("min_score") = .35f,
+           py::arg("nms_threshold") = .5f, py::arg("max_instances") = 20, py::arg("input_size") = py::none(),
+           py::arg("classes") = 0, py::arg("max_batch") = 1, py::arg("mask_threshold") = 0.f)
+        .def_property_readonly("input_size", [](const irt::InstanceSegmenter &task) {
+            const auto size = task.inputSize();
+            return py::make_tuple(size.width, size.height);
+        })
+        .def("__call__", [](irt::InstanceSegmenter &task, py::array image, std::optional<float> score, bool copy) {
+            const auto view = irt::python::imageView(image, copy);
+            py::gil_scoped_release release;
+            return task.segment(view, score);
+        }, py::arg("image").noconvert(), py::kw_only(), py::arg("min_score") = py::none(), py::arg("copy") = true)
+        .def("batch", [](irt::InstanceSegmenter &task, std::vector<py::array> images,
+                         std::optional<float> score, bool copy) {
+            const auto views = irt::python::imageViews(images, copy);
+            py::gil_scoped_release release;
+            return task.segmentBatch(views, score);
+        }, py::arg("images").noconvert(), py::kw_only(), py::arg("min_score") = py::none(), py::arg("copy") = true);
+
+    py::class_<irt::Detector>(m, "Detector")
+        .def("stream", &irt::python::openImageStream<irt::Detector>, py::kw_only(),
+             py::arg("max_inflight") = 8, py::arg("batch_size") = 1, py::arg("batch_wait_ms") = 0)
+        .def_static("load", [](const std::string &path, std::string runtime, std::string model,
+                               std::vector<std::string> labels, float score, float nms, int limit,
+                               std::optional<std::pair<int,int>> size, int classes, int max_batch) {
+            irt::DetectorConfig config;
+            config.runtime = std::move(runtime);
+            config.max_batch = max_batch;
+            config.model = std::move(model);
+            config.options = {score, nms, limit, std::move(labels)};
+            if (size) config.options.input_size = cv::Size(size->first, size->second);
+            config.options.classes = classes;
+            py::gil_scoped_release release;
+            return irt::Detector::load(path, std::move(config));
+        }, py::arg("path"), py::kw_only(), py::arg("runtime") = "tensorrt", py::arg("model") = "",
+           py::arg("labels") = std::vector<std::string>{}, py::arg("min_score") = .25f,
+           py::arg("nms_threshold") = .45f, py::arg("max_detections") = 300,
+           py::arg("input_size") = py::none(), py::arg("classes") = 0, py::arg("max_batch") = 1)
+        .def_property_readonly("input_size", [](const irt::Detector &d) {
+            const auto size = d.inputSize();
+            return py::make_tuple(size.width, size.height);
+        })
+        .def("__call__", [](irt::Detector &detector, py::array image, std::optional<float> score, bool copy) {
+            const auto view = irt::python::imageView(image, copy);
+            py::gil_scoped_release release;
+            return detector.detect(view, score);
+        }, py::arg("image").noconvert(), py::kw_only(), py::arg("min_score") = py::none(), py::arg("copy") = true)
+        .def("batch", [](irt::Detector &detector, std::vector<py::array> images,
+                                std::optional<float> score, bool copy) {
+            const auto views = irt::python::imageViews(images, copy);
+            py::gil_scoped_release release;
+            return detector.detectBatch(views, score);
+        }, py::arg("images").noconvert(), py::kw_only(), py::arg("min_score") = py::none(), py::arg("copy") = true);
 
     py::enum_<irt::model::LogLevel>(m, "LogLevel", "InferRT 日志级别。")
         .value("INTERNAL_ERROR", irt::model::LogLevel::InternalError)
@@ -1681,7 +1832,9 @@ PYBIND11_MODULE(inferrt_model_py, m)
             { self.setRuntime(parseRuntimeObject(value, self.runtime())); },
             "模型后端与设备的统一运行目标。")
         .def_property("precision", &irt::model::IModelConfig::precision, &irt::model::IModelConfig::setPrecision,
-                      "TensorRT 构建精度；FP16 保持 float32 I/O。");
+                      "请求的构建精度。构建策略见 preview_model_build，实际端口类型见 tensor_dtype。")
+        .def_property("strict_precision", &irt::model::IModelConfig::strictPrecision,
+                      &irt::model::IModelConfig::setStrictPrecision, "要求可兑现的构建策略，无法保证时拒绝。");
 
     py::class_<PyModel>(m, "Model", "InferRT Python 模型包装器。")
         .def("name", &PyModel::name, "返回模型名称。")
@@ -1726,5 +1879,48 @@ PYBIND11_MODULE(inferrt_model_py, m)
         py::arg("name"), py::arg("config") = py::none(), "根据注册名称和配置对象创建模型对象。");
 
     m.def("is_supported_model", &irt::model::isSupportedModel, py::arg("name"), "查询模型名称是否已注册。");
+    using irt::model::ModelBuild;
+    using irt::model::ModelInfo;
+    using irt::model::PatchTokenMetadata;
+    py::enum_<ModelBuild>(m, "ModelBuild")
+        .value("UNDECLARED", ModelBuild::Undeclared)
+        .value("TENSORRT", ModelBuild::TensorRT)
+        .value("PORTABLE", ModelBuild::Portable)
+        .value("EXTERNAL_GRAPH", ModelBuild::ExternalGraph)
+        .value("UNAVAILABLE", ModelBuild::Unavailable);
+    py::class_<PatchTokenMetadata>(m, "PatchTokenMetadata")
+        .def_readonly("patch_size", &PatchTokenMetadata::patch_size)
+        .def_readonly("channels", &PatchTokenMetadata::channels);
+    py::class_<ModelInfo>(m, "ModelInfo")
+        .def_readonly("key", &ModelInfo::key)
+        .def_readonly("canonical_key", &ModelInfo::canonical_key)
+        .def_readonly("build", &ModelInfo::build)
+        .def_readonly("dynamic_batch", &ModelInfo::dynamic_batch)
+        .def_readonly("patch_tokens", &ModelInfo::patch_tokens)
+        .def_readonly("features", &ModelInfo::features);
+    using irt::model::ModelBuildPreview;
+    using irt::model::PrecisionPolicy;
+    py::enum_<PrecisionPolicy>(m, "PrecisionPolicy")
+        .value("FLOAT32_NO_TF32", PrecisionPolicy::Float32NoTF32)
+        .value("ALLOW_FLOAT16", PrecisionPolicy::AllowFloat16)
+        .value("GRAPH_TYPES", PrecisionPolicy::GraphTypes)
+        .value("INFERENCE_HINT", PrecisionPolicy::InferenceHint);
+    py::class_<ModelBuildPreview>(m, "ModelBuildPreview")
+        .def_readonly("model", &ModelBuildPreview::model)
+        .def_readonly("runtime", &ModelBuildPreview::runtime)
+        .def_readonly("requested_precision", &ModelBuildPreview::requested_precision)
+        .def_readonly("precision_policy", &ModelBuildPreview::precision_policy)
+        .def_readonly("input_names", &ModelBuildPreview::input_names)
+        .def_property_readonly("input_shapes", [](const ModelBuildPreview &preview) {
+            std::vector<std::vector<int64_t>> shapes;
+            for (const auto &shape : preview.input_shapes) shapes.push_back(shape.dims);
+            return shapes;
+        })
+        .def_readonly("output_names", &ModelBuildPreview::output_names);
+    m.def("preview_model_build", [](const std::string &name, const irt::model::IModelConfig *config) {
+        return config ? irt::model::previewModelBuild(name, *config) : irt::model::previewModelBuild(name);
+    }, py::arg("name"), py::arg("config") = py::none(), "检查构图请求，返回规范化的端口配置和精度策略。");
+    m.def("describe_model", &irt::model::describeModel, py::arg("name"), "按注册键查询模型声明。");
+    m.def("list_models", &irt::model::listModels, "按注册键排序，包含别名。");
     m.def("get_registered_model_names", &irt::model::getRegisteredModelNames, "返回当前所有已注册模型名称。");
 }

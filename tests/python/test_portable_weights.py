@@ -95,7 +95,8 @@ def test_weight_backends(name, relative, side, irt_module, model_root, default_i
     assert not failures, "\n".join(failures)
 
 @pytest.mark.parametrize("target", ["onnxruntime:cpu", "openvino:cpu"])
-def test_owned_dynamic_cache(target, irt_module, model_root, default_image, tmp_path, compare_runtimes, compare_devices):
+def test_owned_dynamic_cache(target, irt_module, model_root, default_image, tmp_path, compare_runtimes, compare_devices,
+                             monkeypatch):
     import shutil
     backend = "ONNXRUNTIME" if target.startswith("onnxruntime") else "OPENVINO"
     if (backend, "cpu") not in available_runtime_device_pairs(irt_module, compare_runtimes, compare_devices):
@@ -106,6 +107,8 @@ def test_owned_dynamic_cache(target, irt_module, model_root, default_image, tmp_
     weights = tmp_path / source.name
     shutil.copyfile(source, weights)
     graph = weights.with_suffix(".onnx")
+    cache = tmp_path / "user-cache"
+    monkeypatch.setenv("INFERRT_CACHE_DIR", str(cache))
     image = np.ascontiguousarray(preprocess_image(default_image, (518, 518)))
     cfg = irt_module.ModelConfig()
     cfg.runtime, cfg.input_shape, cfg.dynamic_batch_range = target, list(image.shape), [1, 1, 2]
@@ -114,16 +117,43 @@ def test_owned_dynamic_cache(target, irt_module, model_root, default_image, tmp_
         model.build_or_load(str(weights))
         return model
     graph.write_bytes(b"external graph")
-    with pytest.raises(irt_module.InferRTError, match="Unowned ONNX"):
-        build()
+    model = irt_module.create_model("dinov2_vits14", config=cfg)
+    model.build(str(weights))
+    sentinel = tmp_path / "export.onnx.tmp"
+    sentinel.write_bytes(b"mine")
+    exported = tmp_path / "export.onnx"
+    model.save(str(exported))
+    assert exported.stat().st_size > 0
+    model.save(str(exported))  # A matching export pair remains replaceable.
+    sidecar = tmp_path / "other.onnx.manifest.json"
+    sidecar.write_text('{"owner":"someone else"}', encoding="utf8")
+    with pytest.raises(irt_module.InferRTError, match="unowned ONNX"):
+        model.save(str(tmp_path / "other.onnx"))
+    assert not (tmp_path / "other.onnx").exists()
+    assert sidecar.read_text(encoding="utf8") == '{"owner":"someone else"}'
+    exported.write_bytes(b"replaced by user")
+    with pytest.raises(irt_module.InferRTError, match="unowned ONNX"):
+        model.save(str(exported))
+    assert exported.read_bytes() == b"replaced by user"
+    with pytest.raises(irt_module.InferRTError, match="unowned ONNX"):
+        model.save(str(graph))
     assert graph.read_bytes() == b"external graph"
-    graph.unlink()
     model = build()
-    stamp = graph.stat().st_mtime_ns
+    assert sentinel.read_bytes() == b"mine"
+    assert not (tmp_path / ".ov_cache").exists()
+    artifact, = cache.rglob("*.onnx")
+    stamp = artifact.stat().st_mtime_ns
     reference = model.infer({"input": image}, None)
     del model
+    weights = weights.rename(tmp_path / "moved.pth")
     cached = build()
-    assert graph.stat().st_mtime_ns == stamp
+    assert list(cache.rglob("*.onnx")) == [artifact]
+    assert artifact.stat().st_mtime_ns == stamp
     result = cached.infer({"input": np.concatenate([image, image])}, None)
     assert result.shape == (2, 384)
     np.testing.assert_allclose(result, np.concatenate([reference,reference]), rtol=1e-3, atol=5e-4)
+    artifact.write_bytes(b"truncated")
+    recovered = build()
+    np.testing.assert_allclose(recovered.infer({"input": image}, None), reference, rtol=1e-3, atol=5e-4)
+    assert any(p != artifact and p.stat().st_size > 9 for p in cache.rglob("*.onnx"))
+    assert graph.read_bytes() == b"external graph"

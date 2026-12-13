@@ -97,9 +97,11 @@ def ensure_module_path(build_dir: Path) -> None:
     """将构建出的 Python 模块和 InferRT 依赖 DLL 加入搜索路径。"""
 
     path_entries = os.environ.get("PATH", "").split(os.pathsep)
-    for module_dir in (build_dir / "lib", build_dir / "bin"):
-        if str(module_dir) not in sys.path:
-            sys.path.insert(0, str(module_dir))
+    # A stale extension in lib must not shadow the configured bin, even if bin was on PYTHONPATH.
+    module_dir = str(build_dir / "bin")
+    if module_dir in sys.path:
+        sys.path.remove(module_dir)
+    sys.path.insert(0, module_dir)
 
     for dll_dir in _collect_dll_dirs(build_dir):
         dll_text = str(dll_dir)

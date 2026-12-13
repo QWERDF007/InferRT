@@ -1,8 +1,12 @@
+#ifdef INFERRT_ENABLE_CUDA
 #include <cuda_runtime_api.h>
+#endif
 #include <dlpack/dlpack.h>
 #include <inferrt/core/Exception.hpp>
+#ifdef INFERRT_ENABLE_CUDA
 #include <inferrt/cvcuda/OpNMS.h>
 #include <inferrt/cvcuda/OpRoIAlign.h>
+#endif
 #include <inferrt/ops/BezierFit.hpp>
 #include <inferrt/ops/BSplineInterp.hpp>
 #include <inferrt/ops/DBSCAN.hpp>
@@ -150,6 +154,7 @@ bool dlDeviceIsCuda(const DLDevice &device)
 
 int currentCudaDevice()
 {
+#ifdef INFERRT_ENABLE_CUDA
     int               device = 0;
     const cudaError_t err    = cudaGetDevice(&device);
     if (err != cudaSuccess)
@@ -158,6 +163,9 @@ int currentCudaDevice()
                              cudaGetErrorString(err));
     }
     return device;
+#else
+    throw irt::Exception(irt::Status::ERROR_DEVICE, "CUDA support is disabled");
+#endif
 }
 
 TensorView makeTensorView(const py::handle &object, uintptr_t stream_ptr, const char *name)
@@ -298,6 +306,7 @@ void *torchDataPtr(const py::object &tensor, const char *name)
     return reinterpret_cast<void *>(ptr);
 }
 
+#ifdef INFERRT_ENABLE_CUDA
 void throwIfStatus(IRTStatus status, const char *op_name)
 {
     if (status == IRT_SUCCESS)
@@ -318,6 +327,7 @@ void checkCuda(cudaError_t err, const char *message)
     }
 }
 
+#endif
 std::pair<int, int> parseOutputSize(const py::object &value)
 {
     if (py::isinstance<py::int_>(value))
@@ -604,6 +614,7 @@ py::object runNMSV2(const py::handle &boxes_object, const py::handle &scores_obj
     }
 
     auto *out_ptr = static_cast<int64_t *>(torchDataPtr(output, "output"));
+#ifdef INFERRT_ENABLE_CUDA
     if (dlDeviceIsCuda(boxes.tensor().device))
     {
         py::object count_tensor = torchEmpty({1}, "int32", boxes.tensor().device);
@@ -623,6 +634,7 @@ py::object runNMSV2(const py::handle &boxes_object, const py::handle &scores_obj
         }
         return output.attr("narrow")(0, 0, keep_count);
     }
+#endif
 
     int64_t keep_size = 0;
     {
@@ -673,6 +685,7 @@ py::object runRoIAlignV2(const py::handle &input_object, const py::handle &rois_
     }
 
     auto *out_ptr = static_cast<float *>(torchDataPtr(output, "output"));
+#ifdef INFERRT_ENABLE_CUDA
     if (dlDeviceIsCuda(input.tensor().device))
     {
         const auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
@@ -686,6 +699,7 @@ py::object runRoIAlignV2(const py::handle &input_object, const py::handle &rois_
         }
         return output;
     }
+#endif
 
     {
         py::gil_scoped_release   release;
