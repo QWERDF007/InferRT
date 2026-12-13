@@ -153,6 +153,17 @@ void suppress(std::vector<Pose> &poses, const Domain &domain, const Search &s, i
     for (auto &p : poses)
     {
         auto b         = bounds(domain, p);
+        if (s.exclude)
+        {
+            const auto &r = *s.exclude;
+            const cv::RotatedRect source({r.x + (r.width - 1) * .5f, r.y + (r.height - 1) * .5f},
+                                         cv::Size2f(r.size()), 0);
+            std::vector<cv::Point2f> intersection;
+            cv::rotatedRectangleIntersection(source, b, intersection);
+            double area = intersection.size() < 3 ? 0 : cv::contourArea(intersection);
+            if (3 * area >= source.size.area() + b.size.area())
+                continue;
+        }
         bool duplicate = false;
         for (auto &a : kept)
         {
@@ -244,7 +255,13 @@ std::vector<Pose> search(const Domain &d, const Search &s, cv::Size size, const 
 {
     require(!size.empty() && (mask.empty() || (mask.type() == CV_8UC1 && mask.size() == size)),
             "Invalid search image or mask");
-    require(s.count >= 0 && s.overlap >= 0 && s.overlap <= 1 && s.bottom <= s.top, "Invalid matching parameters");
+    if (s.exclude)
+    {
+        const auto &r = *s.exclude;
+        require(!r.empty() && r.x >= 0 && r.y >= 0 && r.x <= size.width - r.width
+                    && r.y <= size.height - r.height, "Invalid exclusion ROI");
+    }
+    require(s.count >= 0 && std::isfinite(s.threshold) && s.overlap >= 0 && s.overlap <= 1 && s.bottom <= s.top, "Invalid matching parameters");
     if (s.angle.lo > s.angle.hi || s.scale.lo > s.scale.hi)
         return {};
     auto until   = std::chrono::steady_clock::now() + std::chrono::milliseconds(s.timeout);
@@ -295,7 +312,7 @@ std::vector<Pose> search(const Domain &d, const Search &s, cv::Size size, const 
         cv::parallel_for_({0, int(jobs.size())}, collect, s.parallelism > 0 ? s.parallelism : -1);
     std::vector<Pose> poses;
     for (auto &job : jobs) poses.insert(poses.end(), job.begin(), job.end());
-    suppress(poses, d, s, s.count ? std::max(12, 8 * s.count) : 0);
+    suppress(poses, d, s, s.count ? int(std::clamp<int64_t>(8LL * s.count, 12, INT_MAX)) : 0);
     for (int l = top - 1; l >= s.bottom && !expired(); --l)
     {
         int f = 1 << l;
@@ -325,17 +342,19 @@ std::vector<Pose> search(const Domain &d, const Search &s, cv::Size size, const 
         }
     }
     if (expired())
-        return {};
+        throw Exception(Status::NOT_READY, "Template search timed out");
     for (auto &p : poses)
     {
         if (expired())
-            return {};
+            throw Exception(Status::NOT_READY, "Template search timed out");
         refine(p, s.bottom);
     }
     poses.erase(
         std::remove_if(poses.begin(), poses.end(), [&](auto &p) { return p.score < s.threshold || !visible(p); }),
         poses.end());
     suppress(poses, d, s, s.count);
+    if (expired())
+        throw Exception(Status::NOT_READY, "Template search timed out");
     return poses;
 }
 } // namespace irt::vision::matching

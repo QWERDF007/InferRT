@@ -1,8 +1,31 @@
 #include <gtest/gtest.h>
+#include <inferrt/core/Exception.hpp>
 #include <inferrt/vision/Caliper.hpp>
 #include <opencv2/core.hpp>
+#include <limits>
 
 namespace v = irt::vision;
+
+TEST(Caliper, RejectsUnrepresentableGridEvenWithExplicitBudget)
+{
+    const cv::Mat image(3, 3, CV_8U, cv::Scalar(20));
+    auto sample = [&](double half, double width) {
+        return v::sampleIntensityProfile(image, {1, 1}, {1, 0}, half, {0, 1}, width, 1.,
+                                         v::InterpolationMode::Bilinear, std::numeric_limits<std::size_t>::max());
+    };
+    EXPECT_THROW(sample(4e18, 0), irt::Exception);
+    EXPECT_THROW(sample(.5, 4e18), irt::Exception);
+}
+
+TEST(Caliper, RejectsConflictingGridAndUnsupportedSelection)
+{
+    cv::Mat image(41, 161, CV_8U, cv::Scalar(20));
+    v::CaliperHandle handle({{80, 20}, 0., 65, 3}, image.size(), 1.);
+    EXPECT_TRUE(handle.measurePos(image).empty());
+    EXPECT_THROW(handle.measurePos(image, {.sample_step = .25}), irt::Exception);
+    EXPECT_THROW(handle.measurePairs(image, {.sample_step = .25}), irt::Exception);
+    EXPECT_THROW(handle.measurePairs(image, {.select = v::EdgeSelect::Nearest, .sample_step = 1.}), irt::Exception);
+}
 
 TEST(Caliper, FindsSignedSubpixelEdgesAndBandWidths)
 {

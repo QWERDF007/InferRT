@@ -1,5 +1,7 @@
 #include <inferrt/core/Exception.hpp>
-#include <inferrt/vision/Metrology.hpp>
+#include <inferrt/vision.hpp>
+#include "priv/CaliperScan.hpp"
+#include "priv/MeasurementFrame.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -18,9 +20,21 @@ struct Measurement
     std::vector<MeasureRectangle2>     regions;
     std::vector<MetrologyLineResult>   lines;
     std::vector<MetrologyCircleResult> circles;
+    std::string failure;
+    std::size_t support{}, observable{};
+    OffsetRange offsets;
+    std::vector<Point2d> *candidates{};
 };
 
 constexpr double tau = 2 * std::numbers::pi;
+
+int countFor(double length, double distance, int requested, int extra, int minimum)
+{
+    const double n = requested ? requested : std::max(double(minimum), std::ceil(length / distance) + extra);
+    if (!(n >= minimum && n <= std::numeric_limits<int>::max()))
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid caliper count");
+    return int(n);
+}
 
 std::vector<MeasureRectangle2> place(const Geometry &source, const MetrologyObjectParams &o, const Transform2D &t,
                                      bool clockwise)
@@ -32,8 +46,7 @@ std::vector<MeasureRectangle2> place(const Geometry &source, const MetrologyObje
     };
     if (auto line = std::get_if<Segment2d>(&source))
     {
-        const int count = o.num_measures > 0 ? o.num_measures
-                                             : std::max(2, int(std::ceil(line->length() / o.measure_distance)) + 1);
+        const int count = countFor(line->length(), o.measure_distance, o.num_measures, 1, 2);
         auto      d     = line->end - line->start;
         for (int i = 0; i < count; ++i)
             append(line->start + (double(i) / (count - 1)) * d, std::atan2(d.y, d.x) + tau / 4);
@@ -46,9 +59,7 @@ std::vector<MeasureRectangle2> place(const Geometry &source, const MetrologyObje
             arc += tau;
         if (c.closed)
             arc = tau;
-        int count = o.num_measures > 0
-                      ? o.num_measures
-                      : std::max(c.closed ? 3 : 4, int(std::ceil(c.radius * arc / o.measure_distance)));
+        int count = countFor(c.radius * arc, o.measure_distance, o.num_measures, 0, c.closed ? 3 : 4);
         for (int i = 0; i < count; ++i)
         {
             double a = c.start_angle_rad + (clockwise ? 1 : -1) * arc * i / (c.closed ? count : count - 1);
@@ -78,8 +89,11 @@ std::optional<Result> measure(Measurement &m, std::vector<Detected> &edges, int 
             kept.push_back(&e);
         }
     bool circle = std::holds_alternative<Circle2d>(m.reference);
+    m.support = 0;
+    m.failure = "insufficient_edges";
     if (pts.size() < (circle ? 3u : 2u))
         return {};
+    m.failure = "fit_failed";
     LineFitParams lp;
     lp.algorithm             = LineFitAlgorithm::MsacLoRansac;
     lp.rand_seed             = o.rand_seed;
@@ -121,12 +135,16 @@ std::optional<Result> measure(Measurement &m, std::vector<Detected> &edges, int 
     std::erase(chosen, nullptr);
     pts.clear();
     for (auto e : chosen) pts.push_back(e->edge.position);
-    if (!fit())
+    if (pts.size() < (circle ? 3u : 2u) || !fit())
         return {};
     const auto &in    = circle ? c->inlier_indices : l->inlier_indices;
     double      score = double(in.size()) / m.regions.size();
+    m.support = in.size();
     if (score < o.min_score)
+    {
+        m.failure = "insufficient_support";
         return {};
+    }
     Result                        result;
     std::vector<const Detected *> used;
     int                           pos = 0, neg = 0;
@@ -191,21 +209,31 @@ void applyObject(Measurement &m, const cv::Mat &gray, Geometry initial, const Tr
     m.lines.clear();
     m.circles.clear();
     m.regions = place(initial, o, transform, m.clockwise);
+    MeasurePosParams      p;
+    p.sigma               = o.measure_sigma;
+    p.threshold           = o.measure_threshold;
+    p.sample_step         = o.sample_step;
+    p.select              = o.select;
+    p.contrast_normalized = o.contrast_normalized;
+    p.subpixel_mode       = o.subpixel_mode;
+    p.transition          = o.transition == MetrologyTransition::Positive ? EdgeTransition::Positive
+                          : o.transition == MetrologyTransition::Negative ? EdgeTransition::Negative
+                                                                          : EdgeTransition::All;
+    const EdgeFilter filter(p);
     auto scan = [&]()
     {
         std::vector<Detected> detections;
-        MeasurePosParams      p;
-        p.sigma               = o.measure_sigma;
-        p.threshold           = o.measure_threshold;
-        p.sample_step         = o.sample_step;
-        p.select              = o.select;
-        p.contrast_normalized = o.contrast_normalized;
-        p.subpixel_mode       = o.subpixel_mode;
-        p.transition          = o.transition == MetrologyTransition::Positive ? EdgeTransition::Positive
-                              : o.transition == MetrologyTransition::Negative ? EdgeTransition::Negative
-                                                                              : EdgeTransition::All;
+        m.observable = 0;
+        if (m.candidates)
+            m.candidates->clear();
         for (std::size_t i = 0; i < m.regions.size(); ++i)
-            for (auto &edge : measurePos(gray, m.regions[i], p)) detections.push_back({edge, i});
+        {
+            bool visible;
+            CaliperHandle handle(m.regions[i], gray.size(), p.sample_step);
+            for (auto &edge : scanEdges(handle, gray, filter, m.offsets, visible, m.candidates))
+                detections.push_back({edge, i});
+            m.observable += visible;
+        }
         return detections;
     };
     auto edges = scan();
@@ -260,6 +288,16 @@ struct MetrologyModel::Impl
     cv::Size                 size;
     Transform2D              transform;
     std::vector<Measurement> objects;
+
+    void invalidate() noexcept
+    {
+        for (auto &m : objects)
+        {
+            m.regions.clear();
+            m.lines.clear();
+            m.circles.clear();
+        }
+    }
 };
 
 MetrologyModel::MetrologyModel()
@@ -273,12 +311,14 @@ MetrologyModel &MetrologyModel::operator=(MetrologyModel &&) noexcept = default;
 
 void MetrologyModel::setImageSize(cv::Size size)
 {
+    impl_->invalidate();
     impl_->size = size;
 }
 
 int MetrologyModel::addLineMeasure(Point2d a, Point2d b, const MetrologyObjectParams &o)
 {
-    if (a == b || !(o.measure_distance > 0) || o.num_measures == 1)
+    if (a == b || !std::isfinite(a.x) || !std::isfinite(a.y) || !std::isfinite(b.x) || !std::isfinite(b.y)
+        || !(o.measure_distance > 0) || o.num_measures == 1)
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid line caliper placement");
     impl_->objects.push_back({
         Segment2d{a, b},
@@ -291,7 +331,8 @@ int MetrologyModel::addCircleMeasure(Point2d p, double r, const MetrologyObjectP
                                      bool cw)
 {
     bool closed = std::abs(end - start) >= tau - 1e-10 || start == end;
-    if (!(r > 0 && o.measure_distance > 0) || (o.num_measures > 0 && o.num_measures < (closed ? 3 : 4)))
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(r) || !std::isfinite(end - start)
+        || !(r > 0 && o.measure_distance > 0) || (o.num_measures > 0 && o.num_measures < (closed ? 3 : 4)))
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid circle caliper placement");
     impl_->objects.push_back({
         Circle2d{p, r, start, end, closed},
@@ -302,15 +343,28 @@ int MetrologyModel::addCircleMeasure(Point2d p, double r, const MetrologyObjectP
 
 void MetrologyModel::align(const Transform2D &t)
 {
+    if (!t.isFinite() || !t.isRigid())
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Calipers require a finite rigid transform");
+    impl_->invalidate();
     impl_->transform = t;
 }
 
 void MetrologyModel::apply(const cv::Mat &im)
 {
+    impl_->invalidate();
     if (!impl_->size.empty() && im.size() != impl_->size)
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "Image differs from model size");
-    for (auto &m : impl_->objects)
-        applyObject(m, extractSingleChannel8U(im, m.options.channel_mode), m.reference, impl_->transform);
+    try
+    {
+        MeasurementFrame frame(im);
+        for (auto &m : impl_->objects)
+            applyObject(m, frame.channel(m.options.channel_mode), m.reference, impl_->transform);
+    }
+    catch (...)
+    {
+        impl_->invalidate();
+        throw;
+    }
 }
 
 std::vector<MeasureRectangle2> MetrologyModel::measureRegions(int i) const
@@ -329,3 +383,153 @@ std::vector<MetrologyCircleResult> MetrologyModel::circleResults(int i) const
     return impl_->objects.at(i).circles;
 }
 } // namespace irt::vision
+
+namespace irt {
+CircleGauge::CircleGauge(cv::Point2d center, double radius, vision::MetrologyObjectParams options,
+                         double start_angle, double end_angle, vision::OffsetRange search)
+    : center_(center), radius_(radius), start_(start_angle), end_(end_angle), options_(options), search_(search)
+{
+    vision::MetrologyModel{}.addCircleMeasure(center, radius, options, start_, end_);
+    if (options.num_instances != 1 || options.num_measures < 0 || !std::isfinite(options.measure_distance)
+        || !(options.measure_threshold >= 0 && std::isfinite(options.measure_threshold))
+        || !(options.measure_length2 >= 0 && std::isfinite(options.measure_length2))
+        || !(options.min_score >= 0 && options.min_score <= 1))
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid single circle gauge options");
+    vision::MeasurePosParams p;
+    p.sigma = options.measure_sigma;
+    p.sample_step = options.sample_step;
+    p.subpixel_mode = options.subpixel_mode;
+    const double margin = vision::peakMargin(p);
+    if (search)
+    {
+        auto [lo, hi] = *search;
+        if (!(lo >= 0 && lo < hi && std::isfinite(hi)) || options.adaptive_refine_pass)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected increasing finite radii and a fixed scan");
+        const double reach = std::max(radius - lo, hi - radius);
+        options_.measure_length1 = std::ceil((reach + margin) / p.sample_step) * p.sample_step;
+    }
+    if (!(options_.measure_length1 >= margin && std::isfinite(options_.measure_length1)))
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Caliper too short for peak detection");
+}
+
+CircleMeasurement CircleGauge::measure(const cv::Mat &image, const vision::Transform2D &pose, bool diagnostics) const
+{
+    if (!pose.isFinite() || !pose.isRigid())
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Calipers require a finite rigid transform");
+    CircleMeasurement result;
+    const bool closed = std::abs(end_ - start_) >= vision::tau - 1e-10 || start_ == end_;
+    vision::Measurement m{vision::Circle2d{center_, radius_, start_, end_, closed}, options_};
+    if (search_)
+        m.offsets = {search_->first - radius_, search_->second - radius_};
+    if (diagnostics)
+        m.candidates = &result.candidates;
+    vision::applyObject(m, vision::extractSingleChannel8U(image, options_.channel_mode), m.reference, pose);
+    result.sample_count = m.regions.size();
+    result.observable_count = m.observable;
+    result.inlier_count = m.support;
+    if (diagnostics)
+        result.geometry = std::move(m.regions);
+    if (m.circles.empty())
+        result.reason = m.observable < 3 ? "outside_image" : m.failure;
+    else
+        result.value = std::move(m.circles.front());
+    return result;
+}
+LineGauge::LineGauge(cv::Point2d start, cv::Point2d end, vision::MetrologyObjectParams options)
+    : start_(start), end_(end), options_(options)
+{
+    vision::MetrologyModel{}.addLineMeasure(start, end, options);
+    vision::MeasurePosParams p;
+    p.sigma = options.measure_sigma;
+    p.sample_step = options.sample_step;
+    p.subpixel_mode = options.subpixel_mode;
+    if (options.num_instances != 1 || options.num_measures < 0 || !std::isfinite(options.measure_distance)
+        || !(options.measure_threshold >= 0 && std::isfinite(options.measure_threshold))
+        || !(options.measure_length2 >= 0 && std::isfinite(options.measure_length2))
+        || !(options.measure_length1 >= vision::peakMargin(p) && std::isfinite(options.measure_length1))
+        || !(options.min_score >= 0 && options.min_score <= 1))
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid single line gauge options");
+}
+
+LinearMeasurement LineGauge::measure(const cv::Mat &image, const vision::Transform2D &pose) const
+{
+    if (!pose.isFinite() || !pose.isRigid())
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Calipers require a finite rigid transform");
+    vision::Measurement m{vision::Segment2d{start_, end_}, options_};
+    vision::applyObject(m, vision::extractSingleChannel8U(image, options_.channel_mode), m.reference, pose);
+    LinearMeasurement result;
+    result.sample_count = m.regions.size();
+    result.inlier_count = m.support;
+    if (m.lines.empty())
+    {
+        result.reason = m.observable < 2 ? "outside_image" : m.failure;
+        return result;
+    }
+    result.line = std::move(m.lines.front());
+    const auto &segment = result.line->segment;
+    const auto direction = pose.apply(end_) - pose.apply(start_);
+    const auto delta = (segment.start + segment.end) * .5 - pose.apply((start_ + end_) * .5);
+    result.value = direction.cross(delta) / cv::norm(direction);
+    result.edges = result.line->used_edges;
+    return result;
+}
+
+LinearMeasurement DistanceGauge::measure(const cv::Mat &image, const vision::Transform2D &pose) const
+{
+    return vision::MeasurementFrame(image).distance(*this, pose);
+}
+
+LinearMeasurement vision::MeasurementFrame::distance(const DistanceGauge &gauge, const Transform2D &pose)
+{
+    auto a = gauge.first.measure(channel(gauge.first.options().channel_mode), pose);
+    if (!a.valid()) return a;
+    auto b = gauge.second.measure(channel(gauge.second.options().channel_mode), pose);
+    if (!b.valid()) return b;
+    const auto midpoint = (a.line->segment.start + a.line->segment.end) * .5;
+    LinearMeasurement result;
+    result.value = std::abs(b.line->nx * midpoint.x + b.line->ny * midpoint.y - b.line->dist);
+    result.sample_count = a.sample_count + b.sample_count;
+    result.inlier_count = a.inlier_count + b.inlier_count;
+    result.edges = std::move(a.edges);
+    result.edges.insert(result.edges.end(), b.edges.begin(), b.edges.end());
+    return result;
+}
+
+LinearMeasurement WidthGauge::measure(const cv::Mat &image, const vision::Transform2D &pose) const
+{
+    const auto &o = axis.options();
+    vision::MetrologyModel model;
+    model.align(pose);
+    auto id = model.addLineMeasure(axis.start(), axis.end(), o);
+    const auto gray = vision::extractSingleChannel8U(image, o.channel_mode);
+    vision::MeasurePairsParams p;
+    p.sigma = o.measure_sigma;
+    p.sample_step = o.sample_step;
+    p.threshold = o.measure_threshold;
+    p.subpixel_mode = o.subpixel_mode;
+    p.contrast_normalized = o.contrast_normalized;
+    p.transition = bright ? vision::PairTransition::PositiveStrongest : vision::PairTransition::NegativeStrongest;
+    LinearMeasurement result;
+    std::vector<double> widths;
+    const vision::EdgeFilter filter(p);
+    for (const auto &region : model.measureRegions(id))
+    {
+        ++result.sample_count;
+        const vision::CaliperHandle handle(region, gray.size(), p.sample_step);
+        const auto pairs = vision::scanPairs(handle, gray, filter).pairs;
+        if (pairs.size() != 1) continue;
+        widths.push_back(pairs.front().intra_distance);
+        result.edges.push_back(pairs.front().first.position);
+        result.edges.push_back(pairs.front().second.position);
+    }
+    result.inlier_count = widths.size();
+    if (widths.empty() || widths.size() < result.sample_count * o.min_score)
+        result.reason = "insufficient_pairs";
+    else
+    {
+        std::sort(widths.begin(), widths.end());
+        result.value = .5 * (widths[(widths.size() - 1) / 2] + widths[widths.size() / 2]);
+    }
+    return result;
+}
+} // namespace irt

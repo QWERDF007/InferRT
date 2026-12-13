@@ -119,9 +119,13 @@ public:
     cv::Size                 imageSize() const noexcept;
 
     IntensityProfile1D      sampleProfile(const cv::Mat &gray8) const;
-    std::vector<Edge1D>     measurePos(const cv::Mat &image, const MeasurePosParams &params = {}) const;
-    EdgePairMeasurement     measurePairResult(const cv::Mat &image, const MeasurePairsParams &params = {}) const;
-    std::vector<EdgePair1D> measurePairs(const cv::Mat &image, const MeasurePairsParams &params = {}) const;
+    // The handle fixes the sampling grid. Explicit options must agree with its step.
+    std::vector<Edge1D>     measurePos(const cv::Mat &image) const;
+    std::vector<Edge1D>     measurePos(const cv::Mat &image, const MeasurePosParams &params) const;
+    EdgePairMeasurement     measurePairResult(const cv::Mat &image) const;
+    EdgePairMeasurement     measurePairResult(const cv::Mat &image, const MeasurePairsParams &params) const;
+    std::vector<EdgePair1D> measurePairs(const cv::Mat &image) const;
+    std::vector<EdgePair1D> measurePairs(const cv::Mat &image, const MeasurePairsParams &params) const;
 
 private:
     struct Impl;

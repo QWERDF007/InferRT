@@ -57,6 +57,7 @@ struct NccModelFindParams
     int           min_level{1};
     int           timeout_ms{0};
     int           max_parallelism{0};
+    std::optional<cv::Rect> exclude{}; // Exclude source at IoU >= 0.5 before candidate limits
 };
 
 struct NccMatchResult
@@ -90,6 +91,13 @@ public:
     static NccModel           deserialize(std::span<const std::uint8_t> bytes);
 
 private:
+    template<class, class, class>
+    friend class ::irt::TemplateMatcher;
+    struct Scene;
+    std::shared_ptr<const Scene> prepareScene(const cv::Mat &image) const;
+    std::vector<NccMatchResult> findScene(const Scene &scene, const NccModelFindParams &params,
+                                      const cv::Mat &mask) const;
+
     struct Impl;
     std::shared_ptr<const Impl> impl_;
 };

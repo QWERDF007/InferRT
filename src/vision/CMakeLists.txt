@@ -16,3 +16,5 @@ add_plugin_library(vision
     PRIVATE_LIBS $<BUILD_INTERFACE:inferrt_json_internal>
     PUBLIC_LIBS inferrt_core opencv_core opencv_imgcodecs opencv_imgproc
 )
+
+install(FILES include/inferrt/vision.hpp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/inferrt)

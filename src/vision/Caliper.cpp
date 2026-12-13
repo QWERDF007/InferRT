@@ -1,5 +1,6 @@
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/vision/Caliper.hpp>
+#include "priv/CaliperScan.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -29,9 +30,12 @@ struct ProfileGrid
             || !std::isfinite(center.y))
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid caliper geometry");
         const double samples = std::floor(length / spacing) * 2 + 1, slices = std::max(1., std::round(width * 2) + 1);
-        if (!(samples * slices <= budget))
+        if (samples > std::numeric_limits<int>::max() || slices > std::numeric_limits<int>::max()
+            || !(samples * slices <= budget))
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "Caliper exceeds sample budget");
         half = 0.5 * (samples - 1) * step;
+        starts.reserve(static_cast<std::size_t>(samples));
+        across.reserve(static_cast<std::size_t>(slices));
         for (int i = 0; i < int(samples); ++i) starts.push_back(center + axis * (i * step - half));
         for (int i = 0; i < int(slices); ++i)
             across.push_back(slices == 1 ? 0. : -width + (2 * width * i) / (slices - 1));
@@ -140,15 +144,16 @@ double splinePeak(const std::vector<double> &g, int i, double sign)
     return invalid;
 }
 
-std::vector<Edge1D> detect(const IntensityProfile1D &p, const MeasureRectangle2 &rect, double sigma, double threshold,
-                           SubpixelPeakMode mode, bool normalized)
+std::vector<Edge1D> detect(const IntensityProfile1D &p, const MeasureRectangle2 &rect, const auto &filter)
 {
+    const auto threshold = filter.options.threshold;
+    const auto mode = filter.options.subpixel_mode;
     if (!(threshold >= 0))
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "Negative edge threshold");
-    const auto          g = convolveProfileValid(p, analyticGaussianDerivativeKernel(sigma, p.step, normalized));
+    const auto          g = convolveProfileValid(p, filter.first);
     std::vector<double> d2;
     if (mode == SubpixelPeakMode::GaussianZeroCrossing)
-        d2 = convolveProfileValid(p, analyticGaussianSecondDerivativeKernel(sigma, p.step));
+        d2 = convolveProfileValid(p, filter.second);
     const Point2d       axis{std::cos(rect.angle_rad), std::sin(rect.angle_rad)};
     std::vector<Edge1D> out;
     for (int i = 1; i + 1 < int(g.size()); ++i)
@@ -270,16 +275,55 @@ IntensityProfile1D CaliperHandle::sampleProfile(const cv::Mat &im) const
     return sample(im, impl_->grid, geometry().interpolation);
 }
 
+std::vector<Edge1D> CaliperHandle::measurePos(const cv::Mat &im) const
+{
+    return measurePos(im, {.sample_step = impl_->grid.step});
+}
+
 std::vector<Edge1D> CaliperHandle::measurePos(const cv::Mat &im, const MeasurePosParams &o) const
 {
-    auto out = detect(sampleProfile(extractSingleChannel8U(im, o.channel_mode)), geometry(), o.sigma, o.threshold,
-                      o.subpixel_mode, o.contrast_normalized);
+    if (o.sample_step != impl_->grid.step)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Caliper sampling step differs from its grid");
+    bool observable;
+    return scanEdges(*this, extractSingleChannel8U(im, o.channel_mode), EdgeFilter(o), {}, observable, nullptr);
+}
+
+double peakMargin(const MeasurePosParams &o)
+{
+    const int neighbors = o.subpixel_mode == SubpixelPeakMode::CubicSpline ? 2 : 1;
+    return (radius(o.sigma, o.sample_step) + neighbors) * o.sample_step;
+}
+
+std::vector<Edge1D> scanEdges(const CaliperHandle &handle, const cv::Mat &gray,
+                              const EdgeFilter<MeasurePosParams> &filter, OffsetRange offsets,
+                              bool &observable, std::vector<Point2d> *candidates)
+{
+    const auto &o = filter.options;
+    const auto profile = handle.sampleProfile(gray);
+    const auto margin = int(peakMargin(o) / profile.step + .5);
+    observable = false;
+    int run = 0;
+    for (int i = 0; i < int(profile.values.size()); ++i)
+    {
+        run = std::isfinite(profile.values[i]) ? run + 1 : 0;
+        const double center = (i - margin) * profile.step - profile.half_length;
+        if (run > 2 * margin && (!offsets || (center >= offsets->first && center <= offsets->second)))
+        {
+            observable = true;
+            break;
+        }
+    }
+    auto out = detect(profile, handle.geometry(), filter);
     std::erase_if(out,
                   [&](auto e)
                   {
-                      return (o.transition == EdgeTransition::Positive && e.amplitude < 0)
+                      return (offsets && (e.offset < offsets->first || e.offset > offsets->second))
+                          || (o.transition == EdgeTransition::Positive && e.amplitude < 0)
                           || (o.transition == EdgeTransition::Negative && e.amplitude > 0);
                   });
+    if (candidates)
+        for (const auto &edge : out)
+            candidates->push_back(edge.position);
     if (out.size() > 1 && o.select != EdgeSelect::All)
     {
         auto it = out.begin();
@@ -298,10 +342,30 @@ std::vector<Edge1D> CaliperHandle::measurePos(const cv::Mat &im, const MeasurePo
     return out;
 }
 
+EdgePairMeasurement CaliperHandle::measurePairResult(const cv::Mat &im) const
+{
+    return measurePairResult(im, {.sample_step = impl_->grid.step});
+}
+
+std::vector<EdgePair1D> CaliperHandle::measurePairs(const cv::Mat &im) const
+{
+    return measurePairResult(im).pairs;
+}
+
 EdgePairMeasurement CaliperHandle::measurePairResult(const cv::Mat &im, const MeasurePairsParams &o) const
 {
-    auto edges = detect(sampleProfile(extractSingleChannel8U(im, o.channel_mode)), geometry(), o.sigma, o.threshold,
-                        o.subpixel_mode, o.contrast_normalized);
+    if (o.sample_step != impl_->grid.step)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Caliper sampling step differs from its grid");
+    if (o.select != EdgeSelect::All && o.select != EdgeSelect::First && o.select != EdgeSelect::Last)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Edge pairs support All, First or Last");
+    return scanPairs(*this, extractSingleChannel8U(im, o.channel_mode), EdgeFilter(o));
+}
+
+EdgePairMeasurement scanPairs(const CaliperHandle &handle, const cv::Mat &gray,
+                              const EdgeFilter<MeasurePairsParams> &filter)
+{
+    const auto &o = filter.options;
+    auto edges = detect(handle.sampleProfile(gray), handle.geometry(), filter);
     const bool          strongest = o.transition == PairTransition::AllStrongest
                                  || o.transition == PairTransition::PositiveStrongest
                                  || o.transition == PairTransition::NegativeStrongest;

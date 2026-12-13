@@ -116,6 +116,42 @@ TEST(Matching, NccSubpixelWithChangedBrightness)
     }
 }
 
+TEST(Matching, NccCandidatesKeepIndependentPhotometryAndPose)
+{
+    auto t = patch();
+    cv::GaussianBlur(t, t, {7, 7}, 1.4);
+    v::NccModelCreateParams train;
+    train.metric = v::NccMetric::IgnoreGlobalPolarity;
+    auto model = v::NccModel::create(t, {}, train);
+    const auto origin = model.resolvedParams().origin;
+    cv::Mat scene(112, 224, CV_8U, cv::Scalar(28));
+    const cv::Point2d translations[] = {{24.25, 26.375}, {136.625, 32.25}};
+    for (int i = 0; i < 2; ++i)
+    {
+        cv::Mat tile;
+        auto d = translations[i] - cv::Point2d(112 * i, 0);
+        cv::warpAffine(t, tile, cv::Matx23d(1, 0, d.x, 0, 1, d.y), {112, 112},
+                       cv::INTER_CUBIC, cv::BORDER_CONSTANT, cv::Scalar(28));
+        tile.convertTo(scene.colRange(112 * i, 112 * (i + 1)), CV_8U, i ? -1. : .6, i ? 255 : 30);
+    }
+    v::NccModelFindParams p;
+    p.num_matches = 2;
+    p.min_score = .9;
+    p.angle_start_rad = p.angle_extent_rad = 0;
+    for (auto mode : {v::NccSubPixel::QuadraticInterpolation, v::NccSubPixel::InverseCompositionalGN})
+    {
+        p.sub_pixel = mode;
+        auto hits = model.find(scene, p);
+        ASSERT_EQ(hits.size(), 2u);
+        std::sort(hits.begin(), hits.end(), [](auto a, auto b) { return a.center.x < b.center.x; });
+        for (int i = 0; i < 2; ++i)
+        {
+            EXPECT_LT(cv::norm(hits[i].center - origin - translations[i]), .08);
+            EXPECT_EQ(hits[i].angle_rad, 0.);
+        }
+    }
+}
+
 TEST(Matching, AnalyticallySampledFractionalPose)
 {
     const cv::Point2d origin(74, 66), target(108.31, 97.43);

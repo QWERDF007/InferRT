@@ -51,6 +51,7 @@ struct Search
     OverlapMetric metric;
     int           timeout, parallelism;
     bool          tolerant;
+    std::optional<cv::Rect> exclude{};
 };
 
 using Response = std::function<cv::Mat(int, double, double, cv::Rect)>;

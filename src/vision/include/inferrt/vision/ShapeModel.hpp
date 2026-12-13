@@ -8,6 +8,11 @@
 #include <span>
 #include <vector>
 
+namespace irt {
+template<class, class, class>
+class TemplateMatcher;
+}
+
 namespace irt::vision {
 
 enum class ShapeMetric : std::uint8_t
@@ -97,6 +102,7 @@ struct ShapeModelFindParams
     bool          border_shape_models{false};
     int           timeout_ms{0};      // 0 = no timeout
     int           max_parallelism{0}; // 0 = auto, 1 = serial
+    std::optional<cv::Rect> exclude{}; // Exclude source at IoU >= 0.5 before candidate limits
 };
 
 struct ShapeMatchResult
@@ -134,6 +140,13 @@ public:
     static ShapeModel         deserialize(std::span<const std::uint8_t> bytes);
 
 private:
+    template<class, class, class>
+    friend class ::irt::TemplateMatcher;
+    struct Scene;
+    std::shared_ptr<const Scene> prepareScene(const cv::Mat &image) const;
+    std::vector<ShapeMatchResult> findScene(const Scene &scene, const ShapeModelFindParams &params,
+                                      const cv::Mat &mask) const;
+
     struct Impl;
     std::shared_ptr<const Impl> impl_;
 };

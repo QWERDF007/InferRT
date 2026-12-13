@@ -78,12 +78,9 @@ struct Pattern
     }
 };
 
-void refineNcc(Pose &p, const Level &level, const cv::Mat &scene, NccSubPixel mode, Range angles, bool absolute)
+// Only the sampled scene and pose change between candidates of one search.
+struct Linearization
 {
-    if (mode == NccSubPixel::None || p.score >= .999999)
-        return;
-    const bool rotate = angles.hi > angles.lo;
-
     struct Tangent
     {
         Point2d            d;
@@ -92,59 +89,75 @@ void refineNcc(Pose &p, const Level &level, const cv::Mat &scene, NccSubPixel mo
     };
 
     std::vector<Tangent>   points;
-    cv::Matx<double, 5, 5> h = cv::Matx<double, 5, 5>::zeros();
-    for (int y = 1; y + 1 < level.pixels.rows; ++y)
-        for (int x = 1; x + 1 < level.pixels.cols; ++x)
-        {
-            if (!level.mask.at<uchar>(y, x))
-                continue;
-            Point2d            d(x - level.anchor.x, y - level.anchor.y);
-            double             t  = level.pixels.at<uchar>(y, x),
-                               gx = .5 * (level.pixels.at<uchar>(y, x + 1) - level.pixels.at<uchar>(y, x - 1)),
-                               gy = .5 * (level.pixels.at<uchar>(y + 1, x) - level.pixels.at<uchar>(y - 1, x));
-            cv::Vec<double, 5> j(gx, gy, rotate ? -gx * d.y + gy * d.x : 0, t, 1);
-            points.push_back({d, t, j});
-            h += j * j.t();
-        }
-    if (!rotate)
-        h(2, 2) = 1;
-    auto   inv = h.inv(cv::DECOMP_SVD);
-    double n   = double(points.size());
-    if (n < 6)
-        return;
-    for (int iter = 0; iter < 13; ++iter)
+    cv::Matx<double, 5, 5> inv;
+    cv::Vec<double, 5> jt = cv::Vec<double, 5>::all(0), j1 = jt;
+    double st = 0, vt = 0;
+
+    Linearization(const Level &level, bool rotate)
     {
-        double             st = 0, si = 0, stt = 0, sii = 0, sti = 0;
-        auto               rot = Transform2D::fromRigid(p.angle, 0, 0);
-        cv::Vec<double, 5> jt = cv::Vec<double, 5>::all(0), ji = jt, j1 = jt;
-        for (auto &pt : points)
-        {
-            auto q   = p.center + rot.apply(pt.d);
-            auto val = sample(scene, q);
-            st += pt.value;
-            si += val;
-            stt += pt.value * pt.value;
-            sii += val * val;
-            sti += pt.value * val;
-            jt += pt.j * pt.value;
-            ji += pt.j * val;
-            j1 += pt.j;
-        }
-        auto vt = stt - st * st / n, vi = sii - si * si / n, cov = sti - st * si / n;
-        if (vt <= 0 || vi <= 0 || std::abs(cov) < 1e-12)
-            break;
-        double gain = cov / vt, offset = (si - gain * st) / n;
-        double score = cov / std::sqrt(vt * vi);
-        p.score      = std::clamp(absolute ? std::abs(score) : score, -1., 1.);
-        if (iter == 12)
-            break;
-        auto delta = inv * ((ji - offset * j1) / gain - jt);
-        if (std::hypot(delta[0], delta[1]) + std::abs(delta[2]) < 1e-5)
-            break;
-        p.angle = std::clamp(p.angle - delta[2], angles.lo, angles.hi);
-        p.center -= Transform2D::fromRigid(p.angle, 0, 0).apply({delta[0], delta[1]});
+        points.reserve(cv::countNonZero(level.mask));
+        double stt = 0;
+        cv::Matx<double, 5, 5> h = cv::Matx<double, 5, 5>::zeros();
+        for (int y = 1; y + 1 < level.pixels.rows; ++y)
+            for (int x = 1; x + 1 < level.pixels.cols; ++x)
+            {
+                if (!level.mask.at<uchar>(y, x))
+                    continue;
+                Point2d            d(x - level.anchor.x, y - level.anchor.y);
+                double             t  = level.pixels.at<uchar>(y, x),
+                                   gx = .5 * (level.pixels.at<uchar>(y, x + 1) - level.pixels.at<uchar>(y, x - 1)),
+                                   gy = .5 * (level.pixels.at<uchar>(y + 1, x) - level.pixels.at<uchar>(y - 1, x));
+                cv::Vec<double, 5> j(gx, gy, rotate ? -gx * d.y + gy * d.x : 0, t, 1);
+                points.push_back({d, t, j});
+                h += j * j.t();
+                st += t;
+                stt += t * t;
+                jt += j * t;
+                j1 += j;
+            }
+        if (points.size() < 6)
+            return;
+        vt = stt - st * st / double(points.size());
+        if (!rotate)
+            h(2, 2) = 1;
+        inv = h.inv(cv::DECOMP_SVD);
     }
-}
+
+    void refine(Pose &p, const cv::Mat &scene, Range angles, bool absolute) const
+    {
+        const double n = double(points.size());
+        if (vt <= 0)
+            return;
+        for (int iter = 0; iter < 13; ++iter)
+        {
+            double             si = 0, sii = 0, sti = 0;
+            auto               rot = Transform2D::fromRigid(p.angle, 0, 0);
+            cv::Vec<double, 5> ji = cv::Vec<double, 5>::all(0);
+            for (auto &pt : points)
+            {
+                auto q   = p.center + rot.apply(pt.d);
+                auto val = sample(scene, q);
+                si += val;
+                sii += val * val;
+                sti += pt.value * val;
+                ji += pt.j * val;
+            }
+            auto vi = sii - si * si / n, cov = sti - st * si / n;
+            if (vi <= 0 || std::abs(cov) < 1e-12)
+                break;
+            double gain = cov / vt, offset = (si - gain * st) / n;
+            double score = cov / std::sqrt(vt * vi);
+            p.score      = std::clamp(absolute ? std::abs(score) : score, -1., 1.);
+            if (iter == 12)
+                break;
+            auto delta = inv * ((ji - offset * j1) / gain - jt);
+            if (std::hypot(delta[0], delta[1]) + std::abs(delta[2]) < 1e-5)
+                break;
+            p.angle = std::clamp(p.angle - delta[2], angles.lo, angles.hi);
+            p.center -= Transform2D::fromRigid(p.angle, 0, 0).apply({delta[0], delta[1]});
+        }
+    }
+};
 } // namespace
 
 struct NccModel::Impl
@@ -164,10 +177,25 @@ struct NccModel::Impl
         r      = {levelCount(d.pixels.size(), p.num_levels), p.angle_start_rad, p.angle_extent_rad,
                   angleStep(d.radius, p.angle_step_rad),     d.origin,          d.box};
         models = levels(d, r.num_levels);
-        for (auto &l : models) l.pixels = extractSingleChannel8U(l.pixels, p.channel_mode);
-        cv::Scalar mean, sd;
-        cv::meanStdDev(models.front().pixels, mean, sd, d.mask);
-        require(sd[0] > 0, "Constant NCC model");
+        for (auto &l : models)
+            l.pixels = extractSingleChannel8U(l.pixels, p.channel_mode);
+        validateLevels();
+    }
+
+    void validateLevels()
+    {
+        size_t valid = 0;
+        for (const auto &level : models)
+        {
+            double lo, hi;
+            cv::minMaxLoc(level.pixels, &lo, &hi, nullptr, nullptr, level.mask);
+            if (cv::countNonZero(level.mask) < 8 || lo == hi)
+                break;
+            ++valid;
+        }
+        require(valid > 0, "NCC template requires eight active pixels and nonzero variance");
+        models.resize(valid);
+        r.num_levels = int(valid);
     }
 };
 
@@ -228,10 +256,35 @@ NccModel NccModel::deserialize(std::span<const std::uint8_t> bytes)
                 "Invalid NCC pyramid");
         v.models.push_back(std::move(l));
     }
-    require(!v.models.empty(), "Empty NCC pyramid");
+    require(!v.models.empty() && v.models.size() <= 10, "Invalid NCC pyramid depth");
     v.r = {int(v.models.size()),       v.p.angle_start_rad, v.p.angle_extent_rad,
            double(f["resolved_step"]), v.d.origin,          v.d.box};
+    require(v.r.angle_step_rad > 0 && std::isfinite(v.r.angle_step_rad), "Invalid NCC angle step");
+    v.validateLevels();
     return m;
+}
+
+struct NccModel::Scene
+{
+    cv::Size size;
+    std::vector<cv::Mat> imgs, sq;
+
+    Scene(const cv::Mat &image, const Impl &model, int levels)
+        : size(image.size()), imgs(pyramid(extractSingleChannel8U(image, model.p.channel_mode), levels))
+    {
+        sq.reserve(levels);
+        for (auto &img : imgs)
+        {
+            img.convertTo(img, CV_32F);
+            sq.push_back(img.mul(img));
+        }
+    }
+};
+
+std::shared_ptr<const NccModel::Scene> NccModel::prepareScene(const cv::Mat &image) const
+{
+    require(bool(impl_), "Empty NCC model");
+    return std::make_shared<const Scene>(image, *impl_, impl_->r.num_levels);
 }
 
 std::vector<NccMatchResult> NccModel::find(const cv::Mat &image, const NccModelFindParams &p, const cv::Mat &mask) const
@@ -240,14 +293,18 @@ std::vector<NccMatchResult> NccModel::find(const cv::Mat &image, const NccModelF
     auto &m = *impl_;
     auto &r = m.r;
     int   n = p.num_levels ? std::min(p.num_levels, r.num_levels) : r.num_levels;
-    require(n > 0 && p.min_level != 0, "Invalid levels");
-    auto                 imgs = pyramid(extractSingleChannel8U(image, m.p.channel_mode), n);
-    std::vector<cv::Mat> sq;
-    for (auto &img : imgs)
-    {
-        img.convertTo(img, CV_32F);
-        sq.push_back(img.mul(img));
-    }
+    require(n > 0 && p.min_level != 0 && p.min_level >= -n && p.min_level <= n, "Invalid levels");
+    return findScene(Scene(image, m, n), p, mask);
+}
+
+std::vector<NccMatchResult> NccModel::findScene(const Scene &scene, const NccModelFindParams &p,
+                                               const cv::Mat &mask) const
+{
+    const auto &m = *impl_;
+    const auto &r = m.r;
+    const auto &imgs = scene.imgs;
+    const auto &sq = scene.sq;
+    const int n = static_cast<int>(imgs.size());
     bool   absolute = m.p.metric == NccMetric::IgnoreGlobalPolarity;
     Range  angles{std::max(r.angle_start_rad, p.angle_start_rad),
                   std::min(r.angle_start_rad + r.angle_extent_rad, p.angle_start_rad + p.angle_extent_rad),
@@ -255,18 +312,39 @@ std::vector<NccMatchResult> NccModel::find(const cv::Mat &image, const NccModelF
     Search cfg{
         angles,        {1, 1, 1},
                 n - 1,        std::abs(p.min_level) - 1, p.num_matches,  p.min_score,
-        p.max_overlap, p.overlap_metric, p.timeout_ms, p.max_parallelism,         p.min_level < 0
+        p.max_overlap, p.overlap_metric, p.timeout_ms, p.max_parallelism,         p.min_level < 0, p.exclude};
+    // A fixed angle and scale produce one coarse job. The finer levels and refinement
+    // run serially. Parallel angle sweeps must never mutate this per-call slot.
+    std::optional<Pattern> fixed;
+    int fixedLevel = -1;
+    auto response = [&](int l, double a, double, cv::Rect box)
+    {
+        if (angles.lo != angles.hi || a != angles.lo)
+            return Pattern(m.models[l], a).response(imgs[l], sq[l], box, absolute);
+        if (!fixed || fixedLevel != l)
+        {
+            fixed.emplace(m.models[l], a);
+            fixedLevel = l;
+        }
+        return fixed->response(imgs[l], sq[l], box, absolute);
     };
+    std::optional<Linearization> linearization;
     auto poses = search(
-        m.d, cfg, image.size(), mask, [&](int l, double a, double, cv::Rect box)
-        { return Pattern(m.models[l], a).response(imgs[l], sq[l], box, absolute); },
+        m.d, cfg, scene.size, mask, response,
         [&](Pose &pose, int level)
         {
             if (!level && p.sub_pixel == NccSubPixel::QuadraticInterpolation)
                 quadraticPeak(pose, angles, {1, 1, 1}, [&](double theta, double, cv::Rect box)
-                              { return Pattern(m.models[0], theta).response(imgs[0], sq[0], box, absolute); });
-            else if (!level)
-                refineNcc(pose, m.models[0], imgs[0], p.sub_pixel, angles, absolute);
+                              { return response(0, theta, 1, box); });
+            else if (!level && p.sub_pixel == NccSubPixel::InverseCompositionalGN && pose.score < .999999)
+            {
+                if (!linearization)
+                {
+                    fixed.reset();
+                    linearization.emplace(m.models[0], angles.hi > angles.lo);
+                }
+                linearization->refine(pose, imgs[0], angles, absolute);
+            }
         });
     std::vector<NccMatchResult> out;
     for (auto &q : poses)

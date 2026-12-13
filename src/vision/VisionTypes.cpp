@@ -105,6 +105,9 @@ std::optional<Transform2D> Transform2D::inverse() const noexcept
 
 cv::Mat extractSingleChannel8U(const cv::Mat &image, ColorChannelMode mode)
 {
+    if (mode != ColorChannelMode::LuminanceGray && mode != ColorChannelMode::Channel0
+        && mode != ColorChannelMode::ChannelRed)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid color channel mode");
     const int n = image.channels();
     if (image.empty() || image.dims != 2 || image.depth() != CV_8U || (n != 1 && n != 3 && n != 4))
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected 8-bit gray, BGR or BGRA image");

@@ -449,7 +449,9 @@ ShapeModel ShapeModel::deserialize(std::span<const std::uint8_t> bytes)
         }
         v.features.push_back(std::move(layer));
     }
-    require(!v.features.empty(), "Empty shape pyramid");
+    require(!v.features.empty() && v.features.size() <= 10, "Invalid shape pyramid depth");
+    require(r.angle_step_rad > 0 && std::isfinite(r.angle_step_rad) && r.scale_step > 0
+                && std::isfinite(r.scale_step), "Invalid shape model steps");
     r.num_levels           = int(v.features.size());
     r.level1_feature_count = int(v.features.front().points.size());
     return m;
@@ -466,6 +468,28 @@ std::vector<std::vector<Point2d>> ShapeModel::modelContours(int level) const
     return chains;
 }
 
+struct ShapeModel::Scene
+{
+    cv::Size size;
+    std::vector<Field> fields;
+
+    Scene(const cv::Mat &image, const Impl &model, int levels) : size(image.size())
+    {
+        fields.reserve(levels);
+        for (const auto &layer : pyramid(image, levels))
+        {
+            fields.emplace_back(layer, model.p);
+            fields.back().threshold(model.r.min_contrast);
+        }
+    }
+};
+
+std::shared_ptr<const ShapeModel::Scene> ShapeModel::prepareScene(const cv::Mat &image) const
+{
+    require(bool(impl_), "Empty shape model");
+    return std::make_shared<const Scene>(image, *impl_, impl_->r.num_levels);
+}
+
 std::vector<ShapeMatchResult> ShapeModel::find(const cv::Mat &image, const ShapeModelFindParams &p,
                                                const cv::Mat &mask) const
 {
@@ -473,16 +497,19 @@ std::vector<ShapeMatchResult> ShapeModel::find(const cv::Mat &image, const Shape
     auto &m = *impl_;
     auto &r = m.r;
     int   n = p.num_levels ? std::min(p.num_levels, r.num_levels) : r.num_levels;
-    require(n > 0 && p.min_level != 0 && p.max_deformation >= 0 && p.max_deformation <= 32 && p.greediness >= 0
+    require(n > 0 && p.min_level != 0 && p.min_level >= -n && p.min_level <= n && p.max_deformation >= 0 && p.max_deformation <= 32 && p.greediness >= 0
                 && p.greediness <= 1,
             "Invalid shape search parameters");
-    auto               imgs = pyramid(image, n);
-    std::vector<Field> fields;
-    for (auto &img : imgs)
-    {
-        fields.emplace_back(img, m.p);
-        fields.back().threshold(r.min_contrast);
-    }
+    return findScene(Scene(image, m, n), p, mask);
+}
+
+std::vector<ShapeMatchResult> ShapeModel::findScene(const Scene &scene, const ShapeModelFindParams &p,
+                                               const cv::Mat &mask) const
+{
+    const auto &m = *impl_;
+    const auto &r = m.r;
+    const auto &fields = scene.fields;
+    const int n = static_cast<int>(fields.size());
     Range a{std::max(r.angle_start_rad, p.angle_start_rad),
             std::min(r.angle_start_rad + r.angle_extent_rad, p.angle_start_rad + p.angle_extent_rad), r.angle_step_rad},
         s{std::max(r.scale_min, p.scale_min), std::min(r.scale_max, p.scale_max), r.scale_step};
@@ -496,9 +523,9 @@ std::vector<ShapeMatchResult> ShapeModel::find(const cv::Mat &image, const Shape
                p.overlap_metric,
                p.timeout_ms,
                p.max_parallelism,
-               p.min_level < 0};
+               p.min_level < 0, p.exclude};
     auto   poses = search(
-        m.d, cfg, image.size(), mask,
+        m.d, cfg, scene.size, mask,
         [&](int l, double angle, double scale, cv::Rect roi)
         {
             return scoreMap(m.features[l], fields[l], angle, scale, roi, m.p.metric, p.border_shape_models,

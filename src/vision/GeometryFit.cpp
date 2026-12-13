@@ -3,28 +3,67 @@
 #include <opencv2/core.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <climits>
 #include <numbers>
 #include <numeric>
 #include <random>
+#include <utility>
 
 namespace irt::vision {
 namespace {
 using Points  = std::span<const Point2d>;
 using Weights = std::vector<double>;
 
-Weights sampleWeights(std::size_t size, int maximum, int clip, int minimum)
+template<class Params>
+void validateFit(Points points, const Params &p)
 {
-    if (clip < 0 || (maximum != -1 && maximum < minimum))
-        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid fit point selection");
-    Weights   w(size, 0);
-    const int available = int(size) - 2 * clip;
-    if (available < minimum)
-        return w;
-    const int n = maximum == -1 ? available : std::min(maximum, available);
-    for (int j = 0; j < n; ++j) w[clip + j * (available - 1) / (n - 1)] = 1;
-    return w;
+    using Algorithm = decltype(p.algorithm);
+    if (p.algorithm > Algorithm::MsacLoRansac || p.iterations < 0 || !(p.distance_threshold >= 0)
+        || !(p.clipping_factor > 0 && std::isfinite(p.clipping_factor)))
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid fitting parameters");
+    if (points.size() > static_cast<std::size_t>(INT_MAX))
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Too many points to fit");
+    for (const auto &point : points)
+        if (!std::isfinite(point.x) || !std::isfinite(point.y))
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Fitting requires finite points");
 }
+
+// Clipping alone is a view. Only a genuinely sparse selection needs a gather.
+class FitSample
+{
+public:
+    FitSample(Points source, int maximum, int clip, int minimum) : offset_(clip)
+    {
+        if (clip < 0 || (maximum != -1 && maximum < minimum))
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid fit point selection");
+        const auto available = int64_t(source.size()) - 2LL * clip;
+        if (available < minimum)
+            return;
+        window_ = source.subspan(clip, available);
+        if (maximum != -1 && maximum < available)
+        {
+            subset_.resize(maximum);
+            for (int i = 0; i < maximum; ++i)
+                subset_[i] = source[originalIndex(i)];
+        }
+    }
+
+    Points points() const { return subset_.empty() ? window_ : Points(subset_); }
+
+    std::size_t originalIndex(std::size_t i) const
+    {
+        if (subset_.empty())
+            return offset_ + i;
+        return offset_ + uint64_t(i) * (window_.size() - 1) / (subset_.size() - 1);
+    }
+
+private:
+    std::size_t offset_;
+    Points window_;
+    std::vector<Point2d> subset_;
+};
 
 struct Line
 {
@@ -50,10 +89,17 @@ struct Circle
 
 std::optional<Line> tls(Points pts, const Weights &w)
 {
+    // The rounded mean of repeated fractional coordinates can differ from every point.
+    std::size_t first = 0;
+    while (first < w.size() && !w[first]) ++first;
+    if (first == w.size())
+        return {};
+    std::size_t other = first + 1;
+    while (other < w.size() && (!w[other] || pts[other] == pts[first])) ++other;
+    if (other == w.size())
+        return {};
     Point2d mean{};
     double  sum = std::accumulate(w.begin(), w.end(), 0.0);
-    if (sum <= 0)
-        return {};
     for (std::size_t i = 0; i < w.size(); ++i) mean += w[i] * pts[i];
     mean /= sum;
     double xx = 0, yy = 0, xy = 0;
@@ -64,7 +110,7 @@ std::optional<Line> tls(Points pts, const Weights &w)
         yy += w[i] * p.y * p.y;
         xy += w[i] * p.x * p.y;
     }
-    if (xx + yy == 0)
+    if (!(xx + yy > 0) || !std::isfinite(xx + yy))
         return {};
     double  a = 0.5 * std::atan2(2 * xy, xx - yy);
     Point2d n{-std::sin(a), std::cos(a)};
@@ -130,7 +176,7 @@ std::optional<Circle> hyperCircle(Points pts, const Weights &w)
 void geometric(Points pts, const Weights &w, Circle &c)
 {
     double damping = 0.001;
-    for (int j = 0; j < 30; ++j)
+    for (int attempts = 0; attempts < 30;)
     {
         cv::Matx33d h = cv::Matx33d::zeros();
         cv::Vec3d   g{0, 0, 0};
@@ -149,27 +195,30 @@ void geometric(Points pts, const Weights &w, Circle &c)
             g += w[i] * r * jac;
             cost += w[i] * r * r;
         }
-        for (int i = 0; i < 3; ++i) h(i, i) *= 1 + damping;
-        auto delta = -(h.inv(cv::DECOMP_SVD) * g);
-        if (cv::norm(delta) < 1e-10)
-            break;
-        Circle candidate{
-            c.center + Point2d{delta[0], delta[1]},
-              c.radius + delta[2]
-        };
-        double next = 0;
-        for (std::size_t i = 0; i < w.size(); ++i)
+        // A rejected step only changes damping. Rebuild the system after an accepted step.
+        while (attempts < 30)
         {
-            double r = candidate.residual(pts[i]);
-            next += w[i] * r * r;
-        }
-        if (candidate.radius > 0 && next < cost)
-        {
-            c = candidate;
-            damping *= 0.2;
-        }
-        else
+            ++attempts;
+            auto system = h;
+            for (int i = 0; i < 3; ++i) system(i, i) *= 1 + damping;
+            auto delta = -(system.inv(cv::DECOMP_SVD) * g);
+            if (cv::norm(delta) < 1e-10)
+                return;
+            Circle candidate{c.center + Point2d{delta[0], delta[1]}, c.radius + delta[2]};
+            double next = 0;
+            for (std::size_t i = 0; i < w.size(); ++i)
+            {
+                double r = candidate.residual(pts[i]);
+                next += w[i] * r * r;
+            }
+            if (candidate.radius > 0 && next < cost)
+            {
+                c = candidate;
+                damping *= 0.2;
+                break;
+            }
             damping *= 10;
+        }
     }
 }
 enum class Loss
@@ -182,60 +231,51 @@ enum class Loss
 };
 
 template<class Fit>
-Weights robustWeights(Points pts, const Weights &sample, const Fit &fit, Loss loss, double factor)
+void reweight(Points pts, const Fit &fit, Loss loss, double factor, Weights &w, Weights &scratch)
 {
-    std::vector<double> abs;
-    for (std::size_t i = 0; i < sample.size(); ++i)
-        if (sample[i])
-            abs.push_back(std::abs(fit.residual(pts[i])));
-    auto middle = abs.begin() + abs.size() / 2;
-    std::nth_element(abs.begin(), middle, abs.end());
-    double  cutoff = factor * std::max(0.05, 1.4826 * (*middle));
-    Weights w      = sample;
-    for (std::size_t i = 0; i < w.size(); ++i)
-        if (w[i])
+    // Reconsider the entire sample, including points dropped by the previous iteration.
+    for (std::size_t i = 0; i < pts.size(); ++i)
+        w[i] = std::abs(fit.residual(pts[i]));
+    scratch = w;
+    auto middle = scratch.begin() + scratch.size() / 2;
+    std::nth_element(scratch.begin(), middle, scratch.end());
+    const double cutoff = factor * std::max(0.05, 1.4826 * (*middle));
+    for (double &weight : w)
+    {
+        const double u = weight / cutoff;
+        switch (loss)
         {
-            double u = std::abs(fit.residual(pts[i])) / cutoff;
-            switch (loss)
-            {
-            case Loss::Huber:
-                w[i] = u > 1 ? 1 / u : 1;
-                break;
-            case Loss::Tukey:
-                w[i] = u < 1 ? (1 - u * u) * (1 - u * u) : 0;
-                break;
-            case Loss::Drop:
-                w[i] = u <= 1;
-                break;
-            case Loss::Gauss:
-                w[i] = std::exp(-0.5 * u * u);
-                break;
-            default:
-                break;
-            }
+        case Loss::Huber:
+            weight = u > 1 ? 1 / u : 1;
+            break;
+        case Loss::Tukey:
+            weight = u < 1 ? (1 - u * u) * (1 - u * u) : 0;
+            break;
+        case Loss::Drop:
+            weight = u <= 1;
+            break;
+        case Loss::Gauss:
+            weight = std::exp(-0.5 * u * u);
+            break;
+        default:
+            break;
         }
-    return w;
+    }
 }
 
 template<int N, class Fit, class Minimal, class Refit>
-std::optional<Fit> msac(Points pts, const Weights &sample, double tol, int limit, unsigned seed, Minimal minimal,
+std::optional<Fit> msac(Points pts, double tol, int limit, unsigned seed, Minimal minimal,
                         Refit refit)
 {
-    std::vector<std::size_t> indices;
-    for (std::size_t i = 0; i < sample.size(); ++i)
-        if (sample[i])
-            indices.push_back(i);
-    if (indices.size() < N)
-        return {};
     std::mt19937                               gen(seed);
-    std::uniform_int_distribution<std::size_t> rnd(0, indices.size() - 1);
+    std::uniform_int_distribution<std::size_t> rnd(0, pts.size() - 1);
     std::optional<Fit>                         best;
     double                                     cost   = std::numeric_limits<double>::infinity();
     int                                        budget = limit > 0 ? limit : 2000;
     auto                                       score  = [&](const Fit &f, Weights &in)
     {
         double sum = 0;
-        for (auto i : indices)
+        for (std::size_t i = 0; i < pts.size(); ++i)
         {
             double r = f.residual(pts[i]);
             in[i]    = std::abs(r) <= tol;
@@ -252,7 +292,7 @@ std::optional<Fit> msac(Points pts, const Weights &sample, double tol, int limit
         {
             do
             {
-                ids[n] = indices[rnd(gen)];
+                ids[n] = rnd(gen);
             }
             while (std::find(ids.begin(), ids.begin() + n, ids[n]) != ids.begin() + n);
             set[n] = pts[ids[n]];
@@ -277,7 +317,7 @@ std::optional<Fit> msac(Points pts, const Weights &sample, double tol, int limit
         }
         best           = f;
         cost           = value;
-        double success = std::pow(std::accumulate(in.begin(), in.end(), 0.0) / indices.size(), N);
+        double success = std::pow(std::accumulate(in.begin(), in.end(), 0.0) / pts.size(), N);
         if (success >= 1)
             break;
         if (success > 0)
@@ -294,34 +334,56 @@ std::optional<Fit> msac(Points pts, const Weights &sample, double tol, int limit
 }
 
 template<class Model, class Result>
-void quality(Points pts, const Weights &selected, const Model &f, double tol, Result &r)
+void quality(const FitSample &sample, const Model &f, double tol, Result &r)
 {
+    const auto pts = sample.points();
     double sum = 0;
     for (std::size_t i = 0; i < pts.size(); ++i)
     {
-        if (!selected[i])
-            continue;
         double d = std::abs(f.residual(pts[i]));
         if (d > tol)
             continue;
-        r.inlier_indices.push_back(i);
+        r.inlier_indices.push_back(sample.originalIndex(i));
         sum += d * d;
         r.max_residual = std::max(r.max_residual, d);
     }
     if (!r.inlier_indices.empty())
         r.rms = std::sqrt(sum / r.inlier_indices.size());
 }
+
+double coverage(std::vector<double> a)
+{
+    for (auto &v : a)
+    {
+        if (!std::isfinite(v))
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Angular coverage requires finite angles");
+        v = std::fmod(v, 360.);
+        if (v < 0)
+            v += 360.;
+    }
+    if (a.size() < 2)
+        return 0;
+    std::sort(a.begin(), a.end());
+    double gap = 360 + a.front() - a.back();
+    for (std::size_t i = 1; i < a.size(); ++i) gap = std::max(gap, a[i] - a[i - 1]);
+    return 360 - gap;
+}
 } // namespace
 
-std::optional<LineFitResult> fitLine(Points pts, const LineFitParams &p)
+std::optional<LineFitResult> fitLine(Points source, const LineFitParams &p)
 {
-    auto w = sampleWeights(pts.size(), p.max_num_points, p.clipping_end_points, 2);
+    validateFit(source, p);
+    const FitSample sample(source, p.max_num_points, p.clipping_end_points, 2);
+    const auto pts = sample.points();
+    if (pts.empty())
+        return {};
+    Weights w(pts.size(), 1.);
     auto f = tls(pts, w);
     if (!f)
         return {};
     if (p.algorithm == LineFitAlgorithm::MsacLoRansac)
         f = msac<2, Line>(
-            pts, w, p.distance_threshold, p.max_ransac_iterations, p.rand_seed,
+            pts, p.distance_threshold, p.max_ransac_iterations, p.rand_seed,
             [](auto s) -> std::optional<Line>
             {
                 auto d = s[1] - s[0];
@@ -335,8 +397,12 @@ std::optional<LineFitResult> fitLine(Points pts, const LineFitParams &p)
     else if (p.algorithm != LineFitAlgorithm::Regression)
     {
         const Loss losses[] = {Loss::None, Loss::Huber, Loss::Tukey, Loss::Drop, Loss::Gauss};
+        Weights scratch;
         for (int i = 0; i < p.iterations && f; ++i)
-            f = tls(pts, robustWeights(pts, w, *f, losses[int(p.algorithm)], p.clipping_factor));
+        {
+            reweight(pts, *f, losses[int(p.algorithm)], p.clipping_factor, w, scratch);
+            f = tls(pts, w);
+        }
     }
     if (!f)
         return {};
@@ -344,38 +410,32 @@ std::optional<LineFitResult> fitLine(Points pts, const LineFitParams &p)
     r.nx   = f->normal.x;
     r.ny   = f->normal.y;
     r.dist = f->dist;
-    quality(pts, w, *f, p.distance_threshold, r);
+    quality(sample, *f, p.distance_threshold, r);
     if (r.inlier_indices.size() < 2)
         return {};
-    r.start = pts.front() - f->residual(pts.front()) * f->normal;
-    r.end   = pts.back() - f->residual(pts.back()) * f->normal;
+    r.start = source.front() - f->residual(source.front()) * f->normal;
+    r.end   = source.back() - f->residual(source.back()) * f->normal;
     return r;
 }
 
 double computeAngularCoverageDeg(std::span<const double> angles)
 {
-    if (angles.size() < 2)
-        return 0;
-    std::vector<double> a(angles.begin(), angles.end());
-    for (auto &v : a)
-    {
-        v = std::fmod(v, 360.);
-        if (v < 0)
-            v += 360.;
-    }
-    std::sort(a.begin(), a.end());
-    double gap = 360 + a.front() - a.back();
-    for (std::size_t i = 1; i < a.size(); ++i) gap = std::max(gap, a[i] - a[i - 1]);
-    return 360 - gap;
+    return coverage({angles.begin(), angles.end()});
 }
 
-std::optional<CircleFitResult> fitCircle(Points pts, const CircleFitParams &p)
+std::optional<CircleFitResult> fitCircle(Points source, const CircleFitParams &p)
 {
-    auto                  w = sampleWeights(pts.size(), p.max_num_points, p.clipping_end_points, 3);
+    validateFit(source, p);
+    if (!(p.max_rms >= 0 && p.max_closure_dist >= 0))
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid circle residual or closure limit");
+    const FitSample sample(source, p.max_num_points, p.clipping_end_points, 3);
+    const auto pts = sample.points();
+    if (pts.empty())
+        return {};
     std::optional<Circle> f;
     if (p.algorithm == CircleFitAlgorithm::MsacLoRansac)
         f = msac<3, Circle>(
-            pts, w, p.distance_threshold, p.max_ransac_iterations, p.rand_seed,
+            pts, p.distance_threshold, p.max_ransac_iterations, p.rand_seed,
             [](auto s) -> std::optional<Circle>
             {
                 auto   u = s[1] - s[0], v = s[2] - s[0];
@@ -394,6 +454,7 @@ std::optional<CircleFitResult> fitCircle(Points pts, const CircleFitParams &p)
             });
     else
     {
+        Weights w(pts.size(), 1.);
         f = hyperCircle(pts, w);
         if (!f)
             return {};
@@ -403,14 +464,17 @@ std::optional<CircleFitResult> fitCircle(Points pts, const CircleFitParams &p)
             loss = Loss::Tukey;
         if (p.algorithm == CircleFitAlgorithm::GeometricHuber || p.algorithm == CircleFitAlgorithm::AlgebraicHuber)
             loss = Loss::Huber;
-        for (int i = 0; i < (loss == Loss::None ? 1 : p.iterations); ++i)
+        if (p.algorithm == CircleFitAlgorithm::GeometricLM)
+            geometric(pts, w, *f);
+        Weights scratch;
+        for (int i = 0; loss != Loss::None && i < p.iterations; ++i)
         {
-            auto in = loss == Loss::None ? w : robustWeights(pts, w, *f, loss, p.clipping_factor);
+            reweight(pts, *f, loss, p.clipping_factor, w, scratch);
             if (geom)
-                geometric(pts, in, *f);
+                geometric(pts, w, *f);
             else
             {
-                f = hyperCircle(pts, in);
+                f = hyperCircle(pts, w);
                 if (!f)
                     return {};
             }
@@ -421,14 +485,15 @@ std::optional<CircleFitResult> fitCircle(Points pts, const CircleFitParams &p)
     CircleFitResult r;
     r.center = f->center;
     r.radius = f->radius;
-    quality(pts, w, *f, p.distance_threshold, r);
+    quality(sample, *f, p.distance_threshold, r);
     if (r.inlier_indices.size() < 3 || r.rms > p.max_rms)
         return {};
     std::vector<double> angles;
+    angles.reserve(r.inlier_indices.size());
     double              winding = 0, prev = 0;
     for (auto i : r.inlier_indices)
     {
-        auto   d     = pts[i] - f->center;
+        auto   d     = source[i] - f->center;
         double angle = std::atan2(d.y, d.x);
         if (!angles.empty())
             winding += std::remainder(angle - prev, 2 * std::numbers::pi);
@@ -439,8 +504,8 @@ std::optional<CircleFitResult> fitCircle(Points pts, const CircleFitParams &p)
     }
     r.end_phi_rad = prev;
     r.clockwise   = winding >= 0;
-    r.closed      = cv::norm(pts[r.inlier_indices.front()] - pts[r.inlier_indices.back()]) <= p.max_closure_dist;
-    r.angular_coverage_deg = computeAngularCoverageDeg(angles);
+    r.closed      = cv::norm(source[r.inlier_indices.front()] - source[r.inlier_indices.back()]) <= p.max_closure_dist;
+    r.angular_coverage_deg = coverage(std::move(angles));
     return r;
 }
 } // namespace irt::vision

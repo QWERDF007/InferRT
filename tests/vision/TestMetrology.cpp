@@ -1,6 +1,110 @@
 #include <gtest/gtest.h>
 #include <inferrt/vision/Metrology.hpp>
+#include <inferrt/vision.hpp>
+#include <opencv2/imgproc.hpp>
 namespace v = irt::vision;
+
+TEST(Metrology, InvalidChannelCannotSilentlyMeasureBlue)
+{
+    const auto invalid = static_cast<v::ColorChannelMode>(255);
+    for (int type : {CV_8UC1, CV_8UC3, CV_8UC4})
+    {
+        cv::Mat image(100, 160, type, cv::Scalar::all(20));
+        image.rowRange(35, 55).setTo(cv::Scalar(180));
+        EXPECT_THROW(v::extractSingleChannel8U(image, invalid), irt::Exception);
+        v::MetrologyObjectParams options;
+        options.channel_mode = invalid;
+        irt::Inspection inspection;
+        inspection.add("line", irt::LineGauge({20, 35}, {140, 35}, options), {-1, 1});
+        EXPECT_THROW(inspection.run(image), irt::Exception);
+    }
+}
+
+TEST(Inspection, MixedChannelsRespectPolarityAndFrameLifetime)
+{
+    cv::Mat storage(120, 200, CV_8UC4, cv::Scalar::all(10));
+    auto image = storage(cv::Rect(8, 4, 160, 100));
+    image.rowRange(30, 60).setTo(cv::Scalar(210, 10, 10, 255));
+    image.rowRange(60, 70).setTo(cv::Scalar(10, 10, 220, 255));
+    v::MetrologyObjectParams blue, red;
+    blue.channel_mode = v::ColorChannelMode::Channel0;
+    blue.transition = v::MetrologyTransition::Positive;
+    red.channel_mode = v::ColorChannelMode::ChannelRed;
+    red.transition = v::MetrologyTransition::Negative;
+    const irt::LineGauge top({20, 30}, {140, 30}, blue);
+    const irt::LineGauge bottom({20, 70}, {140, 70}, red);
+    const irt::DistanceGauge span{top, bottom};
+    irt::Inspection task;
+    task.add("top", top, {-1, 1});
+    task.add("span", span, {39.9, 40.1});
+    task.add("bottom", bottom, {-1, 1});
+    const auto description = task.explain();
+    const auto span_start = description.find("span / DistanceGauge");
+    ASSERT_NE(span_start, std::string::npos);
+    const auto span_text = description.substr(span_start, description.find('\n', span_start) - span_start);
+    EXPECT_NE(span_text.find("first.channel=channel0"), std::string::npos);
+    EXPECT_NE(span_text.find("second.channel=red"), std::string::npos);
+    v::MetrologyModel model;
+    auto a = model.addLineMeasure(top.start(), top.end(), blue);
+    auto b = model.addLineMeasure(bottom.start(), bottom.end(), red);
+    model.apply(image);
+    ASSERT_EQ(model.lineResults(a).size(), 1u);
+    ASSERT_EQ(model.lineResults(b).size(), 1u);
+    EXPECT_NEAR(model.lineResults(a).front().segment.start.y, 29.5, .02);
+    EXPECT_NEAR(model.lineResults(b).front().segment.start.y, 69.5, .02);
+    auto result = task.run(image);
+    EXPECT_EQ(result.decision, irt::Decision::Accept);
+    auto measured = span.measure(image);
+    ASSERT_TRUE(measured.valid());
+    EXPECT_NEAR(*measured.value, 40, .02);
+    image.setTo(cv::Scalar::all(0));
+    model.apply(image);
+    EXPECT_TRUE(model.lineResults(a).empty());
+    EXPECT_TRUE(model.lineResults(b).empty());
+    EXPECT_EQ(task.run(image).decision, irt::Decision::Review);
+    EXPECT_TRUE(std::get<irt::LinearMeasurement>(result["span"]).valid());
+}
+
+TEST(Metrology, ChangingPoseOrFailingApplyInvalidatesOldObservations)
+{
+    cv::Mat im(100, 160, CV_8UC1, cv::Scalar(20));
+    im.rowRange(35, 55).setTo(180);
+    v::MetrologyModel model;
+    model.setImageSize(im.size());
+    int id = model.addLineMeasure({20, 35}, {140, 35}, {.measure_length1 = 10});
+    model.apply(im);
+    ASSERT_EQ(model.lineResults(id).size(), 1u);
+    model.align(v::Transform2D::fromRigid(0, 0, 20));
+    EXPECT_TRUE(model.lineResults(id).empty());
+    EXPECT_DOUBLE_EQ(model.measureRegions(id).front().center.y, 55.);
+    model.apply(im);
+    ASSERT_EQ(model.lineResults(id).size(), 1u);
+    EXPECT_THROW(model.apply(cv::Mat{}), irt::Exception);
+    EXPECT_TRUE(model.lineResults(id).empty());
+}
+
+TEST(Inspection, MeasuresInnerBoreWithExplicitLimits)
+{
+    cv::Mat image(141, 171, CV_8U, cv::Scalar(190));
+    cv::circle(image, {85, 70}, 23, cv::Scalar(110), -1);
+    cv::circle(image, {85, 70}, 18, cv::Scalar(25), -1);
+    v::MetrologyObjectParams options;
+    options.num_measures = 48;
+    options.measure_length2 = 2;
+    options.transition = v::MetrologyTransition::Positive;
+    options.select = v::EdgeSelect::First;
+    irt::Inspection inspection;
+    inspection.add("bore", irt::CircleGauge({85, 70}, 23, options, 0, 2 * CV_PI, std::pair{17., 25.}), {22.5, 23.5});
+    auto result = inspection.run(image, true);
+    EXPECT_EQ(result.decision, irt::Decision::Reject);
+    const auto &reading = std::get<irt::CircleMeasurement>(result["bore"]);
+    ASSERT_TRUE(reading.valid());
+    EXPECT_NEAR(reading.value->circle.radius, 18, .5);
+    EXPECT_EQ(reading.geometry.size(), 48u);
+    image.setTo(0);
+    EXPECT_EQ(inspection.run(image).decision, irt::Decision::Review);
+    EXPECT_TRUE(reading.valid());
+}
 
 TEST(Metrology, MeasuresOnlyTheRequestedTransition)
 {
