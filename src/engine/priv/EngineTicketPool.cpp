@@ -132,8 +132,8 @@ void TicketPool::initialize(const EngineConfig &config, const std::shared_ptr<co
 InputTicket *TicketPool::acquireInput()
 {
     std::unique_lock lock(input_mutex_);
-    input_condition_.wait(lock, [this] { return aborting_.load() || !free_input_tickets_.empty(); });
-    if (aborting_.load() || free_input_tickets_.empty())
+    input_condition_.wait(lock, [this] { return aborting_ || !free_input_tickets_.empty(); });
+    if (aborting_ || free_input_tickets_.empty())
     {
         return nullptr;
     }
@@ -147,8 +147,8 @@ InputTicket *TicketPool::acquireInput()
 OutputTicket *TicketPool::acquireOutput()
 {
     std::unique_lock lock(output_mutex_);
-    output_condition_.wait(lock, [this] { return aborting_.load() || !free_output_tickets_.empty(); });
-    if (aborting_.load() || free_output_tickets_.empty())
+    output_condition_.wait(lock, [this] { return aborting_ || !free_output_tickets_.empty(); });
+    if (aborting_ || free_output_tickets_.empty())
     {
         return nullptr;
     }
@@ -195,7 +195,11 @@ void TicketPool::releaseOutput(OutputTicket *ticket)
 
 void TicketPool::abort() noexcept
 {
-    aborting_.store(true);
+    // Publish under both wait locks so neither waiter can miss the notification.
+    {
+        std::scoped_lock lock(input_mutex_, output_mutex_);
+        aborting_ = true;
+    }
     input_condition_.notify_all();
     output_condition_.notify_all();
 }
@@ -210,7 +214,7 @@ TicketPool::Snapshot TicketPool::snapshot() const
             input_high_watermark_,
             output_high_watermark_,
             capacity_bytes_,
-            aborting_.load()};
+            aborting_};
 }
 
 } // namespace irt::engine::priv

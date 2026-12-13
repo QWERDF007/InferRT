@@ -1,6 +1,7 @@
 #pragma once
 
 #include "EngineRuntimePlan.hpp"
+#include "../../internal/CudaDeviceScope.hpp"
 
 #include <cuda_runtime_api.h>
 #include <inferrt/core/Exception.hpp>
@@ -369,8 +370,6 @@ struct Request
     std::chrono::steady_clock::time_point deadline{std::chrono::steady_clock::time_point::max()};
     std::promise<InferenceResult>         promise;
     std::atomic_bool                      cancelled{false};
-    std::atomic_bool                      finished{false};
-    std::atomic_bool                      fulfilled{false};
     int                                   priority{0};
     std::string                           compatibility_key{"default"};
     bool                                  has_external_inputs{false};
@@ -380,6 +379,15 @@ struct Request
     std::string                           source_id{"default"};
     uint64_t                              source_sequence{0};
     bool                                  preserve_source_order{true};
+
+    // Only the queue owner may discard inputs that have never been dispatched.
+    void releaseQueuedInputs()
+    {
+        image.release();
+        extra_inputs.clear();
+        typed_inputs.clear();
+        external_inputs.clear();
+    }
 };
 
 using RequestPtr = std::shared_ptr<Request>;
@@ -438,14 +446,6 @@ struct OutputTicket
     std::unordered_map<std::string, HostStorageBuffer> result_outputs;
 };
 
-struct PendingCompletion
-{
-    RequestPtr         request;
-    bool               success{false};
-    InferenceResult    result;
-    std::exception_ptr error;
-};
-
 struct ModelOutputPlan
 {
     std::string engine_name;
@@ -501,10 +501,7 @@ struct Slot
             context.reset();
             return;
         }
-        if (device_id >= 0)
-        {
-            cudaSetDevice(device_id);
-        }
+        irt::model::internal::CudaDeviceScope scope(device_id, irt::model::internal::CudaDeviceScope::Cleanup{});
         context.reset();
         device_arena.reset();
         if (h2d_done != nullptr)

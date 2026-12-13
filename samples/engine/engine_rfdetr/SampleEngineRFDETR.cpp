@@ -7,14 +7,16 @@
  * 延迟、墙钟吞吐与队列/阶段指标，并解码 RF-DETR dets/labels 输出打印检测框。
  */
 
-#include "../../common/SampleSupport.hpp"
 #include "EngineExample.hpp"
 
+#include <DetectionDisplay.hpp>
+#include <SampleSupport.hpp>
 #include <cuda_runtime_api.h>
 #include <cxxopts.hpp>
 #include <inferrt/engine/EngineConfig.hpp>
 #include <inferrt/engine/InferenceEngine.hpp>
 #include <inferrt/model/Buffers.hpp>
+#include <inferrt/model/Detector.hpp>
 #include <inferrt/model/IModelConfig.hpp>
 #include <inferrt/model/ModelFactory.hpp>
 #include <inferrt/model/ModelRuntime.hpp>
@@ -26,7 +28,6 @@
 #include <chrono>
 #include <cmath>
 #include <deque>
-#include <fstream>
 #include <future>
 #include <iomanip>
 #include <iostream>
@@ -41,77 +42,10 @@ using irt::model::checkCuda;
 using irt::model::DeviceBuffer;
 using irt::model::elementCount;
 
-/** @brief 单个检测框，坐标为原图像素。 */
-struct Detection
-{
-    float x1{0.0F};
-    float y1{0.0F};
-    float x2{0.0F};
-    float y2{0.0F};
-    float confidence{0.0F};
-    int   class_id{0};
-};
+using irt::Detection;
 
-float sigmoid(float value)
-{
-    if (value >= 0.0F)
-    {
-        const float z = std::exp(-value);
-        return 1.0F / (1.0F + z);
-    }
-    const float z = std::exp(value);
-    return z / (1.0F + z);
-}
-
-float clampFloat(float value, float lower, float upper)
-{
-    return std::max(lower, std::min(value, upper));
-}
-
-float intersectionOverUnion(const Detection &a, const Detection &b)
-{
-    const float x1         = std::max(a.x1, b.x1);
-    const float y1         = std::max(a.y1, b.y1);
-    const float x2         = std::min(a.x2, b.x2);
-    const float y2         = std::min(a.y2, b.y2);
-    const float inter_area = std::max(0.0F, x2 - x1) * std::max(0.0F, y2 - y1);
-    const float area_a     = std::max(0.0F, a.x2 - a.x1) * std::max(0.0F, a.y2 - a.y1);
-    const float area_b     = std::max(0.0F, b.x2 - b.x1) * std::max(0.0F, b.y2 - b.y1);
-    const float denom      = area_a + area_b - inter_area;
-    return denom <= 0.0F ? 0.0F : inter_area / denom;
-}
-
-std::vector<Detection> nonMaximumSuppression(std::vector<Detection> detections, float threshold, int max_detections)
-{
-    std::sort(detections.begin(), detections.end(),
-              [](const Detection &a, const Detection &b) { return a.confidence > b.confidence; });
-
-    std::vector<Detection> kept;
-    std::vector<bool>      removed(detections.size(), false);
-    kept.reserve(std::min<int>(max_detections, static_cast<int>(detections.size())));
-
-    for (size_t i = 0; i < detections.size() && static_cast<int>(kept.size()) < max_detections; ++i)
-    {
-        if (removed[i])
-        {
-            continue;
-        }
-        kept.push_back(detections[i]);
-        for (size_t j = i + 1; j < detections.size(); ++j)
-        {
-            if (!removed[j] && detections[i].class_id == detections[j].class_id
-                && intersectionOverUnion(detections[i], detections[j]) > threshold)
-            {
-                removed[j] = true;
-            }
-        }
-    }
-    return kept;
-}
-
-/** @brief 从 Engine/IModel 结果解码 RF-DETR 检测框（boxes 归一化 cxcywh，labels 为 logits）。 */
 std::vector<Detection> decodeRFDETR(const irt::engine::InferenceResult &result, const cv::Size &image_size,
-                                    float conf_threshold, float nms_threshold, int max_detections)
+                                    const irt::DetectionOptions &options)
 {
     const auto dets_it   = result.outputs.find("dets");
     const auto labels_it = result.outputs.find("labels");
@@ -131,111 +65,10 @@ std::vector<Detection> decodeRFDETR(const irt::engine::InferenceResult &result, 
                              "Unexpected RF-DETR output sizes: dets=%zu labels=%zu", dets.size(), labels.size());
     }
 
-    std::vector<Detection> detections;
-    for (int q = 0; q < queries; ++q)
-    {
-        const float cx = dets[static_cast<size_t>(q) * 4 + 0] * static_cast<float>(image_size.width);
-        const float cy = dets[static_cast<size_t>(q) * 4 + 1] * static_cast<float>(image_size.height);
-        const float w  = dets[static_cast<size_t>(q) * 4 + 2] * static_cast<float>(image_size.width);
-        const float h  = dets[static_cast<size_t>(q) * 4 + 3] * static_cast<float>(image_size.height);
-
-        Detection base;
-        base.x1 = clampFloat(cx - 0.5F * w, 0.0F, static_cast<float>(image_size.width - 1));
-        base.y1 = clampFloat(cy - 0.5F * h, 0.0F, static_cast<float>(image_size.height - 1));
-        base.x2 = clampFloat(cx + 0.5F * w, 0.0F, static_cast<float>(image_size.width - 1));
-        base.y2 = clampFloat(cy + 0.5F * h, 0.0F, static_cast<float>(image_size.height - 1));
-
-        for (int cls = 0; cls < classes; ++cls)
-        {
-            const float confidence = sigmoid(labels[static_cast<size_t>(q) * classes + cls]);
-            if (confidence < conf_threshold)
-            {
-                continue;
-            }
-            auto det       = base;
-            det.confidence = confidence;
-            det.class_id   = cls;
-            detections.push_back(det);
-        }
-    }
-    return nonMaximumSuppression(std::move(detections), nms_threshold, max_detections);
-}
-
-std::string className(int class_id, const std::vector<std::string> &labels)
-{
-    if (class_id >= 0 && static_cast<size_t>(class_id) < labels.size())
-    {
-        return labels[static_cast<size_t>(class_id)];
-    }
-    return "class_" + std::to_string(class_id);
-}
-
-void printDetections(const std::vector<Detection> &detections, const std::vector<std::string> &labels)
-{
-    std::cout << "Detections: " << detections.size() << '\n';
-    for (size_t i = 0; i < detections.size(); ++i)
-    {
-        const auto &det = detections[i];
-        std::cout << std::fixed << std::setprecision(4) << "  #" << i << " confidence=" << det.confidence
-                  << " class=" << det.class_id << " (" << className(det.class_id, labels) << ") box=[" << det.x1 << ", "
-                  << det.y1 << ", " << det.x2 << ", " << det.y2 << "]" << '\n';
-    }
-}
-
-void drawDetections(const cv::Mat &image, const std::vector<Detection> &detections,
-                    const std::vector<std::string> &labels, const std::filesystem::path &output_path)
-{
-    if (output_path.empty())
-    {
-        return;
-    }
-    cv::Mat visual = image.clone();
-    for (const auto &det : detections)
-    {
-        const int  color_seed = det.class_id * 37;
-        cv::Scalar color((color_seed * 3) % 255, (color_seed * 7 + 80) % 255, (color_seed * 11 + 160) % 255);
-        cv::rectangle(visual, cv::Point(static_cast<int>(std::round(det.x1)), static_cast<int>(std::round(det.y1))),
-                      cv::Point(static_cast<int>(std::round(det.x2)), static_cast<int>(std::round(det.y2))), color, 2);
-        std::ostringstream text;
-        text << className(det.class_id, labels) << ' ' << std::fixed << std::setprecision(2) << det.confidence;
-        int            baseline  = 0;
-        const cv::Size text_size = cv::getTextSize(text.str(), cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &baseline);
-        const int      text_x    = static_cast<int>(std::round(det.x1));
-        const int      text_y    = std::max(text_size.height + 4, static_cast<int>(std::round(det.y1)));
-        cv::rectangle(
-            visual,
-            cv::Rect(text_x, text_y - text_size.height - 4, text_size.width + 4, text_size.height + baseline + 4),
-            color, cv::FILLED);
-        cv::putText(visual, text.str(), cv::Point(text_x + 2, text_y - 3), cv::FONT_HERSHEY_SIMPLEX, 0.5,
-                    cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
-    }
-    std::filesystem::create_directories(output_path.parent_path().empty() ? std::filesystem::path{"."}
-                                                                          : output_path.parent_path());
-    if (!cv::imwrite(output_path.string(), visual))
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Failed to write output image: %s",
-                             output_path.string().c_str());
-    }
-    std::cout << "Saved detection image to: " << std::filesystem::absolute(output_path).string() << '\n';
-}
-
-std::vector<std::string> readLabelNames(const std::filesystem::path &path)
-{
-    if (path.empty())
-    {
-        return {};
-    }
-    std::ifstream      file(path);
-    std::vector<std::string> names;
-    std::string              line;
-    while (std::getline(file, line))
-    {
-        if (!line.empty())
-        {
-            names.push_back(line);
-        }
-    }
-    return names;
+    const irt::DetectionTensor tensors[] = {{"dets", {1, queries, 4}, dets},
+                                            {"labels", {1, queries, classes}, labels}};
+    auto batch = irt::decodeDetections(tensors, {&image_size, 1}, options);
+    return std::move(batch.front());
 }
 
 /** @brief 普通 IModel 同步路径（单图），作为端到端基线与数值参考。 */
@@ -423,8 +256,8 @@ int main(int argc, char **argv)
         {
             display_image = display_image.clone();
         }
-        const std::vector<std::string> labels = readLabelNames(args["labels"].as<std::string>());
-        const auto                     labels_path = args["output"].as<std::string>();
+        const auto label_file = args["labels"].as<std::string>();
+        const auto                     output_path = args["output"].as<std::string>();
         const float                    conf_threshold = args["conf-threshold"].as<float>();
         const float                    nms_threshold  = args["nms-threshold"].as<float>();
         const int                      max_detections = args["max-detections"].as<int>();
@@ -432,6 +265,8 @@ int main(int argc, char **argv)
         const int                      repeat         = args["repeat"].as<int>();
         const int                      inflight       = args["inflight"].as<int>();
         const auto                     preprocess     = irt::samples::resolvePreprocessMode(args, true);
+        const irt::DetectionOptions decode{conf_threshold, nms_threshold, max_detections,
+            label_file.empty() ? std::vector<std::string>{} : irt::samples::readLabelNames(label_file)};
         if (conf_threshold < 0.0F || conf_threshold > 1.0F || nms_threshold < 0.0F || nms_threshold > 1.0F)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "thresholds must be in [0, 1]");
@@ -483,7 +318,7 @@ int main(int argc, char **argv)
             printSyncResult("IModel direct (CPU)", repeat, measure(repeat, [&] { (void)direct.run(display_image); }));
             const auto result = direct.run(display_image);
             std::cout << "IModel direct detections:" << '\n';
-            printDetections(decodeRFDETR(result, display_image.size(), conf_threshold, nms_threshold, max_detections), labels);
+            irt::samples::printDetections(decodeRFDETR(result, display_image.size(), decode));
             return result;
         }();
 
@@ -563,9 +398,9 @@ int main(int argc, char **argv)
                       << " detections (max_abs_output_diff=" << maxOutputDifference(direct_result, engine_result)
                       << "):" << '\n';
             const auto detections
-                = decodeRFDETR(engine_result, display_image.size(), conf_threshold, nms_threshold, max_detections);
-            printDetections(detections, labels);
-            drawDetections(display_image, detections, labels, labels_path);
+                = decodeRFDETR(engine_result, display_image.size(), decode);
+            irt::samples::printDetections(detections);
+            irt::samples::drawDetections(display_image, detections, output_path);
             engine->shutdown();
         };
 

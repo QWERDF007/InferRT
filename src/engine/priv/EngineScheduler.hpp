@@ -70,7 +70,7 @@ private:
     SubmittedRequest submitInternal(cv::Mat &&image, bool allow_steal, TensorInputMap inputs, RequestOptions options,
                                     ExternalInputs external = {});
     void             run();
-    void pruneQueuedRequestsLocked(std::vector<std::pair<RequestPtr, FailureKind>> &finished);
+    std::chrono::steady_clock::time_point pruneQueuedRequestsLocked(std::vector<std::pair<RequestPtr, FailureKind>> &finished);
     [[nodiscard]] BatchGroupSelection selectBatchGroupLocked(size_t target, bool draining,
                                                              std::chrono::steady_clock::time_point now) const;
     [[nodiscard]] size_t preferredBatchSize(size_t compatible_count) const;
@@ -87,7 +87,6 @@ private:
     mutable std::mutex              mutex_;
     std::condition_variable         request_condition_;
     std::condition_variable         space_condition_;
-    std::condition_variable batch_space_condition_;
     std::deque<RequestPtr>  requests_;
     size_t                  reservations_{0};
     uint64_t                next_request_id_{1};

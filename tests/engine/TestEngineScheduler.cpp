@@ -22,6 +22,35 @@ irt::engine::EngineConfig makeSchedulerConfig()
     return config;
 }
 
+TEST(EngineSchedulerTest, CancellationReturnsQueueCapacityBeforeWorkerRuns)
+{
+    auto config = makeSchedulerConfig();
+    config.queue_policy = irt::engine::QueuePolicy::Reject;
+    irt::engine::priv::StageQueue prepare;
+    irt::engine::priv::EngineMetricsFault metrics(4);
+    irt::engine::priv::CompletionOrder completions(metrics);
+    irt::engine::priv::EngineScheduler scheduler(
+        config, [] { return irt::engine::EngineState::Running; }, prepare, completions, metrics, 1);
+
+    // No worker: a delayed scheduler wakeup must not decide whether the next frame is admitted.
+    const cv::Mat image(2, 2, CV_8UC3, cv::Scalar(1, 2, 3));
+    auto first = scheduler.submit(image, {}, {});
+    ASSERT_TRUE(scheduler.cancel(first.id));
+    EXPECT_THROW(first.future.get(), irt::Exception);
+    EXPECT_EQ(scheduler.pendingRequests(), 0U);
+    irt::engine::ExternalInputs inputs;
+    inputs["input"].owner = std::make_shared<int>(42);
+    std::weak_ptr<const void> owner = inputs.at("input").owner;
+    auto replacement = scheduler.submit(std::move(inputs), {});
+    EXPECT_FALSE(scheduler.cancel(first.id));
+    EXPECT_FALSE(owner.expired());
+    EXPECT_TRUE(scheduler.cancel(replacement.id));
+    EXPECT_TRUE(owner.expired());
+    EXPECT_EQ(metrics.snapshot().queued_requests, 0U);
+    EXPECT_EQ(metrics.snapshot().cancelled_requests, 2U);
+    EXPECT_EQ(metrics.snapshot().rejected_requests, 0U);
+}
+
 TEST(EngineSchedulerTest, DropNewestCompletesTheRejectedFuture)
 {
     auto config = makeSchedulerConfig();
@@ -55,6 +84,83 @@ TEST(EngineSchedulerTest, DropNewestCompletesTheRejectedFuture)
     auto first_future = std::move(first.future);
     ASSERT_EQ(first_future.wait_for(std::chrono::seconds(1)), std::future_status::ready);
     EXPECT_THROW(first_future.get(), irt::Exception);
+}
+
+TEST(EngineSchedulerTest, LargeRelativeDeadlineDoesNotWrapIntoThePast)
+{
+    using namespace irt::engine;
+    auto config = makeSchedulerConfig();
+    priv::StageQueue queue;
+    priv::EngineMetricsFault metrics(4);
+    priv::CompletionOrder completions(metrics);
+    priv::EngineScheduler scheduler(config, [] { return EngineState::Running; }, queue, completions, metrics, 1);
+    RequestOptions options;
+    options.deadline = std::chrono::microseconds::max();
+    auto pending = scheduler.submit(cv::Mat::ones(2, 2, CV_8UC3), {}, options);
+    EXPECT_EQ(metrics.snapshot().accepted_requests, 1U);
+    completions.shutdown();
+    EXPECT_THROW(pending.future.get(), irt::Exception);
+}
+
+TEST(EngineSchedulerTest, DeadlineBoundsBlockedAdmissionWithoutTakingImage)
+{
+    using namespace std::chrono_literals;
+    auto config = makeSchedulerConfig();
+    config.queue_policy = irt::engine::QueuePolicy::Block;
+    irt::engine::priv::StageQueue queue;
+    irt::engine::priv::EngineMetricsFault metrics(4);
+    irt::engine::priv::CompletionOrder completions(metrics);
+    std::atomic state{irt::engine::EngineState::Running};
+    irt::engine::priv::EngineScheduler scheduler(config, [&] { return state.load(); }, queue, completions, metrics, 1);
+    cv::Mat image(2, 2, CV_8UC3);
+    auto first = scheduler.submit(image, {}, {});
+    auto producer = std::async(std::launch::async, [&] {
+        irt::engine::RequestOptions options;
+        options.deadline = 30ms;
+        return scheduler.submit(std::move(image), {}, options);
+    });
+    EXPECT_EQ(producer.wait_for(1s), std::future_status::ready);
+    state = irt::engine::EngineState::Draining;
+    scheduler.notifyStateChanged();
+    EXPECT_THROW((void)producer.get(), irt::Exception);
+    EXPECT_FALSE(image.empty());
+    EXPECT_EQ(metrics.snapshot().timed_out_requests, 1U);
+    EXPECT_EQ(scheduler.pendingRequests(), 1U);
+    completions.shutdown();
+}
+
+TEST(EngineSchedulerTest, FullInflightBudgetDoesNotBlockExpiryOrCancellation)
+{
+    using namespace std::chrono_literals;
+    auto config = makeSchedulerConfig();
+    config.queue_capacity = 2;
+    irt::engine::priv::StageQueue queue;
+    irt::engine::priv::EngineMetricsFault metrics(4);
+    irt::engine::priv::CompletionOrder completions(metrics);
+    irt::engine::priv::EngineScheduler scheduler(
+        config, [] { return irt::engine::EngineState::Running; }, queue, completions, metrics, 1);
+    ASSERT_TRUE(metrics.tryStartBatch(1));
+    scheduler.start();
+    cv::Mat image(2, 2, CV_8UC3);
+    auto waiting = scheduler.submit(image, {}, {});
+    irt::engine::RequestOptions options;
+    options.deadline = 30ms;
+    options.source_id = "independent";
+    auto expiring = scheduler.submit(image, {}, options);
+    EXPECT_EQ(expiring.future.wait_for(1s), std::future_status::ready);
+    EXPECT_TRUE(scheduler.cancel(waiting.id));
+    EXPECT_EQ(waiting.future.wait_for(1s), std::future_status::ready);
+    const auto limit = std::chrono::steady_clock::now() + 1s;
+    while (scheduler.pendingRequests() && std::chrono::steady_clock::now() < limit)
+        std::this_thread::sleep_for(1ms);
+    EXPECT_EQ(scheduler.pendingRequests(), 0U);
+    EXPECT_TRUE(metrics.finishBatch(std::make_shared<irt::engine::priv::BatchState>()));
+    scheduler.notifyBatchFinished();
+    scheduler.stop();
+    EXPECT_THROW(expiring.future.get(), irt::Exception);
+    EXPECT_THROW(waiting.future.get(), irt::Exception);
+    EXPECT_EQ(metrics.snapshot().timed_out_requests, 1U);
+    EXPECT_EQ(metrics.snapshot().cancelled_requests, 1U);
 }
 
 TEST(EngineSchedulerTest, BlockedSubmissionKeepsItsImageWhenDraining)

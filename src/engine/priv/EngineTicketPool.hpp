@@ -4,7 +4,6 @@
 
 #include <inferrt/engine/Export.h>
 
-#include <atomic>
 #include <cstddef>
 #include <condition_variable>
 #include <deque>
@@ -67,7 +66,7 @@ private:
     size_t                                     output_high_watermark_{0};
 
     size_t                  capacity_bytes_{0};
-    std::atomic_bool        aborting_{false};
+    bool                    aborting_{false}; // read under either queue lock, write under both
 };
 
 } // namespace irt::engine::priv

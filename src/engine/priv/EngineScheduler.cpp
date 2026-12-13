@@ -9,6 +9,18 @@
 
 namespace irt::engine::priv {
 
+namespace {
+
+std::chrono::steady_clock::time_point deadlineAfter(std::chrono::steady_clock::time_point start,
+                                                   std::chrono::microseconds duration)
+{
+    constexpr auto limit = std::chrono::steady_clock::time_point::max();
+    return duration > std::chrono::duration_cast<std::chrono::microseconds>(limit - start)
+             ? limit : start + duration;
+}
+
+} // namespace
+
 EngineScheduler::EngineScheduler(const EngineConfig &config, StateReader state_reader, StageQueue &prepare_queue,
                                  CompletionOrder &completions, EngineMetricsFault &metrics,
                                  const size_t max_inflight_batches)
@@ -77,7 +89,7 @@ EngineScheduler::SubmittedRequest EngineScheduler::submitInternal(cv::Mat &&imag
     }
     if (options.deadline.count() > 0)
     {
-        request->deadline = request->submitted + options.deadline;
+        request->deadline = deadlineAfter(request->submitted, options.deadline);
     }
     auto future = request->promise.get_future();
 
@@ -87,15 +99,25 @@ EngineScheduler::SubmittedRequest EngineScheduler::submitInternal(cv::Mat &&imag
     const auto full = [&] { return requests_.size() + reservations_ >= config_.queue_capacity; };
     if (config_.queue_policy == QueuePolicy::Block || config_.queue_policy == QueuePolicy::DropOldest)
     {
-        space_condition_.wait(lock, [&] {
+        const auto available = [&] {
             return !running() || (config_.queue_policy == QueuePolicy::DropOldest
                                      ? reservations_ < config_.queue_capacity : !full());
-        });
+        };
+        if (request->deadline != std::chrono::steady_clock::time_point::max())
+            space_condition_.wait_until(lock, request->deadline, available);
+        else
+            space_condition_.wait(lock, available);
     }
-    if (!running())
-    {
-        throw irt::Exception(irt::Status::INVALID_OPERATION, "Inference engine is not accepting requests");
-    }
+    const auto check_admission = [&] {
+        if (!running())
+            throw irt::Exception(irt::Status::INVALID_OPERATION, "Inference engine is not accepting requests");
+        if (std::chrono::steady_clock::now() >= request->deadline)
+        {
+            metrics_.recordRequestTerminal(FailureKind::TimedOut);
+            std::rethrow_exception(timeoutError());
+        }
+    };
+    check_admission();
     if (full() && config_.queue_policy == QueuePolicy::Reject)
     {
         metrics_.recordRequestRejected();
@@ -107,7 +129,7 @@ EngineScheduler::SubmittedRequest EngineScheduler::submitInternal(cv::Mat &&imag
         request->preserve_source_order = false;
         completions_.registerRequest(request);
         lock.unlock();
-        request->external_inputs.clear();
+        request->releaseQueuedInputs();
         completions_.completeFailure(request, droppedError(), FailureKind::Dropped);
         return {request->id, std::move(future)};
     }
@@ -131,10 +153,7 @@ EngineScheduler::SubmittedRequest EngineScheduler::submitInternal(cv::Mat &&imag
         lock.lock();
         --reservations_;
         space_condition_.notify_all();
-        if (!running())
-        {
-            throw irt::Exception(irt::Status::INVALID_OPERATION, "Inference engine is not accepting requests");
-        }
+        check_admission();
     }
     request->id = next_request_id_++;
     requests_.push_back(request);
@@ -158,7 +177,7 @@ EngineScheduler::SubmittedRequest EngineScheduler::submitInternal(cv::Mat &&imag
     request_condition_.notify_one();
     if (dropped)
     {
-        dropped->external_inputs.clear();
+        dropped->releaseQueuedInputs();
         completions_.completeFailure(dropped, droppedError(), FailureKind::Dropped);
     }
     return {request->id, std::move(future)};
@@ -166,12 +185,22 @@ EngineScheduler::SubmittedRequest EngineScheduler::submitInternal(cv::Mat &&imag
 
 bool EngineScheduler::cancel(const uint64_t request_id)
 {
+    // Same lock order as registration. A waiter awakened by cancellation
+    // cannot enter admission until the cancelled frame has left the queue.
+    std::unique_lock lock(mutex_);
     if (!completions_.cancel(request_id))
-    {
         return false;
-    }
-    std::lock_guard lock(mutex_);
+    const auto it = std::ranges::find_if(requests_, [request_id](const auto &r) { return r->id == request_id; });
+    if (it == requests_.end())
+        return true; // Already dispatched. Its executor still owns the inputs.
+    auto removed = std::move(*it);
+    requests_.erase(it);
+    metrics_.recordRequestQueueSize(requests_.size());
+    lock.unlock();
+    space_condition_.notify_all();
     request_condition_.notify_one();
+    metrics_.recordFault(FaultStage::Scheduler, -1, removed, cancelledError(), false);
+    removed->releaseQueuedInputs();
     return true;
 }
 
@@ -195,7 +224,6 @@ void EngineScheduler::stop() noexcept
     }
     request_condition_.notify_all();
     space_condition_.notify_all();
-    batch_space_condition_.notify_all();
     if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id())
     {
         worker_.join();
@@ -207,13 +235,12 @@ void EngineScheduler::notifyStateChanged() noexcept
     std::lock_guard lock(mutex_);
     request_condition_.notify_all();
     space_condition_.notify_all();
-    batch_space_condition_.notify_all();
 }
 
 void EngineScheduler::notifyBatchFinished() noexcept
 {
     std::lock_guard lock(mutex_);
-    batch_space_condition_.notify_one();
+    request_condition_.notify_one();
 }
 
 size_t EngineScheduler::pendingRequests() const
@@ -228,23 +255,21 @@ EngineScheduler::Snapshot EngineScheduler::snapshot() const
     return {requests_.size(), worker_.joinable()};
 }
 
-void EngineScheduler::pruneQueuedRequestsLocked(std::vector<std::pair<RequestPtr, FailureKind>> &finished)
+std::chrono::steady_clock::time_point EngineScheduler::pruneQueuedRequestsLocked(
+    std::vector<std::pair<RequestPtr, FailureKind>> &finished)
 {
     const auto now = std::chrono::steady_clock::now();
+    auto next_expiry = std::chrono::steady_clock::time_point::max();
     for (auto it = requests_.begin(); it != requests_.end();)
     {
-        if ((*it)->cancelled.load())
-        {
-            finished.emplace_back(std::move(*it), FailureKind::Cancelled);
-            it = requests_.erase(it);
-        }
-        else if ((*it)->deadline <= now)
+        if ((*it)->deadline <= now)
         {
             finished.emplace_back(std::move(*it), FailureKind::TimedOut);
             it = requests_.erase(it);
         }
         else
         {
+            next_expiry = std::min(next_expiry, (*it)->deadline);
             ++it;
         }
     }
@@ -252,6 +277,7 @@ void EngineScheduler::pruneQueuedRequestsLocked(std::vector<std::pair<RequestPtr
     {
         metrics_.recordRequestQueueSize(requests_.size());
     }
+    return next_expiry;
 }
 
 EngineScheduler::BatchGroupSelection EngineScheduler::selectBatchGroupLocked(
@@ -267,7 +293,7 @@ EngineScheduler::BatchGroupSelection EngineScheduler::selectBatchGroupLocked(
     std::map<std::pair<int, std::string_view>, GroupStats> groups;
     for (const auto &request : requests_)
     {
-        const auto request_deadline = std::min(request->submitted + config_.max_wait, request->deadline);
+        const auto request_deadline = std::min(deadlineAfter(request->submitted, config_.max_wait), request->deadline);
         auto &group = groups[{request->priority, request->compatibility_key}];
         ++group.count;
         if (!group.seed || request->submitted < group.seed->submitted) group.seed = request;
@@ -356,7 +382,7 @@ void EngineScheduler::failQueuedRequests(const std::vector<std::pair<RequestPtr,
             break;
         }
         metrics_.recordFault(FaultStage::Scheduler, -1, request, error, fatal);
-        request->external_inputs.clear();
+        request->releaseQueuedInputs();
         completions_.completeFailure(request, error, kind);
     }
 }
@@ -373,7 +399,7 @@ void EngineScheduler::run()
             std::unique_lock lock(mutex_);
             for (;;)
             {
-                pruneQueuedRequestsLocked(finished);
+                const auto next_expiry = pruneQueuedRequestsLocked(finished);
                 if (!finished.empty())
                 {
                     notify_space = true;
@@ -411,11 +437,11 @@ void EngineScheduler::run()
                 }
                 if (metrics_.inflightBatches() >= max_inflight_batches_)
                 {
-                    batch_space_condition_.wait(lock, [this]
-                                                {
-                                                    return state_reader_() == EngineState::Failed
-                                                        || metrics_.inflightBatches() < max_inflight_batches_;
-                                                });
+                    // Expiry must be processed even if no slot finishes.
+                    if (next_expiry == std::chrono::steady_clock::time_point::max())
+                        request_condition_.wait(lock);
+                    else
+                        request_condition_.wait_until(lock, next_expiry);
                     continue;
                 }
 

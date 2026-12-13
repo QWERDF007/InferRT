@@ -65,6 +65,32 @@ void maybeInjectStartResourceFault(const priv::EngineTestOptions &options,
     }
 }
 
+// A batch can be sent to any slot. Ticket indices follow the first plan's
+// names, while executeSession binds named buffers in the backend's own order.
+void validatePeerPorts(const std::vector<TensorInfo> &expected, const std::vector<TensorInfo> &actual,
+                       const TensorIOMode mode)
+{
+    const char *kind = mode == TensorIOMode::Input ? "input" : "output";
+    std::unordered_map<std::string, const TensorInfo *> ports;
+    for (const auto &port : actual)
+    {
+        if (port.name.empty() || port.mode != mode || !ports.emplace(port.name, &port).second)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid or duplicate %s port: %s", kind, port.name.c_str());
+    }
+    if (ports.size() != expected.size())
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Execution plans disagree on %s count", kind);
+    for (const auto &port : expected)
+    {
+        const auto it = ports.find(port.name);
+        if (it == ports.end())
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Missing %s port: %s", kind, port.name.c_str());
+        const auto &desc = it->second->desc;
+        if (desc.data_type != port.desc.data_type || desc.layout != port.desc.layout
+            || desc.memory_kind != port.desc.memory_kind || desc.shape != port.desc.shape)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Incompatible %s port: %s", kind, port.name.c_str());
+    }
+}
+
 } // namespace
 
 class InferenceEngine::Impl
@@ -340,12 +366,16 @@ void InferenceEngine::Impl::start()
             throw irt::Exception(irt::Status::ERROR_INTERNAL, "Injected start failure at step 1 (runtime plans)");
         }
 
-        resources.fixed_batch_size
-            = resources.runtime_plans.at(device_ids.front())->capabilities().fixed_batch_size;
+        const auto &reference = *resources.runtime_plans.at(device_ids.front());
+        const auto reference_inputs = reference.inputs();
+        const auto outputs    = reference.outputs();
+        resources.fixed_batch_size = reference.capabilities().fixed_batch_size;
         for (const int device_id : device_ids)
         {
             const auto &plan = *resources.runtime_plans.at(device_id);
             if (has_injected) validateRuntimePlanContract(plan, config_, PlanSource::Injected);
+            validatePeerPorts(reference_inputs, plan.inputs(), TensorIOMode::Input);
+            validatePeerPorts(outputs, plan.outputs(), TensorIOMode::Output);
             if (plan.capabilities().fixed_batch_size != resources.fixed_batch_size)
             {
                 throw irt::Exception(irt::Status::ERROR_INTERNAL,
@@ -383,6 +413,7 @@ void InferenceEngine::Impl::start()
             const int device_id = device_ids[index % device_ids.size()];
             auto      slot      = std::make_unique<Slot>(device_id);
             slot->runtime_plan  = resources.runtime_plans.at(device_id);
+            slot->output_infos  = outputs;
             priv::initializeEngineSlot(*slot, config_, pipeline_, resources.fixed_batch_size,
                                        resources.device_arena_bytes, resources.device_arena_bytes_by_device, activation_by_device.at(device_id));
             maybeInjectStartResourceFault(test_options_, priv::StartFaultPoint::Slot, index);
@@ -391,6 +422,8 @@ void InferenceEngine::Impl::start()
         const auto domain = resources.slots.front()->execution_domain;
         for (const auto &slot : resources.slots)
         {
+            if (slot->output_capacity_bytes != resources.slots.front()->output_capacity_bytes)
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Execution slots disagree on resolved output capacities");
             if (slot->execution_domain != domain)
             {
                 throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
@@ -576,12 +609,13 @@ InferenceResult InferenceEngine::Impl::infer(const cv::Mat &image, const std::ch
 
 bool InferenceEngine::Impl::cancel(const uint64_t request_id)
 {
-    std::lock_guard lifecycle_lock(shutdown_mutex_);
-    if (!scheduler_)
+    EngineScheduler *scheduler;
     {
-        return false;
+        std::lock_guard lifecycle_lock(shutdown_mutex_);
+        scheduler = scheduler_.get();
     }
-    return scheduler_->cancel(request_id);
+    // Like submit(), let external input owners destruct outside lifecycle locks.
+    return scheduler && scheduler->cancel(request_id);
 }
 
 void InferenceEngine::Impl::transitionFailed()

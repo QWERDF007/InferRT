@@ -48,8 +48,9 @@ struct INFERRT_ENGINE_API InferenceResult
 /**
  * @brief 单个请求的可选调度约束。
  *
- * deadline 从 submit 时刻起计算；零值表示不设置请求级 deadline，仍受 Engine
- * 的动态 batch 等待时间约束。
+ * deadline 从 submit 时刻起计算，零值表示不限时。等待入队超时直接抛出 NOT_READY。
+ * 入队后通过 future 报告超时。同源保序可能延迟交付，交付时已过期的结果不再返回成功。
+ * 已提交的设备工作仍会运行至完成。
  */
 struct INFERRT_ENGINE_API RequestOptions
 {

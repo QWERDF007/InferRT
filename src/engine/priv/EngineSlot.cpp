@@ -1,5 +1,6 @@
 #include "EngineSlot.hpp"
 
+#include <CudaDeviceScope.hpp>
 #include <cuda_runtime_api.h>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/model/Utils.hpp>
@@ -11,6 +12,8 @@
 #include <utility>
 
 namespace irt::engine::priv {
+
+using irt::model::internal::CudaDeviceScope;
 
 void initializeEngineSlot(Slot &slot, const EngineConfig &config,
                           const std::shared_ptr<const PipelinePlan> &pipeline,
@@ -25,7 +28,6 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
     }
 
     const auto runtime_inputs = slot.runtime_plan->inputs();
-    slot.output_infos         = slot.runtime_plan->outputs();
     if (runtime_inputs.empty() || slot.output_infos.empty())
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
@@ -82,9 +84,9 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
                                  "Host execution plan does not support CUDA device result bindings");
         }
     }
+    CudaDeviceScope scope(slot.uses_cuda ? slot.device_id : -1);
     if (slot.uses_cuda)
     {
-        irt::model::setCudaDevice(slot.device_id);
         irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.compute_stream, cudaStreamNonBlocking),
                               "cudaStreamCreate(compute)");
         if (!host_domain)

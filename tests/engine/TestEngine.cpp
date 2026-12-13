@@ -2432,12 +2432,14 @@ TEST(EngineStageWorkersTest, RunsCpuPreprocessIntraBatchConcurrentlyAndHonorsFai
         EngineMetricsFault metrics(8);
         CompletionOrder    completions(metrics);
 
+        std::promise<void> finished;
+        auto batch_finished = finished.get_future();
         EngineStageWorkers workers(
             config, plan, prepare_queue, gpu_queue, postprocess_queue, ticket_pool, completions, metrics, 0, {},
             [] { return false; },
             [&metrics](const FaultStage stage, const int dev, const RequestPtr &req, std::exception_ptr err,
                        const bool fatal) { metrics.recordFault(stage, dev, req, err, fatal); },
-            [] {});
+            [&finished] { finished.set_value(); });
         workers.startPrepare(4);
 
         auto batch = std::make_shared<BatchState>();
@@ -2482,9 +2484,11 @@ TEST(EngineStageWorkersTest, RunsCpuPreprocessIntraBatchConcurrentlyAndHonorsFai
             // Ticket must only be released after all in-flight slices have exited.
             EXPECT_EQ(state->active, 0);
             EXPECT_EQ(ticket_pool.snapshot().input_in_use, 0U);
-            EXPECT_EQ(metrics.inflightBatches(), 0U);
         }
 
+        // Failed request futures become ready before the worker releases the batch quota.
+        ASSERT_EQ(batch_finished.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+        EXPECT_EQ(metrics.inflightBatches(), 0U);
         workers.stopPrepare();
         EXPECT_EQ(workers.snapshot().prepare_worker_count, 0U);
         EXPECT_EQ(workers.snapshot().joinable_prepare_workers, 0U);

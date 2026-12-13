@@ -10,10 +10,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <set>
+#include <optional>
 #include <string>
 #include <unordered_map>
-#include <vector>
 
 namespace irt::engine::priv {
 
@@ -38,22 +37,28 @@ public:
     [[nodiscard]] size_t trackedSourceCount() const;
 
 private:
+    struct PendingCompletion
+    {
+        std::promise<InferenceResult>          promise;
+        std::chrono::steady_clock::time_point deadline;
+        std::optional<InferenceResult>        result;
+        std::exception_ptr                    error;
+    };
+
     struct SourceState
     {
-        uint64_t                              next_submit{0};
-        uint64_t                              next_deliver{0};
-        size_t                                active_count{0};
-        std::map<uint64_t, PendingCompletion> pending_completions;
-        std::set<uint64_t>                    unordered_delivered;
-        std::list<std::string>::iterator      idle_it{};
-        bool                                  in_idle_list{false};
+        uint64_t next_submit{0};
+        // Only undelivered sequences exist. A null entry is still executing.
+        std::map<uint64_t, std::unique_ptr<PendingCompletion>> outstanding;
+        std::list<std::string>::iterator idle_it{};
+        bool in_idle_list{false};
     };
 
     using SourceMap = std::unordered_map<std::string, SourceState>;
 
-    void collectOrderedCompletionsLocked(std::vector<PendingCompletion> &ready, SourceMap::iterator source_it);
+    void finishLocked(const RequestPtr &request, std::optional<InferenceResult> result, std::exception_ptr error);
     void markIdleIfDrainedLocked(SourceMap::iterator source_it);
-    void fulfill(std::vector<PendingCompletion> completions);
+    void fulfill(PendingCompletion &completion);
 
     EngineMetricsFault                      &metrics_;
     const size_t                             max_idle_sources_;

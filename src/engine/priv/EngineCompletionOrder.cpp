@@ -37,9 +37,19 @@ void CompletionOrder::registerRequest(const RequestPtr &request)
         idle_sources_.erase(source.idle_it);
         source.in_idle_list = false;
     }
-    request->source_sequence = source.next_submit++;
-    ++source.active_count;
-    active_requests_.emplace(request->id, request);
+    request->source_sequence = source.next_submit;
+    source.outstanding.try_emplace(source.next_submit);
+    try
+    {
+        active_requests_.emplace(request->id, request);
+    }
+    catch (...)
+    {
+        source.outstanding.erase(source.next_submit);
+        markIdleIfDrainedLocked(sources_.find(request->source_id));
+        throw;
+    }
+    ++source.next_submit;
 }
 
 RequestPtr CompletionOrder::findActive(const uint64_t request_id) const
@@ -51,86 +61,31 @@ RequestPtr CompletionOrder::findActive(const uint64_t request_id) const
 
 bool CompletionOrder::cancel(const uint64_t request_id)
 {
-    std::vector<PendingCompletion> ready;
-    {
-        std::lock_guard lock(mutex_);
-        const auto      found = active_requests_.find(request_id);
-        if (found == active_requests_.end())
-        {
-            return false;
-        }
+    std::lock_guard lock(mutex_);
+    const auto found = active_requests_.find(request_id);
+    if (found == active_requests_.end())
+        return false;
 
-        const RequestPtr request = found->second;
-        if (!request || request->finished.load() || request->cancelled.exchange(true))
-        {
-            return false;
-        }
-
-        request->finished.store(true);
-        active_requests_.erase(found);
-        metrics_.recordRequestTerminal(FailureKind::Cancelled);
-        auto [source_it, _] = sources_.try_emplace(request->source_id);
-        auto &source        = source_it->second;
-        if (source.active_count > 0)
-        {
-            --source.active_count;
-        }
-        PendingCompletion completion{request, false, {}, cancelledError()};
-        if (request->preserve_source_order)
-        {
-            source.pending_completions.emplace(request->source_sequence, std::move(completion));
-        }
-        else
-        {
-            ready.push_back(std::move(completion));
-            source.unordered_delivered.insert(request->source_sequence);
-        }
-        collectOrderedCompletionsLocked(ready, source_it);
-        fulfill(std::move(ready));
-        markIdleIfDrainedLocked(source_it);
-    }
+    const RequestPtr request = found->second;
+    request->cancelled.store(true);
+    metrics_.recordRequestTerminal(FailureKind::Cancelled);
+    finishLocked(request, std::nullopt, cancelledError());
     return true;
 }
 
 void CompletionOrder::completeSuccess(const RequestPtr &request, InferenceResult result)
 {
     if (!request)
-    {
         return;
-    }
+    std::lock_guard lock(mutex_);
+    const auto found = active_requests_.find(request->id);
+    if (found == active_requests_.end() || found->second != request)
+        return;
 
-    std::vector<PendingCompletion> ready;
-    {
-        std::lock_guard lock(mutex_);
-        if (request->finished.exchange(true))
-        {
-            return;
-        }
-        result.request_id      = request->id;
-        result.source_id       = request->source_id;
-        result.source_sequence = request->source_sequence;
-        active_requests_.erase(request->id);
-        metrics_.recordRequestSuccess();
-        auto [source_it, _] = sources_.try_emplace(request->source_id);
-        auto &source        = source_it->second;
-        if (source.active_count > 0)
-        {
-            --source.active_count;
-        }
-        PendingCompletion completion{request, true, std::move(result), nullptr};
-        if (request->preserve_source_order)
-        {
-            source.pending_completions.emplace(request->source_sequence, std::move(completion));
-        }
-        else
-        {
-            ready.push_back(std::move(completion));
-            source.unordered_delivered.insert(request->source_sequence);
-        }
-        collectOrderedCompletionsLocked(ready, source_it);
-        fulfill(std::move(ready));
-        markIdleIfDrainedLocked(source_it);
-    }
+    result.request_id      = request->id;
+    result.source_id       = request->source_id;
+    result.source_sequence = request->source_sequence;
+    finishLocked(request, std::move(result), nullptr);
 }
 
 void CompletionOrder::completeFailure(const RequestPtr &request, const std::exception_ptr error,
@@ -161,65 +116,41 @@ void CompletionOrder::completeFailure(const RequestPtr &request, const std::exce
         }
     }
 
-    std::vector<PendingCompletion> ready;
-    {
-        std::lock_guard lock(mutex_);
-        if (request->finished.exchange(true))
-        {
-            return;
-        }
-        active_requests_.erase(request->id);
-        metrics_.recordRequestTerminal(kind);
-        auto [source_it, _] = sources_.try_emplace(request->source_id);
-        auto &source        = source_it->second;
-        if (source.active_count > 0)
-        {
-            --source.active_count;
-        }
-        PendingCompletion completion{request, false, {}, std::move(resolved_error)};
-        if (request->preserve_source_order)
-        {
-            source.pending_completions.emplace(request->source_sequence, std::move(completion));
-        }
-        else
-        {
-            ready.push_back(std::move(completion));
-            source.unordered_delivered.insert(request->source_sequence);
-        }
-        collectOrderedCompletionsLocked(ready, source_it);
-        fulfill(std::move(ready));
-        markIdleIfDrainedLocked(source_it);
-    }
+    std::lock_guard lock(mutex_);
+    const auto found = active_requests_.find(request->id);
+    if (found == active_requests_.end() || found->second != request)
+        return;
+    metrics_.recordRequestTerminal(kind);
+    finishLocked(request, std::nullopt, std::move(resolved_error));
 }
 
-void CompletionOrder::collectOrderedCompletionsLocked(std::vector<PendingCompletion> &ready,
-                                                       const SourceMap::iterator       source_it)
+void CompletionOrder::finishLocked(const RequestPtr &request, std::optional<InferenceResult> result,
+                                   std::exception_ptr error)
 {
-    auto &source = source_it->second;
-    for (;;)
+    auto source = sources_.find(request->source_id);
+    auto &outstanding = source->second.outstanding;
+    auto slot = outstanding.find(request->source_sequence);
+    PendingCompletion completion{std::move(request->promise), request->deadline, std::move(result), std::move(error)};
+    active_requests_.erase(request->id);
+    if (request->preserve_source_order && slot != outstanding.begin())
     {
-        const auto unordered_it = source.unordered_delivered.find(source.next_deliver);
-        if (unordered_it != source.unordered_delivered.end())
-        {
-            source.unordered_delivered.erase(unordered_it);
-            ++source.next_deliver;
-            continue;
-        }
-        const auto pending_it = source.pending_completions.find(source.next_deliver);
-        if (pending_it == source.pending_completions.end())
-        {
-            break;
-        }
-        ready.push_back(std::move(pending_it->second));
-        source.pending_completions.erase(pending_it);
-        ++source.next_deliver;
+        slot->second = std::make_unique<PendingCompletion>(std::move(completion));
+        return;
     }
+    outstanding.erase(slot);
+    fulfill(completion);
+    while (!outstanding.empty() && outstanding.begin()->second)
+    {
+        fulfill(*outstanding.begin()->second);
+        outstanding.erase(outstanding.begin());
+    }
+    markIdleIfDrainedLocked(source);
 }
 
 void CompletionOrder::markIdleIfDrainedLocked(const SourceMap::iterator source_it)
 {
     auto &source = source_it->second;
-    if (source.active_count != 0 || !source.pending_completions.empty() || !source.unordered_delivered.empty())
+    if (!source.outstanding.empty())
     {
         return;
     }
@@ -242,75 +173,42 @@ void CompletionOrder::markIdleIfDrainedLocked(const SourceMap::iterator source_i
     }
 }
 
-void CompletionOrder::fulfill(std::vector<PendingCompletion> completions)
+void CompletionOrder::fulfill(PendingCompletion &completion)
 {
-    for (auto &completion : completions)
+    try
     {
-        if (!completion.request)
+        if (completion.error)
+            completion.promise.set_exception(completion.error);
+        else if (completion.deadline <= std::chrono::steady_clock::now())
         {
-            continue;
+            metrics_.recordRequestTerminal(FailureKind::TimedOut);
+            completion.promise.set_exception(timeoutError());
         }
-        bool expected = false;
-        if (!completion.request->fulfilled.compare_exchange_strong(expected, true))
+        else
         {
-            continue;
+            metrics_.recordRequestSuccess();
+            completion.promise.set_value(std::move(*completion.result));
         }
-        try
-        {
-            if (completion.success)
-            {
-                completion.request->promise.set_value(std::move(completion.result));
-            }
-            else
-            {
-                completion.request->promise.set_exception(completion.error);
-            }
-        }
-        catch (...)
-        {
-            metrics_.recordFault(FaultStage::CpuPostprocess, 0, completion.request, std::current_exception());
-        }
+    }
+    catch (...)
+    {
+        metrics_.recordFault(FaultStage::CpuPostprocess, 0, nullptr, std::current_exception());
     }
 }
 
 void CompletionOrder::shutdown()
 {
-    std::vector<PendingCompletion> remaining;
+    std::lock_guard lock(mutex_);
+    const auto stopped = std::make_exception_ptr(
+        irt::Exception(irt::Status::INVALID_OPERATION, "Inference engine stopped"));
+    while (!active_requests_.empty())
     {
-        std::lock_guard lock(mutex_);
-        std::map<std::string, std::map<uint64_t, PendingCompletion>> remaining_by_source;
-        for (auto &[id, request] : active_requests_)
-        {
-            if (request && !request->finished.exchange(true))
-            {
-                metrics_.recordRequestTerminal(FailureKind::Failed);
-                remaining_by_source[request->source_id].emplace(
-                    request->source_sequence,
-                    PendingCompletion{request, false, {},
-                                       std::make_exception_ptr(
-                                           irt::Exception(irt::Status::INVALID_OPERATION, "Inference engine stopped"))});
-            }
-        }
-        active_requests_.clear();
-        for (auto &[source_id, source] : sources_)
-        {
-            for (auto &[sequence, completion] : source.pending_completions)
-            {
-                remaining_by_source[source_id].emplace(sequence, std::move(completion));
-            }
-        }
-        sources_.clear();
-        idle_sources_.clear();
-
-        for (auto &[source_id, completions] : remaining_by_source)
-        {
-            for (auto &[sequence, completion] : completions)
-            {
-                remaining.push_back(std::move(completion));
-            }
-        }
-        fulfill(std::move(remaining));
+        const RequestPtr request = active_requests_.begin()->second;
+        metrics_.recordRequestTerminal(FailureKind::Failed);
+        finishLocked(request, std::nullopt, stopped);
     }
+    sources_.clear();
+    idle_sources_.clear();
 }
 
 size_t CompletionOrder::activeCount() const

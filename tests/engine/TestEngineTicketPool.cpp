@@ -58,6 +58,28 @@ TEST(EngineTicketPoolTest, AbortUnblocksWaitersAndTracksBorrowedTickets)
     EXPECT_TRUE(pool.snapshot().aborting);
 }
 
+TEST(EngineTicketPoolTest, AbortWakesBothExhaustedQueuesAndRefusesReturnedTickets)
+{
+    auto plan = makeDeviceOnlyPlan();
+    for (int attempt = 0; attempt < 100; ++attempt)
+    {
+        irt::engine::priv::TicketPool pool(makePoolConfig(), plan, {48U}, false);
+        auto *input = pool.acquireInput();
+        auto *output = pool.acquireOutput();
+        ASSERT_NE(input, nullptr);
+        ASSERT_NE(output, nullptr);
+        std::thread input_waiter([&] { EXPECT_EQ(pool.acquireInput(), nullptr); });
+        std::thread output_waiter([&] { EXPECT_EQ(pool.acquireOutput(), nullptr); });
+        pool.abort();
+        input_waiter.join();
+        output_waiter.join();
+        pool.releaseInput(input);
+        pool.releaseOutput(output);
+        EXPECT_EQ(pool.acquireInput(), nullptr);
+        EXPECT_EQ(pool.acquireOutput(), nullptr);
+    }
+}
+
 TEST(EngineTicketPoolTest, SkipsPinnedAllocationForZeroHostCapacityModelOutputs)
 {
     auto config                   = makePoolConfig();

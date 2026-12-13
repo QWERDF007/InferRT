@@ -1,2 +1,3 @@
 add_subdirectory(engine_basic)
+add_subdirectory(detection_stream)
 add_subdirectory(engine_rfdetr)

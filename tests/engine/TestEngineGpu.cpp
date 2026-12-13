@@ -6,6 +6,8 @@
 #include <inferrt/engine/InferenceEngine.hpp>
 #include <inferrt/model/Utils.hpp>
 #include <inferrt/model/Buffers.hpp>
+#include <inferrt/model/BackendRuntime.hpp>
+#include <inferrt/model/IModelConfig.hpp>
 
 #include <chrono>
 #include <filesystem>
@@ -850,6 +852,37 @@ TEST(InferenceEngineGpuTest, UnknownExplicitModelOutputFailsStartCleanly)
     EXPECT_EQ(metrics.joinable_thread_count, 0U);
 }
 
+TEST(InferenceEngineGpuTest, SessionRunsAfterBackendDestruction)
+{
+    if (!hasCudaGpu())
+        GTEST_SKIP() << "CUDA GPU is unavailable";
+
+    using namespace irt::model;
+    const auto file = buildIdentityEngine(false);
+    IModelConfig config;
+    config.setInputTensorNames({"image"});
+    config.setOutputTensorNames({"output"});
+    config.setInputShapes({irt::Shape{1, 3, 2, 2}});
+    auto runtime = CreateBackendRuntime(ModelRuntime::Backend::TensorRT);
+    runtime->load(file.string(), config, "detached");
+    auto session = runtime->createSession();
+    runtime.reset();
+
+    session->setTensorShape("image", irt::Shape{1, 3, 2, 2});
+    std::vector<float> pixels(12, 0.375f);
+    std::vector<float> actual(12);
+    const size_t bytes = pixels.size() * sizeof(float);
+    DeviceBuffer input(12), output(12);
+    ASSERT_EQ(cudaMemcpy(input.data(), pixels.data(), bytes, cudaMemcpyHostToDevice), cudaSuccess);
+    const irt::BufferView bindings[] = {
+        irt::BufferView::fromBytes(input.data(), bytes, irt::MemoryKind::DEVICE, "image"),
+        irt::BufferView::fromBytes(output.data(), bytes, irt::MemoryKind::DEVICE, "output")};
+    session->execute(bindings, {reinterpret_cast<std::uintptr_t>(cudaStreamPerThread)});
+    session.reset();
+    ASSERT_EQ(cudaMemcpy(actual.data(), output.data(), bytes, cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(actual, pixels);
+}
+
 TEST(InferenceEngineGpuTest, DeviceArenaReusesPreModelAndNoD2HModelOutputBlocks)
 {
     if (!hasCudaGpu())
@@ -908,7 +941,10 @@ TEST(InferenceEngineGpuTest, DeviceArenaReusesPreModelAndNoD2HModelOutputBlocks)
     auto engine_all      = InferenceEngine::create(make_cfg(), build_plan(ModelOutputMode::All));
     auto engine_explicit = InferenceEngine::create(make_cfg(), build_plan(ModelOutputMode::ExplicitOnly));
     engine_all->start();
-    engine_explicit->start();
+    testing::internal::CaptureStderr();
+    EXPECT_NO_THROW(engine_explicit->start());
+    const auto diagnostics = testing::internal::GetCapturedStderr();
+    EXPECT_EQ(diagnostics.find("logger passed into"), std::string::npos) << diagnostics;
 
     // In ExplicitOnly, model.output's last_use ends at stage1_out (no D2H), allowing stage2_out to reuse
     // model.output's freed block, so total DeviceArena is strictly smaller than in All mode.
@@ -923,6 +959,9 @@ TEST(InferenceEngineGpuTest, DeviceArenaReusesPreModelAndNoD2HModelOutputBlocks)
     EXPECT_NEAR(res.outputs.at("final_out").front(), 200.0F / 255.0F, 1e-5F);
 
     engine_all->shutdown();
+    engine_all.reset();
+    const auto next = engine_explicit->submit(cv::Mat(2, 2, CV_8UC3, cv::Scalar(0, 0, 100))).get();
+    EXPECT_NEAR(next.outputs.at("final_out").front(), 100.0F / 255.0F, 1e-5F);
     engine_explicit->shutdown();
 }
 

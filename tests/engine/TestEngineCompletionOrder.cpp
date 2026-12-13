@@ -17,6 +17,59 @@ irt::engine::priv::RequestPtr makeRequest(const char *source, const uint64_t id)
     return request;
 }
 
+TEST(EngineCompletionOrderTest, BlockedSourceRetainsOnlyUndeliveredPromises)
+{
+    using namespace irt::engine::priv;
+    EngineMetricsFault metrics(4);
+    CompletionOrder completions(metrics);
+    auto first = makeRequest("camera", 1);
+    completions.registerRequest(first);
+    for (uint64_t id = 2; id < 4098; ++id)
+    {
+        auto dropped = makeRequest("camera", id);
+        dropped->preserve_source_order = false;
+        auto future = dropped->promise.get_future();
+        completions.registerRequest(dropped);
+        completions.completeFailure(dropped, nullptr, FailureKind::Dropped);
+        ASSERT_EQ(future.wait_for(std::chrono::seconds(0)), std::future_status::ready);
+    }
+    auto ordered = makeRequest("camera", 4098);
+    auto result = ordered->promise.get_future();
+    std::weak_ptr<Request> retained = ordered;
+    completions.registerRequest(ordered);
+    completions.completeFailure(ordered, nullptr, FailureKind::Dropped);
+    ordered.reset();
+    EXPECT_TRUE(retained.expired());
+    EXPECT_EQ(result.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
+    auto tail = makeRequest("camera", 4099);
+    auto last = tail->promise.get_future();
+    completions.registerRequest(tail);
+    completions.completeSuccess(tail, {});
+    completions.completeSuccess(first, {});
+    EXPECT_THROW(result.get(), irt::Exception);
+    EXPECT_EQ(last.get().source_sequence, 4098U);
+    EXPECT_EQ(metrics.snapshot().dropped_requests, 4097U);
+}
+
+TEST(EngineCompletionOrderTest, OrderedSuccessExpiresBeforeDelivery)
+{
+    using namespace std::chrono_literals;
+    irt::engine::priv::EngineMetricsFault metrics(4);
+    irt::engine::priv::CompletionOrder completions(metrics);
+    auto first = makeRequest("camera", 1);
+    auto second = makeRequest("camera", 2);
+    auto result = second->promise.get_future();
+    completions.registerRequest(first);
+    completions.registerRequest(second);
+    second->deadline = std::chrono::steady_clock::now() + 20ms;
+    completions.completeSuccess(second, {});
+    EXPECT_EQ(result.wait_until(second->deadline), std::future_status::timeout);
+    completions.completeSuccess(first, {});
+    EXPECT_THROW(result.get(), irt::Exception);
+    EXPECT_EQ(metrics.snapshot().completed_requests, 1U);
+    EXPECT_EQ(metrics.snapshot().timed_out_requests, 1U);
+}
+
 TEST(EngineCompletionOrderTest, DeliversSameSourceRequestsInSubmissionOrder)
 {
     irt::engine::priv::EngineMetricsFault metrics(4);

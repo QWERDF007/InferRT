@@ -624,7 +624,8 @@ public:
         const size_t total_elements = shape_.elementCount();
         const size_t total_bytes    = total_elements * sizeof(float);
         const auto  *src            = static_cast<const float *>(buffers[0].data);
-        auto        *dst            = static_cast<float *>(buffers[1].data);
+        const bool reversed = two_outputs_ && buffers[1].tensor_name == "aux_drop";
+        auto *dst = static_cast<float *>(buffers[reversed ? 2 : 1].data);
         if (probe_ && fixed_batch_ > 1)
         {
             const size_t per_req = total_elements / static_cast<size_t>(fixed_batch_);
@@ -640,7 +641,7 @@ public:
         std::memcpy(dst, src, total_bytes);
         if (two_outputs_)
         {
-            auto *aux = static_cast<float *>(buffers[2].data);
+            auto *aux = static_cast<float *>(buffers[reversed ? 1 : 2].data);
             for (size_t i = 0; i < total_elements; ++i)
             {
                 aux[i] = src[i] * 2.0F;
@@ -690,6 +691,8 @@ public:
                  irt::TensorIOMode::Output});
         }
     }
+
+    std::vector<irt::TensorInfo> &declaredOutputs() { return output_infos_; }
 
     std::unique_ptr<irt::ITensorRuntimeSession> createSession() const override
     {
@@ -946,6 +949,55 @@ TEST(InjectedHostPlanTest, PadsStaticBatchOnHostDomainAndMaterializesOnlyValidRe
     engine->shutdown();
     EXPECT_EQ(engine->metrics().thread_count, 0U);
     EXPECT_EQ(engine->metrics().joinable_thread_count, 0U);
+}
+
+TEST(InjectedHostPlanTest, OutputOrderIsLocalToEachDevice)
+{
+    auto config = makeHostEngineConfig();
+    config.device_ids = {0, 1};
+    config.execution_slots = 2;
+    config.opt_batch_size = config.max_batch_size = 1;
+    auto probe = std::make_shared<HostPlanProbe>();
+    probe->target_parallel = 2;
+    auto first = std::make_shared<FakeHostRuntimePlan>(0, true, probe);
+    auto second = std::make_shared<FakeHostRuntimePlan>(0, true, probe);
+    auto &ports = second->declaredOutputs();
+    std::swap(ports[0], ports[1]);
+    std::unordered_map<int, std::shared_ptr<irt::IExecutionPlan>> plans{{0, first}, {1, second}};
+    auto engine = irt::engine::InferenceEngine::create(config, makeHostPipeline(), std::move(plans));
+    engine->start();
+    auto a = engine->submit(cv::Mat(2, 2, CV_8UC3, cv::Scalar::all(51)));
+    auto b = engine->submit(cv::Mat(2, 2, CV_8UC3, cv::Scalar::all(102)));
+    const auto left = a.get();
+    const auto right = b.get();
+    engine->shutdown();
+    EXPECT_EQ(probe->max_active, 2);
+    EXPECT_NEAR(left.outputs.at("output").front(), 0.2F, 1e-5F);
+    EXPECT_NEAR(left.outputs.at("aux_drop").front(), 0.4F, 1e-5F);
+    EXPECT_NEAR(right.outputs.at("output").front(), 0.4F, 1e-5F);
+    EXPECT_NEAR(right.outputs.at("aux_drop").front(), 0.8F, 1e-5F);
+}
+
+TEST(InjectedHostPlanTest, RejectsDivergentOutputContractsBeforeDispatch)
+{
+    auto config = makeHostEngineConfig();
+    config.device_ids = {0, 1};
+    config.execution_slots = 2;
+    const auto verify = [&](auto change) {
+        auto first = std::make_shared<FakeHostRuntimePlan>(0, true);
+        auto second = std::make_shared<FakeHostRuntimePlan>(0, true);
+        change(second->declaredOutputs());
+        std::unordered_map<int, std::shared_ptr<irt::IExecutionPlan>> plans{{0, first}, {1, second}};
+        auto engine = irt::engine::InferenceEngine::create(config, makeHostPipeline(), std::move(plans));
+        EXPECT_THROW(engine->start(), irt::Exception);
+        engine->shutdown();
+        EXPECT_EQ(engine->metrics().thread_count, 0U);
+    };
+    verify([](auto &ports) { ports.back().desc.shape[3] = 32; });
+    verify([](auto &ports) { ports.back().desc.data_type = irt::TensorDataType::F16; });
+    verify([](auto &ports) { ports.back().desc.layout = irt::TensorLayout::NCHW; });
+    verify([](auto &ports) { ports.back().name = ports.front().name; });
+    verify([](auto &ports) { ports.pop_back(); });
 }
 
 TEST(InjectedHostPlanTest, SupportsMultiDevicePlanMapAndRejectsInvalidInjectionContracts)
