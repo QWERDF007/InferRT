@@ -90,3 +90,582 @@ def test_benchmark_suite_rejects_unknown_method(tmp_path: Path) -> None:
         text=True,
     )
     assert proc.returncode != 0
+
+
+def _import_benchmark_suites():
+    tools_dir = str(Path(__file__).resolve().parents[2] / "tools")
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    import benchmark_suites
+
+    return benchmark_suites
+
+
+def test_runtime_order_independent_and_detects_parity_drift(tmp_path: Path, monkeypatch) -> None:
+    suites = _import_benchmark_suites()
+
+    class FakeDetection:
+        def __init__(self, class_id: int, score: float, box: tuple[float, float, float, float]) -> None:
+            self.class_id = class_id
+            self.label = f"cls{class_id}"
+            self.score = score
+            self.box = box
+
+    class FakeDetector:
+        @staticmethod
+        def load(*args, **kwargs):
+            return FakeDetector()
+
+        def __call__(self, image):
+            return [FakeDetection(5, 0.90, (10.0, 20.0, 30.0, 40.0))]
+
+        def batch(self, images):
+            # Inject explicit score drift (+0.10) into batch output; --methods batch,direct must still detect it.
+            return [[FakeDetection(5, 0.80, (10.0, 20.0, 30.0, 40.0))] for _ in images]
+
+        def explain(self):
+            return "FakeDetector explain"
+
+    fake_sdk = type("FakeSdk", (), {"__file__": __file__, "Detector": FakeDetector})
+    monkeypatch.setitem(sys.modules, "inferrt", fake_sdk)
+
+    out_dir = tmp_path / "runtime_drift"
+    rc = suites.run_group(
+        "runtime",
+        [
+            "--task", "detector",
+            "--model", "yolov8n",
+            "--weights", str(tmp_path / "dummy.engine"),
+            "--methods", "batch,direct",
+            "--batch-size", "2",
+            "--warmup", "1",
+            "--repeats", "1",
+            "--output", str(out_dir),
+        ],
+    )
+    assert rc == 0
+    payload = json.loads((out_dir / "runtime.json").read_text(encoding="utf-8"))
+    batch_entry = payload["methods"]["batch"]
+    assert batch_entry["parity_ok"] is False
+    assert batch_entry["parity_status"] == "failed"
+    assert batch_entry["compute_precision"] == "unverified"
+
+
+def test_runtime_handles_empty_detections_without_crash(tmp_path: Path, monkeypatch) -> None:
+    suites = _import_benchmark_suites()
+
+    class EmptyDetector:
+        @staticmethod
+        def load(*args, **kwargs):
+            return EmptyDetector()
+
+        def __call__(self, image):
+            return []
+
+        def batch(self, images):
+            return [[] for _ in images]
+
+    fake_sdk = type("FakeSdk", (), {"__file__": __file__, "Detector": EmptyDetector})
+    monkeypatch.setitem(sys.modules, "inferrt", fake_sdk)
+
+    out_dir = tmp_path / "runtime_empty"
+    rc = suites.run_group(
+        "runtime",
+        [
+            "--task", "detector",
+            "--model", "yolov8n",
+            "--weights", str(tmp_path / "dummy.engine"),
+            "--methods", "batch,direct",
+            "--batch-size", "2",
+            "--warmup", "1",
+            "--repeats", "1",
+            "--output", str(out_dir),
+        ],
+    )
+    assert rc == 0
+    payload = json.loads((out_dir / "runtime.json").read_text(encoding="utf-8"))
+    for name in ("batch", "direct"):
+        assert payload["methods"][name]["parity_ok"] is True
+        assert payload["methods"][name]["parity_status"] == "passed"
+        assert payload["methods"][name]["max_abs_diff"] == 0.0
+
+
+def test_runtime_engine_cpp_marks_parity_not_verified(tmp_path: Path, monkeypatch) -> None:
+    suites = _import_benchmark_suites()
+
+    fake_build = tmp_path / "build"
+    fake_bin = fake_build / "bin"
+    fake_bin.mkdir(parents=True)
+    exe_name = "inferrt_benchmark_engine.exe" if sys.platform == "win32" else "inferrt_benchmark_engine"
+    (fake_bin / exe_name).write_bytes(b"")
+
+    fake_sdk = type("FakeSdk", (), {"__file__": __file__})
+    monkeypatch.setitem(sys.modules, "inferrt", fake_sdk)
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=(
+                "Direct                 average_latency=1.500 ms, p50=1.450 ms, p95=1.600 ms, p99=1.700 ms, throughput=666.67 images/s\n"
+                "Engine cpu async       p50=1.200 ms, p95=1.350 ms, p99=1.400 ms, wall_throughput=833.33 images/s\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(suites.subprocess, "run", fake_run)
+
+    out_dir = tmp_path / "runtime_cpp"
+    rc = suites.run_group(
+        "runtime",
+        [
+            "--inferrt-build-dir", str(fake_build),
+            "--task", "detector",
+            "--model", "yolov8n",
+            "--weights", str(tmp_path / "dummy.engine"),
+            "--methods", "engine-cpp",
+            "--warmup", "1",
+            "--repeats", "2",
+            "--output", str(out_dir),
+        ],
+    )
+    assert rc == 0
+    payload = json.loads((out_dir / "runtime.json").read_text(encoding="utf-8"))
+    entry = payload["methods"]["engine-cpp"]
+    assert entry["parity_ok"] is None
+    assert entry["parity_status"] == "not_verified"
+    assert entry["parity_reason"] == "cpp_engine_cli does not export comparable outputs"
+    assert entry["p50_ms"] == pytest.approx(1.2)
+    assert entry["p95_ms"] == pytest.approx(1.35)
+    assert entry["p99_ms"] == pytest.approx(1.4)
+    assert entry["mean_ms"] is None
+    assert entry["throughput_img_s"] == pytest.approx(833.33)
+    assert entry["compute_precision"] == "unverified"
+    assert entry["peak_rss_mb"] is None
+    assert entry["peak_vram_mb"] is None
+    assert entry["vram_scope"] == "unavailable_subprocess"
+
+
+def test_image_integral_zero_warmup_succeeds(tmp_path: Path, pytestconfig) -> None:
+    build_dir = _resolve_build_dir(pytestconfig)
+    if not (build_dir / "bin").is_dir():
+        pytest.skip(f"Built InferRT modules not found in {build_dir / 'bin'}")
+
+    out_dir = tmp_path / "image_zero_warmup"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(_tool_path()),
+            "image",
+            "--inferrt-build-dir", str(build_dir),
+            "--methods", "inferrt-integral",
+            "--width", "128",
+            "--height", "96",
+            "--warmup", "0",
+            "--repeats", "1",
+            "--output", str(out_dir),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payload = json.loads((out_dir / "image.json").read_text(encoding="utf-8"))
+    assert payload["failures"] == {}
+    entry = payload["methods"]["inferrt-integral"]
+    assert entry["max_abs_error"] == 0.0
+    assert entry["compute_precision"] != "CPU"
+
+
+def test_image_cuda_ops_cpp_splits_benchmarks_and_avoids_fake_error(tmp_path: Path, monkeypatch) -> None:
+    suites = _import_benchmark_suites()
+
+    fake_bin = tmp_path / ("inferrt_benchmark_cuda_ops.exe" if sys.platform == "win32" else "inferrt_benchmark_cuda_ops")
+    fake_bin.write_bytes(b"")
+    monkeypatch.setitem(sys.modules, "inferrt", type("FakeSdk", (), {"__file__": __file__}))
+
+    def fake_check_output(cmd, **kwargs):
+        return json.dumps({
+            "benchmarks": [
+                {"name": "BM_InferRTResize/1024", "real_time": 250000.0, "time_unit": "ns", "steady_allocations": 0},
+                {"name": "BM_NMS/512", "real_time": 0.42, "time_unit": "ms", "steady_allocations": 0},
+            ]
+        })
+
+    monkeypatch.setattr(suites.subprocess, "check_output", fake_check_output)
+    out_dir = tmp_path / "cuda_ops_split"
+    rc = suites.run_group(
+        "image",
+        ["--methods", "cuda-ops-cpp", "--cpp-binary", str(fake_bin), "--output", str(out_dir)],
+    )
+    assert rc == 0
+    payload = json.loads((out_dir / "image.json").read_text(encoding="utf-8"))
+    assert "cuda-ops-cpp" not in payload["methods"]
+    resize = payload["methods"]["cuda-ops-cpp::BM_InferRTResize/1024"]
+    nms = payload["methods"]["cuda-ops-cpp::BM_NMS/512"]
+    assert resize["p50_ms"] == pytest.approx(0.25)
+    assert nms["p50_ms"] == pytest.approx(0.42)
+    assert resize["max_abs_error"] is None
+    assert resize["accuracy_verified"] is False
+    assert resize["compute_precision"] == "unverified"
+    assert resize["peak_rss_mb"] is None
+    assert resize["peak_vram_mb"] is None
+    assert resize["vram_scope"] == "unavailable_subprocess"
+
+
+def test_index_gallery_computes_exact_reference_recall(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+
+    suites = _import_benchmark_suites()
+    encode_calls: list[int] = []
+    search_calls: list[int] = []
+
+    def _embed(img: np.ndarray) -> np.ndarray:
+        vec = img.astype(np.float32).reshape(-1)[:16]
+        norm = float(np.linalg.norm(vec))
+        return vec / (norm if norm > 0 else 1.0)
+
+    class FakeHit:
+        def __init__(self, image_id: int, score: float) -> None:
+            self.image_id = image_id
+            self.score = score
+
+    class FakeEncoder:
+        @staticmethod
+        def load(*args, **kwargs):
+            return FakeEncoder()
+
+        def batch(self, frames):
+            return np.stack([_embed(f) for f in frames], axis=0)
+
+    class FakeFlatIndex:
+        def __init__(self, backend: str = "cpu") -> None:
+            self.backend = backend
+
+    class FakeImageGallery:
+        def __init__(self, encoder, index) -> None:
+            self.encoder = encoder
+            self.index = index
+            self.items: list[tuple[int, np.ndarray]] = []
+
+        def add(self, frames, ids):
+            for frame, image_id in zip(frames, ids, strict=True):
+                self.items.append((int(image_id), _embed(frame)))
+
+        def encode(self, img):
+            encode_calls.append(1)
+            return _embed(img)
+
+        def search(self, query, top_k: int = 5):
+            search_calls.append(1)
+            q = query if isinstance(query, np.ndarray) and query.ndim == 1 else _embed(query)
+            scored = sorted(((float(q @ vec), idx) for idx, vec in self.items), reverse=True)
+            return [FakeHit(idx, score) for score, idx in scored[:top_k]]
+
+    fake_sdk = type(
+        "FakeSdk",
+        (),
+        {"__file__": __file__, "Encoder": FakeEncoder, "FlatIndex": FakeFlatIndex, "ImageGallery": FakeImageGallery},
+    )
+    monkeypatch.setitem(sys.modules, "inferrt", fake_sdk)
+
+    out_dir = tmp_path / "index_gallery"
+    rc = suites.run_group(
+        "index",
+        [
+            "--methods", "gallery-cpu",
+            "--weights", str(tmp_path / "dummy.wts"),
+            "--num-vectors", "20",
+            "--top-k", "3",
+            "--warmup", "1",
+            "--repeats", "2",
+            "--output", str(out_dir),
+        ],
+    )
+    assert rc == 0
+    payload = json.loads((out_dir / "index.json").read_text(encoding="utf-8"))
+    entry = payload["methods"]["gallery-cpu"]
+    assert entry["compute_precision"] == "FP32"
+    assert entry["compute_precision"] not in ("cpu", "gpu")
+    assert entry["device"] == "cpu"
+    assert entry["num_queries_evaluated"] >= 16
+    assert entry["recall_at_k"] == pytest.approx(1.0)
+    assert entry["encode_p50_ms"] >= 0.0
+    assert entry["search_p50_ms"] >= 0.0
+    assert len(search_calls) >= 16 * 2
+    assert len(encode_calls) >= 16
+
+
+def test_features_reports_synthetic_vs_dataset_consistency(tmp_path: Path, monkeypatch) -> None:
+    import cv2
+    import numpy as np
+
+    suites = _import_benchmark_suites()
+
+    class FakeEncoder:
+        feature = "x_norm_clstoken"
+        feature_dim = 4
+
+        @staticmethod
+        def load(*args, **kwargs):
+            return FakeEncoder()
+
+        def __call__(self, img):
+            vec = np.array([float(np.mean(img[:, :, i])) + 1.0 for i in range(3)] + [1.0], dtype=np.float32)
+            return vec / np.linalg.norm(vec)
+
+        def batch(self, frames):
+            return np.stack([self(f) for f in frames], axis=0)
+
+    monkeypatch.setitem(sys.modules, "inferrt", type("FakeSdk", (), {"__file__": __file__, "Encoder": FakeEncoder}))
+
+    out_synth = tmp_path / "features_synth"
+    assert suites.run_group(
+        "features",
+        ["--models", f"dinov3_vits16={tmp_path / 'w.wts'}", "--warmup", "1", "--repeats", "2", "--output", str(out_synth)],
+    ) == 0
+    synth_payload = json.loads((out_synth / "features.json").read_text(encoding="utf-8"))
+    synth_entry = synth_payload["methods"]["dinov3_vits16"]
+    assert synth_entry["data_kind"] == "synthetic_throughput_only"
+    assert synth_entry["retrieval_quality_verified"] is False
+    assert synth_entry["compute_precision"] == "unverified"
+
+    dataset_dir = tmp_path / "dataset"
+    dataset_dir.mkdir()
+    for idx in range(3):
+        img = np.full((32, 32, 3), 20 + idx * 40, dtype=np.uint8)
+        assert cv2.imwrite(str(dataset_dir / f"img_{idx}.png"), img)
+
+    out_real = tmp_path / "features_real"
+    assert suites.run_group(
+        "features",
+        [
+            "--models", f"dinov3_vits16={tmp_path / 'w.wts'}",
+            "--dataset", str(dataset_dir),
+            "--warmup", "1",
+            "--repeats", "3",
+            "--output", str(out_real),
+        ],
+    ) == 0
+    real_payload = json.loads((out_real / "features.json").read_text(encoding="utf-8"))
+    real_entry = real_payload["methods"]["dinov3_vits16"]
+    assert real_entry["data_kind"] == "dataset"
+    assert real_entry["retrieval_quality_verified"] is True
+    assert real_entry["consistency_max_abs_diff"] == pytest.approx(0.0)
+    assert real_entry["compute_precision"] == "unverified"
+
+
+def test_runtime_checks_all_batch_and_stream_samples_for_classifier(tmp_path: Path, monkeypatch) -> None:
+    suites = _import_benchmark_suites()
+
+    class FakeClass:
+        def __init__(self, class_id: int, logit: float, score: float) -> None:
+            self.class_id = class_id
+            self.label = f"c{class_id}"
+            self.logit = logit
+            self.score = score
+
+    class FakeRequest:
+        def __init__(self, value) -> None:
+            self._value = value
+
+        def result(self):
+            return self._value
+
+    class FakeStream:
+        def __init__(self) -> None:
+            self._submitted = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def submit(self, frame):
+            idx = self._submitted
+            self._submitted += 1
+            # Corrupt only the second item (index 1) in measured stream output!
+            if idx % 2 == 1 and idx >= 2:
+                return FakeRequest([FakeClass(0, 2.0, 0.9), FakeClass(1, 0.0, 0.1)])
+            return FakeRequest([FakeClass(0, 3.0, 0.95), FakeClass(1, 0.0, 0.05)])
+
+    class FakeClassifier:
+        @staticmethod
+        def load(*args, **kwargs):
+            return FakeClassifier()
+
+        def __call__(self, frame):
+            return [FakeClass(0, 3.0, 0.95), FakeClass(1, 0.0, 0.05)]
+
+        def batch(self, frames):
+            # Corrupt item [1], leaving item [0] clean!
+            return [
+                [FakeClass(0, 3.0, 0.95), FakeClass(1, 0.0, 0.05)],
+                [FakeClass(0, 1.0, 0.70), FakeClass(1, 0.0, 0.30)],
+            ]
+
+        def stream(self, **kwargs):
+            return FakeStream()
+
+    monkeypatch.setitem(sys.modules, "inferrt", type("FakeSdk", (), {"__file__": __file__, "Classifier": FakeClassifier}))
+
+    out_dir = tmp_path / "runtime_cls_all_samples"
+    rc = suites.run_group(
+        "runtime",
+        [
+            "--task", "classifier",
+            "--model", "resnet18",
+            "--weights", str(tmp_path / "cls.engine"),
+            "--methods", "batch,stream,direct",
+            "--batch-size", "2",
+            "--warmup", "1",
+            "--repeats", "1",
+            "--output", str(out_dir),
+        ],
+    )
+    assert rc == 0
+    payload = json.loads((out_dir / "runtime.json").read_text(encoding="utf-8"))
+    assert payload["methods"]["direct"]["parity_ok"] is True
+    assert payload["methods"]["batch"]["parity_ok"] is False
+    assert payload["methods"]["batch"]["parity_status"] == "failed"
+    assert payload["methods"]["stream"]["parity_ok"] is False
+    assert payload["methods"]["stream"]["parity_status"] == "failed"
+
+
+def test_runtime_and_features_read_execution_summary(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+
+    suites = _import_benchmark_suites()
+
+    class FakeEncoder:
+        feature = "x_norm_clstoken"
+        feature_dim = 4
+        execution_summary = {
+            "model_name": "dinov3_vits16",
+            "runtime": "tensorrt:0",
+            "device": "cuda:0",
+            "requested_precision": "FP32",
+            "verified_precision": "FP32",
+            "preprocess_backend": "cpu",
+            "input_memory": "device",
+            "input_width": 32,
+            "input_height": 32,
+            "max_batch": 2,
+            "cache_identity": "abc123",
+            "workspace_bytes": 65536,
+        }
+
+        @staticmethod
+        def load(*args, **kwargs):
+            return FakeEncoder()
+
+        def explain(self) -> str:
+            return "model=dinov3_vits16 precision=FP32/FP32 workspace=65536"
+
+        def __call__(self, frame):
+            return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+    monkeypatch.setitem(sys.modules, "inferrt", type("FakeSdk", (), {"__file__": __file__, "Encoder": FakeEncoder}))
+
+    out_rt = tmp_path / "rt_summary"
+    assert suites.run_group(
+        "runtime",
+        [
+            "--task", "encoder",
+            "--model", "dinov3_vits16",
+            "--weights", str(tmp_path / "w.wts"),
+            "--methods", "direct",
+            "--warmup", "1",
+            "--repeats", "1",
+            "--image-size", "32",
+            "--output", str(out_rt),
+        ],
+    ) == 0
+    rt_entry = json.loads((out_rt / "runtime.json").read_text(encoding="utf-8"))["methods"]["direct"]
+    assert rt_entry["device"] == "cuda:0"
+    assert rt_entry["requested_precision"] == "FP32"
+    assert rt_entry["compute_precision"] == "FP32"
+    assert rt_entry["workspace_bytes"] == 65536
+
+    out_feat = tmp_path / "feat_summary"
+    assert suites.run_group(
+        "features",
+        [
+            "--models", f"dinov3_vits16={tmp_path / 'w.wts'}",
+            "--warmup", "1",
+            "--repeats", "1",
+            "--image-size", "32",
+            "--output", str(out_feat),
+        ],
+    ) == 0
+    feat_entry = json.loads((out_feat / "features.json").read_text(encoding="utf-8"))["methods"]["dinov3_vits16"]
+    assert feat_entry["device"] == "cuda:0"
+    assert feat_entry["requested_precision"] == "FP32"
+    assert feat_entry["compute_precision"] == "FP32"
+    assert feat_entry["workspace_bytes"] == 65536
+    assert "workspace=65536" in feat_entry["plan"]
+
+
+def test_runtime_preserves_uncomparable_none_and_opencv_unverified_error(tmp_path: Path, monkeypatch) -> None:
+    suites = _import_benchmark_suites()
+
+    class FakeDetection:
+        def __init__(self, class_id: int, score: float, box: tuple[float, float, float, float]) -> None:
+            self.class_id = class_id
+            self.label = f"cls{class_id}"
+            self.score = score
+            self.box = box
+
+    class MixedDetector:
+        @staticmethod
+        def load(*args, **kwargs):
+            return MixedDetector()
+
+        def __call__(self, image):
+            return [FakeDetection(1, 0.90, (10.0, 20.0, 30.0, 40.0))]
+
+        def batch(self, images):
+            # Item [0] triggers count mismatch (diff=None); item [1] matches ref (diff=0.0) and must not overwrite None.
+            return [[], [FakeDetection(1, 0.90, (10.0, 20.0, 30.0, 40.0))]]
+
+    monkeypatch.setitem(sys.modules, "inferrt", type("FakeSdk", (), {"__file__": __file__, "Detector": MixedDetector}))
+
+    out_runtime = tmp_path / "runtime_uncomparable"
+    rc = suites.run_group(
+        "runtime",
+        [
+            "--task", "detector",
+            "--model", "yolov8n",
+            "--weights", str(tmp_path / "dummy.engine"),
+            "--methods", "batch",
+            "--batch-size", "2",
+            "--warmup", "1",
+            "--repeats", "1",
+            "--output", str(out_runtime),
+        ],
+    )
+    assert rc == 0
+    runtime_payload = json.loads((out_runtime / "runtime.json").read_text(encoding="utf-8"))
+    batch_entry = runtime_payload["methods"]["batch"]
+    assert batch_entry["parity_ok"] is False
+    assert batch_entry["parity_status"] == "failed"
+    assert batch_entry["max_abs_diff"] is None
+    assert "count mismatch" in (batch_entry["parity_reason"] or "")
+
+    out_image = tmp_path / "image_opencv_unverified"
+    rc_img = suites.run_group(
+        "image",
+        [
+            "--methods", "opencv-resize",
+            "--width", "64",
+            "--height", "48",
+            "--warmup", "0",
+            "--repeats", "1",
+            "--output", str(out_image),
+        ],
+    )
+    assert rc_img == 0
+    image_payload = json.loads((out_image / "image.json").read_text(encoding="utf-8"))
+    resize_entry = image_payload["methods"]["opencv-resize"]
+    assert resize_entry["accuracy_verified"] is False
+    assert resize_entry["max_abs_error"] is None

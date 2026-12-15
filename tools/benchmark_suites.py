@@ -12,11 +12,14 @@ import ctypes
 import json
 import os
 import platform
+import re
 import subprocess
 import sys
+import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -53,10 +56,12 @@ def gpu_inventory() -> list[str] | None:
 
 def peak_rss_mb() -> float | None:
     if sys.platform == "win32":
+        from ctypes import wintypes
+
         class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
             _fields_ = [
-                ("cb", ctypes.c_uint32),
-                ("PageFaultCount", ctypes.c_uint32),
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
                 ("PeakWorkingSetSize", ctypes.c_size_t),
                 ("WorkingSetSize", ctypes.c_size_t),
                 ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
@@ -69,8 +74,12 @@ def peak_rss_mb() -> float | None:
 
         counters = _PROCESS_MEMORY_COUNTERS()
         counters.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
-        handle = ctypes.windll.kernel32.GetCurrentProcess()
-        if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+        get_proc = ctypes.windll.kernel32.GetCurrentProcess
+        get_proc.restype = wintypes.HANDLE
+        get_mem = ctypes.windll.psapi.GetProcessMemoryInfo
+        get_mem.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS), wintypes.DWORD]
+        get_mem.restype = wintypes.BOOL
+        if get_mem(get_proc(), ctypes.byref(counters), counters.cb):
             return round(counters.PeakWorkingSetSize / (1024.0 * 1024.0), 3)
         return None
     try:
@@ -81,6 +90,117 @@ def peak_rss_mb() -> float | None:
         return round(rss / divisor, 3)
     except Exception:
         return None
+
+
+def _vram_info(device_id: int = 0) -> tuple[float | None, str]:
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            cuda = getattr(torch_mod, "cuda", None)
+            if cuda is not None and cuda.is_available() and cuda.is_initialized():
+                peak_bytes = float(cuda.max_memory_allocated(device_id))
+                return round(peak_bytes / (1024.0 * 1024.0), 3), "torch_cuda_max_allocated"
+        except Exception:
+            pass
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"],
+            timeout=5,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        pid = os.getpid()
+        for line in out.splitlines():
+            parts = [part.strip() for part in line.split(",")]
+            if len(parts) == 2 and parts[0].isdigit() and int(parts[0]) == pid:
+                try:
+                    return round(float(parts[1]), 3), "nvidia_smi_process"
+                except ValueError:
+                    pass
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None, "unavailable"
+
+
+def peak_vram_mb(device_id: int = 0) -> float | None:
+    return _vram_info(device_id)[0]
+
+
+def _parse_device_id(target: str) -> int | None:
+    lowered = target.strip().lower()
+    if not lowered or lowered == "cpu" or lowered.endswith(":cpu"):
+        return None
+    if ":" in lowered:
+        suffix = lowered.rsplit(":", 1)[1]
+        if suffix.isdigit():
+            return int(suffix)
+    if any(token in lowered for token in ("cuda", "gpu", "tensorrt")):
+        return 0
+    return None
+
+
+def _resource_fields(
+    device: str,
+    requested_precision: str,
+    compute_precision: str,
+    timing_boundary: str,
+    *,
+    steady_allocations: int | None = None,
+    pinned_memory_mb: float | None = None,
+    vram_device_id: int | None = None,
+    subprocess_scope: bool = False,
+    workspace_bytes: int | None = None,
+) -> dict[str, Any]:
+    if subprocess_scope:
+        rss_mb, vram_mb, vram_scope = None, None, "unavailable_subprocess"
+    else:
+        rss_mb = peak_rss_mb()
+        if vram_device_id is None:
+            vram_mb, vram_scope = None, "not_applicable_cpu"
+        else:
+            vram_mb, vram_scope = _vram_info(vram_device_id)
+    return {
+        "device": device,
+        "requested_precision": requested_precision,
+        "compute_precision": compute_precision,
+        "timing_boundary": timing_boundary,
+        "workspace_bytes": workspace_bytes,
+        "peak_rss_mb": rss_mb,
+        "peak_vram_mb": vram_mb,
+        "vram_scope": vram_scope,
+        "pinned_memory_mb": pinned_memory_mb,
+        "steady_allocations": steady_allocations,
+    }
+
+
+def _summary_resource_overrides(
+    task_obj: Any,
+    fallback_device: str,
+    fallback_requested_precision: str,
+) -> tuple[str, str, str, int | None]:
+    summary = getattr(task_obj, "execution_summary", None)
+    if isinstance(summary, Mapping):
+        device = str(summary.get("device") or fallback_device)
+        requested_precision = str(summary.get("requested_precision") or fallback_requested_precision)
+        compute_precision = str(summary.get("verified_precision") or "unverified")
+        ws = summary.get("workspace_bytes")
+        workspace_bytes = int(ws) if isinstance(ws, (int, np.integer)) and not isinstance(ws, bool) else None
+        return device, requested_precision, compute_precision, workspace_bytes
+    return fallback_device, fallback_requested_precision, "unverified", None
+
+
+def _load_dataset_images(dataset_dir: Path) -> list[np.ndarray]:
+    if not dataset_dir.is_dir():
+        raise FileNotFoundError(f"Dataset directory does not exist: {dataset_dir}")
+    exts = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+    images: list[np.ndarray] = []
+    for path in sorted(p for p in dataset_dir.rglob("*") if p.is_file() and p.suffix.lower() in exts):
+        frame = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if frame is not None and frame.size > 0:
+            images.append(frame)
+    if not images:
+        raise ValueError(f"No readable images found in dataset directory: {dataset_dir}")
+    return images
 
 
 def latency_stats(samples_ms: list[float]) -> dict[str, float]:
@@ -127,6 +247,7 @@ def _sdk_info() -> dict[str, Any]:
 def write_report(output_dir: Path, group: str, requested_methods: list[str], methods: dict[str, Any],
                  failures: dict[str, str], csv_columns: list[str], extra_meta: dict[str, Any] | None = None) -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
+    vram_mb, vram_scope = _vram_info(0)
     report: dict[str, Any] = {
         "group": group,
         "platform": platform.platform(),
@@ -136,6 +257,8 @@ def write_report(output_dir: Path, group: str, requested_methods: list[str], met
         "opencv": cv2.__version__,
         **_sdk_info(),
         "peak_rss_mb": peak_rss_mb(),
+        "peak_vram_mb": vram_mb,
+        "vram_scope": vram_scope,
         "requested_methods": requested_methods,
         "methods": _clean_json(methods),
         "failures": failures,
@@ -192,6 +315,7 @@ def run_index(argv: list[str]) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--weights", type=Path, default=None)
     parser.add_argument("--model", default="dinov3_vits16")
+    parser.add_argument("--dataset", type=Path, default=None)
     args = parser.parse_args(argv)
     configure_build_dir(args.inferrt_build_dir)
     methods = _parse_methods(args.methods, allowed)
@@ -234,10 +358,7 @@ def run_index(argv: list[str]) -> int:
                 results[method] = {
                     **stats,
                     "build_ms": build_ms,
-                    "timing_boundary": "host_e2e",
-                    "requested_precision": "FP32",
-                    "compute_precision": "FP32",
-                    "peak_rss_mb": peak_rss_mb(),
+                    **_resource_fields("cpu", "FP32", "FP32", "host_e2e"),
                 }
             elif method in ("flat-cpu", "flat-gpu", "ivf-cpu", "ivf-pq-cpu"):
                 import faiss
@@ -271,13 +392,17 @@ def run_index(argv: list[str]) -> int:
                     precision = "PQ8"
                 build_ms = (time.perf_counter() - t0) * 1000.0
                 stats = _bench_search(lambda q, idx=index: idx.search(q, args.top_k)[1])
+                is_gpu = method == "flat-gpu"
                 results[method] = {
                     **stats,
                     "build_ms": build_ms,
-                    "timing_boundary": "host_e2e",
-                    "requested_precision": precision,
-                    "compute_precision": precision,
-                    "peak_rss_mb": peak_rss_mb(),
+                    **_resource_fields(
+                        "cuda:0" if is_gpu else "cpu",
+                        precision,
+                        precision,
+                        "host_e2e",
+                        vram_device_id=0 if is_gpu else None,
+                    ),
                 }
             else:
                 if args.weights is None:
@@ -285,33 +410,81 @@ def run_index(argv: list[str]) -> int:
                 import inferrt as sdk
 
                 backend = "gpu" if method == "gallery-gpu" else "cpu"
+                device = "cuda:0" if backend == "gpu" else "cpu"
                 enc = sdk.Encoder.load(str(args.weights), model=args.model)
                 t0 = time.perf_counter()
                 gallery = sdk.ImageGallery(enc, sdk.FlatIndex(backend))
-                synth_frames = [
-                    rng.integers(0, 255, size=(128, 128, 3), dtype=np.uint8) for _ in range(min(32, args.num_vectors))
-                ]
-                gallery.add(synth_frames, list(range(len(synth_frames))))
+                if args.dataset is not None:
+                    gallery_frames = _load_dataset_images(args.dataset)
+                    data_kind = "dataset"
+                else:
+                    gallery_count = max(1, min(32, args.num_vectors))
+                    gallery_frames = [
+                        rng.integers(0, 255, size=(128, 128, 3), dtype=np.uint8) for _ in range(gallery_count)
+                    ]
+                    data_kind = "synthetic"
+                gallery.add(gallery_frames, list(range(len(gallery_frames))))
                 build_ms = (time.perf_counter() - t0) * 1000.0
-                q_img = synth_frames[0]
+
+                num_queries = min(16, len(gallery_frames))
+                if args.dataset is not None:
+                    query_frames = gallery_frames[:num_queries]
+                else:
+                    in_gallery_q = max(1, num_queries // 2)
+                    novel_q = num_queries - in_gallery_q
+                    query_frames = [
+                        *gallery_frames[:in_gallery_q],
+                        *[rng.integers(0, 255, size=(128, 128, 3), dtype=np.uint8) for _ in range(novel_q)],
+                    ]
+
+                db_vecs = np.asarray(enc.batch(gallery_frames), dtype=np.float32)
+                q_vecs = np.asarray(enc.batch(query_frames), dtype=np.float32)
+                exact_scores = q_vecs @ db_vecs.T
+                top_k = min(args.top_k, len(gallery_frames))
+                gallery_gt = [
+                    set(np.argsort(-exact_scores[i], kind="stable")[:top_k].tolist())
+                    for i in range(len(query_frames))
+                ]
+
                 for _ in range(args.warmup):
-                    q_vec = gallery.encode(q_img)
-                    gallery.search(q_vec, top_k=min(args.top_k, len(synth_frames)))
-                times = []
+                    q_warm = gallery.encode(query_frames[0])
+                    gallery.search(q_warm, top_k=top_k)
+
+                encode_times: list[float] = []
+                encoded_queries = []
+                for q_frame in query_frames:
+                    te = time.perf_counter()
+                    encoded_queries.append(gallery.encode(q_frame))
+                    encode_times.append((time.perf_counter() - te) * 1000.0)
+
+                search_times: list[float] = []
+                recalls: list[float] = []
                 for _ in range(args.repeats):
-                    t1 = time.perf_counter()
-                    hits = gallery.search(q_img, top_k=min(args.top_k, len(synth_frames)))
-                    times.append((time.perf_counter() - t1) * 1000.0)
-                stats = latency_stats(times)
+                    for q_idx, q_vec in enumerate(encoded_queries):
+                        t1 = time.perf_counter()
+                        hits = gallery.search(q_vec, top_k=top_k)
+                        search_times.append((time.perf_counter() - t1) * 1000.0)
+                        hit_ids = {int(h.image_id) for h in hits}
+                        recalls.append(len(gallery_gt[q_idx].intersection(hit_ids)) / float(top_k))
+
+                stats = latency_stats(search_times)
+                encode_stats = latency_stats(encode_times)
                 stats["qps"] = float(1000.0 / stats["mean_ms"]) if stats["mean_ms"] > 0 else 0.0
-                stats["recall_at_k"] = 1.0 if hits and hits[0].image_id == 0 else 0.0
+                stats["recall_at_k"] = float(np.mean(recalls)) if recalls else 0.0
                 results[method] = {
                     **stats,
+                    "encode_p50_ms": encode_stats["p50_ms"],
+                    "search_p50_ms": stats["p50_ms"],
+                    "num_queries_evaluated": len(query_frames),
+                    "data_kind": data_kind,
                     "build_ms": build_ms,
-                    "timing_boundary": "host_e2e",
-                    "requested_precision": "FP32",
-                    "compute_precision": backend,
-                    "peak_rss_mb": peak_rss_mb(),
+                    **_resource_fields(
+                        device,
+                        "FP32",
+                        "FP32",
+                        "host_e2e",
+                        vram_device_id=0 if backend == "gpu" else None,
+                    ),
                 }
         except Exception as exc:
             failures[method] = str(exc)
@@ -320,14 +493,18 @@ def run_index(argv: list[str]) -> int:
         "method",
         "recall_at_k",
         "build_ms",
+        "encode_p50_ms",
+        "search_p50_ms",
         "p50_ms",
         "p95_ms",
         "p99_ms",
         "qps",
+        "device",
         "timing_boundary",
         "requested_precision",
         "compute_precision",
         "peak_rss_mb",
+        "peak_vram_mb",
     ]
     return write_report(
         args.output,
@@ -349,6 +526,7 @@ def run_features(argv: list[str]) -> int:
     parser.add_argument("--runtime", default="tensorrt:0")
     parser.add_argument("--num-images", type=int, default=8)
     parser.add_argument("--image-size", type=int, default=512)
+    parser.add_argument("--dataset", type=Path, default=None)
     args = parser.parse_args(argv)
     configure_build_dir(args.inferrt_build_dir)
 
@@ -361,11 +539,18 @@ def run_features(argv: list[str]) -> int:
     if not specs:
         raise SystemExit("No models specified")
 
-    rng = np.random.default_rng(42)
-    frames = [rng.integers(0, 255, size=(args.image_size, args.image_size, 3), dtype=np.uint8) for _ in range(args.num_images)]
+    if args.dataset is not None:
+        frames = _load_dataset_images(args.dataset)
+        data_kind = "dataset"
+    else:
+        rng = np.random.default_rng(42)
+        frames = [rng.integers(0, 255, size=(args.image_size, args.image_size, 3), dtype=np.uint8) for _ in range(args.num_images)]
+        data_kind = "synthetic_throughput_only"
 
     import inferrt as sdk
 
+    vram_dev = _parse_device_id(args.runtime)
+    req_precision = "FP16" if args.runtime.strip().lower().startswith("tensorrt") else "FP32"
     results: dict[str, Any] = {}
     failures: dict[str, str] = {}
     for name, weights_path in specs:
@@ -387,8 +572,23 @@ def run_features(argv: list[str]) -> int:
                 if not np.isfinite(vec).all():
                     all_finite = False
                 norms.append(float(np.linalg.norm(vec)))
+
+            consistency_max_abs_diff = None
+            retrieval_quality_verified = False
+            if args.dataset is not None:
+                sample_frames = frames[: min(4, len(frames))]
+                single_vecs = np.stack([np.asarray(enc(img), dtype=np.float32) for img in sample_frames], axis=0)
+                batch_vecs = np.asarray(enc.batch(sample_frames), dtype=np.float32)
+                consistency_max_abs_diff = float(np.max(np.abs(batch_vecs - single_vecs)))
+                retrieval_quality_verified = bool(
+                    all_finite and np.isfinite(consistency_max_abs_diff) and consistency_max_abs_diff <= 1e-2
+                )
+
             stats = latency_stats(times)
             enc_desc = enc.explain() if hasattr(enc, "explain") else f"feature={enc.feature} dim={dim} runtime={args.runtime}"
+            dev_str, req_prec_str, comp_prec_str, workspace_bytes = _summary_resource_overrides(
+                enc, args.runtime, req_precision
+            )
             results[name] = {
                 **stats,
                 "load_ms": load_ms,
@@ -396,10 +596,18 @@ def run_features(argv: list[str]) -> int:
                 "all_finite": all_finite,
                 "mean_l2_norm": float(np.mean(norms)),
                 "throughput_img_s": float(1000.0 / stats["mean_ms"]) if stats["mean_ms"] > 0 else 0.0,
+                "data_kind": data_kind,
+                "retrieval_quality_verified": retrieval_quality_verified,
+                "consistency_max_abs_diff": consistency_max_abs_diff,
                 "plan": enc_desc,
-                "timing_boundary": "host_e2e",
-                "requested_precision": "FP32",
-                "compute_precision": enc_desc,
+                **_resource_fields(
+                    dev_str,
+                    req_prec_str,
+                    comp_prec_str,
+                    "host_e2e",
+                    vram_device_id=_parse_device_id(dev_str),
+                    workspace_bytes=workspace_bytes,
+                ),
             }
         except Exception as exc:
             failures[name] = str(exc)
@@ -409,11 +617,18 @@ def run_features(argv: list[str]) -> int:
         "load_ms",
         "dim",
         "all_finite",
+        "data_kind",
+        "retrieval_quality_verified",
+        "consistency_max_abs_diff",
         "mean_l2_norm",
         "p50_ms",
         "p95_ms",
         "p99_ms",
         "throughput_img_s",
+        "device",
+        "requested_precision",
+        "compute_precision",
+        "workspace_bytes",
         "timing_boundary",
     ]
     return write_report(args.output, "features", [n for n, _ in specs], results, failures, cols)
@@ -526,9 +741,7 @@ def run_metrology(argv: list[str]) -> int:
                 "out_of_bounds_count": oob,
                 "low_contrast_count": low_contrast,
                 "subpixel_failed_count": subpixel_fail,
-                "timing_boundary": "host_e2e",
-                "requested_precision": "FP64",
-                "compute_precision": "FP64",
+                **_resource_fields("cpu", "FP64", "FP64", "host_e2e"),
             }
         except Exception as exc:
             failures[method] = str(exc)
@@ -587,29 +800,37 @@ def run_image(argv: list[str]) -> int:
                 )
                 payload = json.loads(out)
                 benches = payload.get("benchmarks", [])
+                if not benches:
+                    raise RuntimeError("No benchmarks returned by inferrt_benchmark_cuda_ops")
                 unit_scale = {"ns": 1e-6, "us": 1e-3, "ms": 1.0, "s": 1000.0}
-                latencies = [
-                    float(b["real_time"]) * unit_scale.get(b.get("time_unit", "ns"), 1e-6)
-                    for b in benches
-                    if "real_time" in b
-                ]
-                steady_allocs = [b["steady_allocations"] for b in benches if "steady_allocations" in b]
-                results[method] = {
-                    "p50_ms": float(np.median(latencies)) if latencies else None,
-                    "p95_ms": float(np.percentile(latencies, 95)) if latencies else None,
-                    "p99_ms": float(np.percentile(latencies, 99)) if latencies else None,
-                    "max_abs_error": 0.0,
-                    "throughput_mpix_s": None,
-                    "steady_allocations": max(steady_allocs) if steady_allocs else None,
-                    "benchmarks_recorded": len(benches),
-                    "timing_boundary": "cpp_google_benchmark",
-                    "requested_precision": "U8/FP32",
-                    "compute_precision": "CUDA",
-                }
+                for bench in benches:
+                    if "real_time" not in bench or "name" not in bench:
+                        continue
+                    real_ms = float(bench["real_time"]) * unit_scale.get(bench.get("time_unit", "ns"), 1e-6)
+                    steady_val = int(bench["steady_allocations"]) if "steady_allocations" in bench else None
+                    entry_name = f"cuda-ops-cpp::{bench['name']}"
+                    results[entry_name] = {
+                        "p50_ms": real_ms,
+                        "p95_ms": None,
+                        "p99_ms": None,
+                        "mean_ms": real_ms,
+                        "max_abs_error": None,
+                        "accuracy_verified": False,
+                        "throughput_mpix_s": None,
+                        **_resource_fields(
+                            "cuda:0",
+                            "U8/FP32",
+                            "unverified",
+                            "cpp_google_benchmark",
+                            steady_allocations=steady_val,
+                            vram_device_id=0,
+                            subprocess_scope=True,
+                        ),
+                    }
                 continue
 
             times: list[float] = []
-            max_err = 0.0
+            max_err: float | None = None
             if method == "opencv-resize":
                 for _ in range(args.warmup):
                     cv2.resize(bgr, (640, 640), interpolation=cv2.INTER_LINEAR)
@@ -635,23 +856,23 @@ def run_image(argv: list[str]) -> int:
                 import inferrt as sdk
 
                 ref = cv2.integral(gray, sdepth=cv2.CV_64F)
+                got_check = sdk.integral(gray, copy=False)
+                max_err = float(np.max(np.abs(got_check - ref)))
                 for _ in range(args.warmup):
-                    got = sdk.integral(gray, copy=False)
-                max_err = float(np.max(np.abs(got - ref)))
+                    _ = sdk.integral(gray, copy=False)
                 for _ in range(args.repeats):
                     t0 = time.perf_counter()
-                    got = sdk.integral(gray, copy=False)
+                    _ = sdk.integral(gray, copy=False)
                     times.append((time.perf_counter() - t0) * 1000.0)
 
             stats = latency_stats(times)
+            compute_precision = "FP64" if method in ("opencv-integral", "inferrt-integral") else "U8"
             results[method] = {
                 **stats,
                 "max_abs_error": max_err,
+                "accuracy_verified": method == "inferrt-integral",
                 "throughput_mpix_s": float(megapixels * 1000.0 / stats["mean_ms"]) if stats["mean_ms"] > 0 else 0.0,
-                "steady_allocations": None,
-                "timing_boundary": "host_e2e",
-                "requested_precision": "U8",
-                "compute_precision": "CPU",
+                **_resource_fields("cpu", "U8", compute_precision, "host_e2e"),
             }
         except Exception as exc:
             failures[method] = str(exc)
@@ -659,11 +880,15 @@ def run_image(argv: list[str]) -> int:
     cols = [
         "method",
         "max_abs_error",
+        "accuracy_verified",
         "p50_ms",
         "p95_ms",
         "p99_ms",
         "throughput_mpix_s",
         "steady_allocations",
+        "device",
+        "requested_precision",
+        "compute_precision",
         "timing_boundary",
     ]
     return write_report(args.output, "image", methods, results, failures, cols)
@@ -672,6 +897,102 @@ def run_image(argv: list[str]) -> int:
 # ---------------------------------------------------------------------------
 # 5. runtime: direct vs sync batch vs async stream
 # ---------------------------------------------------------------------------
+def _compare_outputs(
+    task: str,
+    ref: Any,
+    cur: Any,
+    atol: float = 5e-3,
+    rtol: float = 1e-3,
+    box_atol: float = 1.0,
+) -> tuple[bool, float | None, str | None]:
+    if task == "encoder":
+        a = np.asarray(ref, dtype=np.float32)
+        b = np.asarray(cur, dtype=np.float32)
+        if a.shape != b.shape:
+            return False, None, f"shape mismatch: ref={a.shape}, cur={b.shape}"
+        if a.size == 0:
+            return False, None, "empty encoder output"
+        if not (np.isfinite(a).all() and np.isfinite(b).all()):
+            return False, None, "non-finite encoder output"
+        diff = float(np.max(np.abs(a - b)))
+        ok = bool(np.allclose(a, b, atol=atol, rtol=rtol))
+        return ok, diff, None if ok else f"encoder drift: max_abs_diff={diff:.6g}"
+
+    if task == "classifier":
+        ref_list = list(ref)
+        cur_list = list(cur)
+        if len(ref_list) != len(cur_list):
+            return False, None, f"count mismatch: ref={len(ref_list)}, cur={len(cur_list)}"
+        if not ref_list:
+            return True, 0.0, None
+        ref_ids = [int(x.class_id) for x in ref_list]
+        cur_ids = [int(x.class_id) for x in cur_list]
+        if ref_ids != cur_ids:
+            return False, None, f"class_id mismatch: ref={ref_ids}, cur={cur_ids}"
+        ref_logits = np.asarray([float(x.logit) for x in ref_list], dtype=np.float64)
+        cur_logits = np.asarray([float(x.logit) for x in cur_list], dtype=np.float64)
+        ref_scores = np.asarray([float(x.score) for x in ref_list], dtype=np.float64)
+        cur_scores = np.asarray([float(x.score) for x in cur_list], dtype=np.float64)
+        if not (
+            np.isfinite(ref_logits).all()
+            and np.isfinite(cur_logits).all()
+            and np.isfinite(ref_scores).all()
+            and np.isfinite(cur_scores).all()
+        ):
+            return False, None, "non-finite classifier output"
+        max_diff = float(max(np.max(np.abs(ref_logits - cur_logits)), np.max(np.abs(ref_scores - cur_scores))))
+        ok = bool(
+            np.allclose(cur_logits, ref_logits, atol=atol, rtol=rtol)
+            and np.allclose(cur_scores, ref_scores, atol=atol, rtol=rtol)
+        )
+        return ok, max_diff, None if ok else f"classifier drift: max_abs_diff={max_diff:.6g}"
+
+    ref_list = list(ref)
+    cur_list = list(cur)
+    if not ref_list and not cur_list:
+        return True, 0.0, None
+    if len(ref_list) != len(cur_list):
+        return False, None, f"count mismatch: ref={len(ref_list)}, cur={len(cur_list)}"
+    sort_key = lambda d: (int(d.class_id), -float(d.score), tuple(float(v) for v in d.box))
+    ref_sorted = sorted(ref_list, key=sort_key)
+    cur_sorted = sorted(cur_list, key=sort_key)
+    ref_ids = [int(d.class_id) for d in ref_sorted]
+    cur_ids = [int(d.class_id) for d in cur_sorted]
+    if ref_ids != cur_ids:
+        return False, None, f"class_id mismatch: ref={ref_ids}, cur={cur_ids}"
+    ref_scores = np.asarray([float(d.score) for d in ref_sorted], dtype=np.float64)
+    cur_scores = np.asarray([float(d.score) for d in cur_sorted], dtype=np.float64)
+    ref_boxes = np.asarray([tuple(float(v) for v in d.box) for d in ref_sorted], dtype=np.float64)
+    cur_boxes = np.asarray([tuple(float(v) for v in d.box) for d in cur_sorted], dtype=np.float64)
+    if not (
+        np.isfinite(ref_scores).all()
+        and np.isfinite(cur_scores).all()
+        and np.isfinite(ref_boxes).all()
+        and np.isfinite(cur_boxes).all()
+    ):
+        return False, None, "non-finite detector output"
+    max_score_diff = float(np.max(np.abs(ref_scores - cur_scores)))
+    max_box_diff = float(np.max(np.abs(ref_boxes - cur_boxes)))
+    score_ok = bool(np.allclose(cur_scores, ref_scores, atol=atol, rtol=rtol))
+    box_ok = bool(np.allclose(cur_boxes, ref_boxes, atol=box_atol, rtol=rtol))
+    ok = score_ok and box_ok
+    max_diff = max(max_score_diff, max_box_diff)
+    if ok:
+        return True, max_diff, None
+    return False, max_diff, f"detector drift: max_score_diff={max_score_diff:.6g}, max_box_diff={max_box_diff:.6g}"
+
+
+def _parse_engine_cpp_metrics(stdout: str) -> tuple[float, float, float, float]:
+    pattern = re.compile(
+        r"p50=([\d.]+)\s*ms,\s*p95=([\d.]+)\s*ms,\s*p99=([\d.]+)\s*ms,\s*(?:wall_)?throughput=([\d.]+)\s*images/s"
+    )
+    matches = pattern.findall(stdout)
+    if not matches:
+        raise RuntimeError("Could not parse latency/throughput from inferrt_benchmark_engine stdout")
+    p50, p95, p99, throughput = matches[-1]
+    return float(p50), float(p95), float(p99), float(throughput)
+
+
 def run_runtime(argv: list[str]) -> int:
     allowed = ("direct", "batch", "stream", "engine-cpp")
     parser = _common_parser("Benchmark model execution paths (direct / batch / stream / engine-cpp).", "direct,batch,stream")
@@ -691,6 +1012,12 @@ def run_runtime(argv: list[str]) -> int:
     rng = np.random.default_rng(19)
     frame = rng.integers(0, 255, size=(args.image_size, args.image_size, 3), dtype=np.uint8)
     frames = [frame.copy() for _ in range(args.batch_size)]
+    vram_dev = _parse_device_id(args.runtime)
+    req_precision = (
+        "FP16"
+        if args.task == "encoder" and args.runtime.strip().lower().startswith("tensorrt")
+        else "default"
+    )
 
     def _load_task():
         t0 = time.perf_counter()
@@ -705,6 +1032,18 @@ def run_runtime(argv: list[str]) -> int:
     ref_output = None
     results: dict[str, Any] = {}
     failures: dict[str, str] = {}
+    if any(m in ("direct", "batch", "stream") for m in methods):
+        try:
+            ref_obj, _ = _load_task()
+            _ = ref_obj(frame)
+            ref_output = ref_obj(frame)
+            del ref_obj
+        except Exception as exc:
+            for method in methods:
+                if method in ("direct", "batch", "stream"):
+                    failures[method] = str(exc)
+            methods = [m for m in methods if m not in ("direct", "batch", "stream")]
+
     for method in methods:
         try:
             if method == "engine-cpp":
@@ -713,53 +1052,73 @@ def run_runtime(argv: list[str]) -> int:
                 exe = bin_dir / ("inferrt_benchmark_engine.exe" if sys.platform == "win32" else "inferrt_benchmark_engine")
                 if not exe.is_file():
                     raise FileNotFoundError(f"Missing {exe}")
-                p = subprocess.run(
-                    [str(exe), "--example", args.model, "--engine", str(args.weights), "--warmup", str(args.warmup),
-                     "--repeat", str(args.repeats)],
-                    capture_output=True, text=True, timeout=60, check=True,
-                )
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    tmp_image = Path(tmp_dir) / "input.png"
+                    if not cv2.imwrite(str(tmp_image), frame):
+                        raise RuntimeError(f"Failed to write temporary image {tmp_image}")
+                    p = subprocess.run(
+                        [
+                            str(exe),
+                            "--example", args.model,
+                            "--engine", str(args.weights),
+                            "--image", str(tmp_image),
+                            "--warmup", str(args.warmup),
+                            "--repeat", str(args.repeats),
+                        ],
+                        capture_output=True, text=True, timeout=60, check=True,
+                    )
+                p50_ms, p95_ms, p99_ms, throughput_img_s = _parse_engine_cpp_metrics(p.stdout)
                 results[method] = {
                     "load_ms": None,
-                    "parity_ok": True,
-                    "p50_ms": None,
-                    "p95_ms": None,
-                    "p99_ms": None,
-                    "throughput_img_s": None,
-                    "timing_boundary": "cpp_engine_cli",
-                    "requested_precision": "FP32",
-                    "compute_precision": args.runtime,
+                    "parity_status": "not_verified",
+                    "parity_ok": None,
+                    "parity_reason": "cpp_engine_cli does not export comparable outputs",
+                    "max_abs_diff": None,
+                    "p50_ms": p50_ms,
+                    "p95_ms": p95_ms,
+                    "p99_ms": p99_ms,
+                    "mean_ms": None,
+                    "throughput_img_s": throughput_img_s,
                     "raw_stdout_lines": len(p.stdout.splitlines()),
+                    **_resource_fields(
+                        args.runtime,
+                        req_precision,
+                        "unverified",
+                        "cpp_engine_cli",
+                        vram_device_id=vram_dev,
+                        subprocess_scope=True,
+                    ),
                 }
                 continue
 
             task_obj, load_ms = _load_task()
             times: list[float] = []
             parity_ok = True
-            max_abs_diff = 0.0
+            parity_reason: str | None = None
+            max_abs_diff: float | None = 0.0
+            has_uncomparable = False
             items_per_iter = 1 if method == "direct" else args.batch_size
 
-            def _extract_vec(res):
-                if args.task == "encoder":
-                    return np.asarray(res, dtype=np.float32)
-                if args.task == "classifier":
-                    return np.asarray([c.logit for c in res], dtype=np.float32)
-                return np.asarray([d.score for d in res], dtype=np.float32)
+            def _record_compare(sample_out: Any) -> None:
+                nonlocal parity_ok, parity_reason, max_abs_diff, has_uncomparable
+                ok, diff, reason = _compare_outputs(args.task, ref_output, sample_out)
+                if diff is None:
+                    has_uncomparable = True
+                elif max_abs_diff is not None:
+                    max_abs_diff = max(max_abs_diff, diff)
+                if not ok:
+                    parity_ok = False
+                    if parity_reason is None:
+                        parity_reason = reason
 
             if method == "direct":
                 for _ in range(args.warmup):
                     _ = task_obj(frame)
-                ref_output = _extract_vec(task_obj(frame))
                 for _ in range(args.repeats):
                     t0 = time.perf_counter()
-                    cur = _extract_vec(task_obj(frame))
+                    cur = task_obj(frame)
                     times.append((time.perf_counter() - t0) * 1000.0)
-                    if cur.shape != ref_output.shape:
-                        parity_ok = False
-                    else:
-                        diff = float(np.max(np.abs(cur - ref_output)))
-                        max_abs_diff = max(max_abs_diff, diff)
-                        if not np.allclose(cur, ref_output, atol=5e-3, rtol=1e-3):
-                            parity_ok = False
+                    _record_compare(cur)
             elif method == "batch":
                 for _ in range(args.warmup):
                     _ = task_obj.batch(frames)
@@ -767,12 +1126,14 @@ def run_runtime(argv: list[str]) -> int:
                     t0 = time.perf_counter()
                     batch_res = task_obj.batch(frames)
                     times.append((time.perf_counter() - t0) * 1000.0)
-                    if ref_output is not None and args.task == "encoder":
-                        v0 = _extract_vec(batch_res[0])
-                        diff = float(np.max(np.abs(v0 - ref_output)))
-                        max_abs_diff = max(max_abs_diff, diff)
-                        if not np.allclose(v0, ref_output, atol=5e-3, rtol=1e-3):
-                            parity_ok = False
+                    if len(batch_res) != len(frames):
+                        parity_ok = False
+                        has_uncomparable = True
+                        if parity_reason is None:
+                            parity_reason = f"batch size mismatch: expected={len(frames)}, got={len(batch_res)}"
+                    else:
+                        for sample_out in batch_res:
+                            _record_compare(sample_out)
             else:
                 with task_obj.stream(max_inflight=args.max_inflight, batch_size=args.batch_size, batch_wait_ms=1) as stream:
                     for _ in range(args.warmup):
@@ -783,23 +1144,36 @@ def run_runtime(argv: list[str]) -> int:
                         reqs = [stream.submit(frame) for _ in range(args.batch_size)]
                         outs = [r.result() for r in reqs]
                         times.append((time.perf_counter() - t0) * 1000.0)
-                        if ref_output is not None and args.task == "encoder":
-                            v0 = _extract_vec(outs[0])
-                            diff = float(np.max(np.abs(v0 - ref_output)))
-                            max_abs_diff = max(max_abs_diff, diff)
-                            if not np.allclose(v0, ref_output, atol=5e-3, rtol=1e-3):
-                                parity_ok = False
+                        if len(outs) != len(frames):
+                            parity_ok = False
+                            has_uncomparable = True
+                            if parity_reason is None:
+                                parity_reason = f"stream batch mismatch: expected={len(frames)}, got={len(outs)}"
+                        else:
+                            for sample_out in outs:
+                                _record_compare(sample_out)
 
             stats = latency_stats(times)
+            parity_status: Literal["passed", "failed", "not_verified"] = "passed" if parity_ok else "failed"
+            dev_str, req_prec_str, comp_prec_str, workspace_bytes = _summary_resource_overrides(
+                task_obj, args.runtime, req_precision
+            )
             results[method] = {
                 **stats,
                 "load_ms": load_ms,
+                "parity_status": parity_status,
                 "parity_ok": parity_ok,
-                "max_abs_diff": max_abs_diff,
+                "parity_reason": parity_reason,
+                "max_abs_diff": None if has_uncomparable else max_abs_diff,
                 "throughput_img_s": float(items_per_iter * 1000.0 / stats["mean_ms"]) if stats["mean_ms"] > 0 else 0.0,
-                "timing_boundary": "host_e2e",
-                "requested_precision": "FP32",
-                "compute_precision": task_obj.explain() if hasattr(task_obj, "explain") else args.runtime,
+                **_resource_fields(
+                    dev_str,
+                    req_prec_str,
+                    comp_prec_str,
+                    "host_e2e",
+                    vram_device_id=_parse_device_id(dev_str),
+                    workspace_bytes=workspace_bytes,
+                ),
             }
         except Exception as exc:
             failures[method] = str(exc)
@@ -807,11 +1181,17 @@ def run_runtime(argv: list[str]) -> int:
     cols = [
         "method",
         "load_ms",
+        "parity_status",
         "parity_ok",
+        "max_abs_diff",
         "p50_ms",
         "p95_ms",
         "p99_ms",
         "throughput_img_s",
+        "device",
+        "requested_precision",
+        "compute_precision",
+        "workspace_bytes",
         "timing_boundary",
     ]
     return write_report(args.output, "runtime", methods, results, failures, cols)
@@ -1019,14 +1399,19 @@ def run_ops(argv: list[str]) -> int:
                     parity = parity and residual <= 1e-5
 
             stats = latency_stats(times)
+            is_cuda = "cuda" in method
             results[method] = {
                 **stats,
                 "parity_ok": parity,
                 "residual_or_diff": residual,
-                "steady_allocations": steady_allocs,
-                "timing_boundary": "device_dlpack" if "cuda" in method else "host_e2e",
-                "requested_precision": precision,
-                "compute_precision": precision,
+                **_resource_fields(
+                    "cuda:0" if is_cuda else "cpu",
+                    precision,
+                    precision,
+                    "device_dlpack" if is_cuda else "host_e2e",
+                    steady_allocations=steady_allocs,
+                    vram_device_id=0 if is_cuda else None,
+                ),
             }
         except Exception as exc:
             failures[method] = str(exc)
