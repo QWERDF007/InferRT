@@ -1014,6 +1014,30 @@ TEST(ImageSearchTest, PublicationKeepsPinnedGenerationsAndNeverResolvesAnInvalid
     EXPECT_TRUE(fs::exists(path));
 }
 
+TEST(ImageSearchTest, GpuFlatReopensCpuGalleryWithIdenticalTopHit)
+{
+    const char *weights = std::getenv("INFERRT_TEST_RESNET18_WEIGHTS");
+    if (!weights)
+        GTEST_SKIP() << "Set INFERRT_TEST_RESNET18_WEIGHTS for a real ResNet18";
+    using namespace irt::search;
+    TempDir temp;
+    const auto images = fs::path(__FILE__).parent_path().parent_path().parent_path() / "assets/pics";
+    const auto path = temp.path() / "flat.faiss";
+    ImageSearchConfig config;
+    config.faiss_backend = FaissBackend::CPU;
+    ImageSearch cpu(config);
+    cpu.build(weights, std::vector<ImageSearchItem>{{17, images / "bus.jpg"}, {89, images / "dog.jpg"}}, path);
+    const auto query = cpu.encode(images / "dog.jpg");
+    const auto expected = cpu.search(query, 1).at(0);
+    ASSERT_EQ(expected.image_id, 89);
+    config.faiss_backend = FaissBackend::GPU;
+    ImageSearch gpu(config);
+    gpu.load(weights, path);
+    const auto actual = gpu.search(query, 1).at(0);
+    EXPECT_EQ(actual.image_id, expected.image_id);
+    EXPECT_NEAR(actual.score, expected.score, 1e-3f);
+}
+
 TEST(ImageSearchTest, RejectsAmbiguousRowsAndDamagedPayloadBeforeReplacingGallery)
 {
     const char *weights = std::getenv("INFERRT_TEST_RESNET18_WEIGHTS");
@@ -1063,6 +1087,9 @@ TEST(ImageSearchTest, RejectsAmbiguousRowsAndDamagedPayloadBeforeReplacingGaller
     for (const auto &[key, value] : irt::util::ManifestEntries{
              {"image_count",  "2?"},
              { "image.1.id", "89x"},
+             { "image.1.id",  "90"},
+             { "image.0.fnv1a64", "123"},
+             { "image_rows_fnv1a64", ""},
              { "image.1.id",  "17"},
              {"feature_dim",   "1"}
     })

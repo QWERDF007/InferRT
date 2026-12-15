@@ -98,4 +98,7 @@ private:
     int feature_dim_{0}; ///< ROI 特征向量维度。
 };
 
+INFERRT_SEARCH_API std::vector<RoiSearchResult> searchRows(const faiss::Index &index, const std::vector<int64_t> &ids,
+                                                           const float *query, int top_k);
+
 } // namespace irt::search

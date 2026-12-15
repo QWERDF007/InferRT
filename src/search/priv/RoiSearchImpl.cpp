@@ -4,11 +4,14 @@
  */
 
 #include "RoiSearchImpl.hpp"
+#include "FlatGalleryCore.hpp"
+#include <inferrt/search/RoiGallery.hpp>
+#include <atomic>
+#include <cmath>
 
 #include "CudaDeviceScope.hpp"
 #include "FaissSearchCommon.hpp"
 #include "FeatureBatches.hpp"
-#include "Fnv1a.hpp"
 
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/features/RoiFeatureEncoder.hpp>
@@ -82,18 +85,8 @@ fs::path resolveRoiIndexPath(const fs::path &index_file)
     return irt::util::resolveOutputFilePath(index_file, {}, ".faiss");
 }
 
-// The generated row grammar contains no newlines. Bind each external ID to its
-// image and geometry, in Faiss row order, even when the images are offline.
-void addRow(internal::Fnv1a64 &digest, std::string_view id, std::string_view source)
-{
-    digest.update(id);
-    digest.update("\n");
-    digest.update(source);
-    digest.update("\n");
-}
-
 // Only a source-backed build request checks every image. A snapshot remains usable for ID queries offline.
-irt::util::ManifestEntries roiSources(const std::vector<RoiSearchItem> &items)
+irt::util::ManifestEntries roiSources(const std::vector<RoiSearchItem> &items, std::vector<std::string> *checksums = nullptr)
 {
     irt::util::ManifestEntries      entries;
     internal::Fnv1a64               digest;
@@ -104,6 +97,7 @@ irt::util::ManifestEntries roiSources(const std::vector<RoiSearchItem> &items)
         auto [it, fresh] = images.try_emplace(item.image_path);
         if (fresh)
             it->second = irt::util::fileChecksum(item.image_path);
+        if (checksums) checksums->push_back(it->second);
         auto identity = it->second + (item.polygon.empty() ? "/box" : "/polygon");
         auto point    = [&](float x, float y)
         {
@@ -119,7 +113,7 @@ irt::util::ManifestEntries roiSources(const std::vector<RoiSearchItem> &items)
             for (const auto &p : item.polygon) point(p.x, p.y);
         const auto prefix = "roi." + std::to_string(i);
         entries.emplace_back(prefix + ".id", std::to_string(item.roi_id));
-        addRow(digest, entries.back().second, identity);
+        priv::addRow(digest, entries.back().second, identity);
         entries.emplace_back(prefix + ".source", std::move(identity));
     }
     entries.emplace_back("roi_rows_fnv1a64", std::to_string(digest.value()));
@@ -188,7 +182,7 @@ std::vector<int64_t> loadRoiIdsFromManifest(const util::ManifestMap &manifest)
         const auto source = manifest.find(prefix + ".source");
         if (source == manifest.end() || source->second.empty())
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "Missing ROI source");
-        addRow(digest, std::to_string(ids[i]), source->second);
+        priv::addRow(digest, std::to_string(ids[i]), source->second);
         if (!seen.insert(ids[i]).second)
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Duplicate ROI ID in manifest");
     }
@@ -206,7 +200,8 @@ size_t buildWork(const RoiSearchConfig &config, size_t count)
 
 // Scatter grouped encoder output into the caller's original ROI order.
 void writeIndex(const fs::path &path, const RoiSearchConfig &config, features::RoiFeatureEncoder &encoder,
-                const std::vector<RoiSearchItem> &items, const RoiSearchBuildProgressCallback &callback)
+                const std::vector<RoiSearchItem> &items, std::span<const std::string> checksums,
+                const RoiSearchBuildProgressCallback &callback)
 {
     const int  dim      = encoder.featureDim();
     const auto progress = [&](size_t batch, size_t begin, size_t count, size_t processed)
@@ -217,7 +212,7 @@ void writeIndex(const fs::path &path, const RoiSearchConfig &config, features::R
     progress(0, 0, 0, 0);
     if (config.exact_search)
     {
-        const auto vectors = encoder.extractAll(items, progress);
+        const auto vectors = encoder.extractAll(items, progress, checksums);
         priv::reportBuildProgress(callback, ImageSearchBuildStage::BuildingIndex, 0, 0, 0, 0, 1);
         faiss::IndexFlatIP flat(dim);
         flat.add(static_cast<faiss::idx_t>(items.size()), vectors.data());
@@ -241,7 +236,7 @@ void writeIndex(const fs::path &path, const RoiSearchConfig &config, features::R
                 first = last;
             }
         },
-        progress);
+        progress, checksums);
     store.finishWriting();
     priv::reportBuildProgress(callback, ImageSearchBuildStage::BuildingIndex, 0, 0, 0, 0,
                               buildWork(config, items.size()));
@@ -252,6 +247,27 @@ void writeIndex(const fs::path &path, const RoiSearchConfig &config, features::R
 }
 
 } // namespace
+
+std::vector<RoiSearchResult> searchRows(const faiss::Index &index, const std::vector<int64_t> &ids,
+                                        const float *query, int top_k)
+{
+    const int                        result_count = static_cast<int>(std::min<faiss::idx_t>(top_k, index.ntotal));
+    std::vector<faiss::idx_t>        indices(result_count);
+    std::vector<float>               distances(result_count);
+    index.search(1, query, result_count, distances.data(), indices.data());
+
+    std::vector<RoiSearchResult> results;
+    results.reserve(static_cast<size_t>(result_count));
+    for (int i = 0; i < result_count; ++i)
+    {
+        if (indices[i] < 0 || static_cast<size_t>(indices[i]) >= ids.size() || !std::isfinite(distances[i]))
+        {
+            continue;
+        }
+        results.push_back({distances[i], ids[static_cast<size_t>(indices[i])]});
+    }
+    return results;
+}
 
 RoiSearch::Impl::Impl(RoiSearchConfig config)
     : config_(std::move(config))
@@ -286,7 +302,8 @@ void RoiSearch::Impl::buildOrLoad(const fs::path &weights, const std::vector<Roi
     const auto index    = resolveRoiIndexPath(index_file);
     const auto items    = normalizeItems(gallery);
     const auto checksum = util::fileChecksum(weights);
-    const auto sources  = roiSources(items);
+    std::vector<std::string> checksums;
+    const auto sources = roiSources(items, &checksums);
     auto       expected = roiContract(config_, checksum);
     expected.insert(expected.end(), sources.begin(), sources.end());
 
@@ -307,10 +324,10 @@ void RoiSearch::Impl::buildOrLoad(const fs::path &weights, const std::vector<Roi
 
     auto stage = internal::IndexGeneration::stage(index, internal::IndexFormat::Faiss);
     priv::reportBuildProgress(callback, ImageSearchBuildStage::LoadingModel, 0, 0, 0, 0, 1);
-    auto encoder = std::make_unique<features::RoiFeatureEncoder>(config_, weights);
+    auto encoder = priv::loadEncoder<features::RoiFeatureEncoder>(config_, weights, checksum);
     priv::reportBuildProgress(callback, ImageSearchBuildStage::LoadingModel, 0, 0, 0, 1, 1);
     const auto &payload = stage->payload();
-    writeIndex(payload, config_, *encoder, items, callback);
+    writeIndex(payload, config_, *encoder, items, checksums, callback);
     if (sources != roiSources(items) || checksum != util::fileChecksum(weights))
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "ROI inputs changed during extraction");
 
@@ -469,22 +486,7 @@ std::vector<RoiSearchResult> RoiSearch::Impl::searchVector(const float *query, i
     if (faiss_gpu_resources_)
         lock.lock();
     model::internal::CudaDeviceScope scope(faiss_gpu_resources_ ? config_.model_runtime.deviceId() : -1);
-    const int                        result_count = static_cast<int>(std::min<faiss::idx_t>(top_k, index_->ntotal));
-    std::vector<faiss::idx_t>        indices(result_count);
-    std::vector<float>               distances(result_count);
-    index_->search(1, query, result_count, distances.data(), indices.data());
-
-    std::vector<RoiSearchResult> results;
-    results.reserve(static_cast<size_t>(result_count));
-    for (int i = 0; i < result_count; ++i)
-    {
-        if (indices[i] < 0 || static_cast<size_t>(indices[i]) >= gallery_ids_.size())
-        {
-            continue;
-        }
-        results.push_back({distances[i], gallery_ids_[static_cast<size_t>(indices[i])]});
-    }
-    return results;
+    return searchRows(*index_, gallery_ids_, query, top_k);
 }
 
 bool RoiSearch::Impl::isReady() const noexcept
@@ -516,9 +518,7 @@ void RoiSearch::Impl::ensureExtractor()
 {
     if (!extractor_)
     {
-        if (checksum_ != util::fileChecksum(weights_file_))
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "ROI query weights do not match the index");
-        auto       extractor      = std::make_unique<irt::features::RoiFeatureEncoder>(config_, weights_file_);
+        auto extractor = priv::loadEncoder<features::RoiFeatureEncoder>(config_, weights_file_, checksum_);
         const auto descriptor_dim = extractor->featureDim();
         if (index_ && index_->d != static_cast<faiss::idx_t>(descriptor_dim))
         {
@@ -529,6 +529,85 @@ void RoiSearch::Impl::ensureExtractor()
         }
         extractor_ = std::move(extractor);
     }
+}
+
+
+struct RoiGallery::Impl : priv::FlatGalleryStore
+{
+    Impl(std::shared_ptr<features::ImageFeatureEncoder> enc, FlatIndex idx)
+        : FlatGalleryStore(std::move(enc), idx, "image_crops_v1", "roi", "RoiGallery")
+    {
+    }
+};
+
+RoiGallery::RoiGallery(std::shared_ptr<features::ImageFeatureEncoder> encoder, FlatIndex index)
+    : impl_(std::make_unique<Impl>(std::move(encoder), index))
+{
+}
+
+RoiGallery::~RoiGallery() = default;
+
+void RoiGallery::add(const cv::Mat &image, std::span<const cv::Rect> boxes, std::span<const int64_t> ids)
+{
+    if (boxes.empty() || boxes.size() != ids.size() || image.type() != CV_8UC3 || image.dims != 2)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected BGR image and one ID per rectangle");
+    std::lock_guard             lock(impl_->writer);
+    auto                        current = impl_->active.load();
+    std::unordered_set<int64_t> seen(current->ids.begin(), current->ids.end());
+    std::vector<cv::Mat>        crops;
+    for (size_t i = 0; i < boxes.size(); ++i)
+    {
+        const auto &r = boxes[i];
+        if (!seen.insert(ids[i]).second || r.empty() || r.x < 0 || r.y < 0
+            || r.x > image.cols - r.width || r.y > image.rows - r.height)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Duplicate ROI ID or invalid crop");
+        crops.push_back(image(r));
+    }
+    auto rows = impl_->encoder->extractBatch(crops);
+    impl_->commitRows(std::move(current), ids, rows);
+}
+
+RoiGallery::Query RoiGallery::encode(const cv::Mat &sample) const
+{
+    Query q;
+    q.signature_ = impl_->encoder->representation();
+    q.values_    = impl_->encoder->extract(sample);
+    return q;
+}
+
+std::vector<RoiSearchResult> RoiGallery::search(const cv::Mat &sample, int top_k) const
+{
+    return search(encode(sample), top_k);
+}
+
+std::vector<RoiSearchResult> RoiGallery::search(const Query &query, int top_k) const
+{
+    return impl_->searchQuery<RoiSearchResult>(query.signature_, query.values_, top_k);
+}
+
+size_t RoiGallery::size() const noexcept
+{
+    return impl_->size();
+}
+
+const features::ImageFeatureEncoder &RoiGallery::encoder() const noexcept
+{
+    return *impl_->encoder;
+}
+
+std::vector<std::vector<RoiSearchResult>> RoiGallery::searchBatch(std::span<const cv::Mat> samples, int top_k) const
+{
+    return impl_->searchBatch<RoiSearchResult>(samples, top_k);
+}
+
+void RoiGallery::save(const fs::path &path) const
+{
+    impl_->save(path);
+}
+
+void RoiGallery::load(const fs::path &path)
+{
+    impl_->load(path);
 }
 
 } // namespace irt::search

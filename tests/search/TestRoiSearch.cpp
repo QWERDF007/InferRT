@@ -7,7 +7,13 @@
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/Status.h>
 #include <inferrt/search/RoiSearch.hpp>
+#include <faiss/IndexFlat.h>
 #include <inferrt/util/FileManifest.hpp>
+
+namespace irt::search {
+INFERRT_SEARCH_API std::vector<RoiSearchResult> searchRows(const faiss::Index &index, const std::vector<int64_t> &ids,
+                                                           const float *query, int top_k);
+} // namespace irt::search
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -530,4 +536,21 @@ TEST(RoiSearchTest, DiskIndexAndRelativeSidecarRemainQueryableAfterMove)
     std::ofstream(payload.string() + ".ivfdata", std::ios::binary | std::ios::app).put('x');
     EXPECT_THROW(reader.load(weights, copy), irt::Exception);
     EXPECT_EQ(reader.search(items.front(), 1).at(0).roi_id, first);
+}
+
+TEST(RoiSearchTest, FiltersNonFiniteScoresFromSearchRows)
+{
+    faiss::IndexFlatIP index(2);
+    const float          vectors[] = {
+        std::numeric_limits<float>::quiet_NaN(), 0.0f,
+        1.0f, 0.0f,
+        std::numeric_limits<float>::infinity(), 0.0f,
+    };
+    index.add(3, vectors);
+    const std::vector<int64_t> ids{10, 20, 30};
+    const float                query[]{1.0f, 0.0f};
+    const auto                 hits = irt::search::searchRows(index, ids, query, 3);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_EQ(hits[0].roi_id, 20);
+    EXPECT_TRUE(std::isfinite(hits[0].score));
 }

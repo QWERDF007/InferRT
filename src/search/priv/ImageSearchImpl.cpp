@@ -8,6 +8,7 @@
 #include "CudaDeviceScope.hpp"
 #include "FaissSearchCommon.hpp"
 #include "FeatureBatches.hpp"
+#include "FeatureImage.hpp"
 #include "ImageSearchFaissIndex.hpp"
 
 #include <inferrt/features/ImageFeatureEncoder.hpp>
@@ -123,18 +124,22 @@ std::vector<int64_t> imageItemIds(const std::vector<ImageSearchItem> &items)
     return ids;
 }
 
-irt::util::ManifestEntries galleryIdentity(const std::vector<ImageSearchItem> &items)
+irt::util::ManifestEntries galleryIdentity(const std::vector<ImageSearchItem> &items, std::vector<std::string> *checksums = nullptr)
 {
     irt::util::ManifestEntries entries{
         {"image_count", std::to_string(items.size())}
     };
+    internal::Fnv1a64 digest;
     for (size_t i = 0; i < items.size(); ++i)
     {
         const auto &item   = items[i];
         const auto  prefix = "image." + std::to_string(i);
         entries.emplace_back(prefix + ".id", std::to_string(item.image_id));
         entries.emplace_back(prefix + ".fnv1a64", util::fileChecksum(item.image_path));
+        if (checksums) checksums->push_back(entries.back().second);
+        priv::addRow(digest, std::to_string(item.image_id), entries.back().second);
     }
+    entries.emplace_back("image_rows_fnv1a64", std::to_string(digest.value()));
     return entries;
 }
 
@@ -200,6 +205,7 @@ std::vector<int64_t> loadImageIdsFromManifest(const util::ManifestMap &manifest,
     const auto           count = static_cast<size_t>(index.ntotal);
     std::vector<int64_t> ids;
     ids.reserve(count);
+    internal::Fnv1a64 digest;
     std::unordered_set<int64_t> seen;
     for (size_t i = 0; i < count; ++i)
     {
@@ -211,8 +217,13 @@ std::vector<int64_t> loadImageIdsFromManifest(const util::ManifestMap &manifest,
         if (error != std::errc{} || ptr != end)
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid ImageSearch manifest field %s", key.c_str());
         checkUnique(seen, id);
+        const auto source = util::manifestValue(manifest, "image." + std::to_string(i) + ".fnv1a64");
+        if (source.empty() || source.find_first_not_of("0123456789") != std::string::npos)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid ImageSearch row source");
+        priv::addRow(digest, std::to_string(id), source);
         ids.push_back(id);
     }
+    requireFields(manifest, {{"image_rows_fnv1a64", std::to_string(digest.value())}});
     return ids;
 }
 
@@ -222,7 +233,8 @@ void reportStage(const ImageSearchBuildProgressCallback &callback, ImageSearchBu
     priv::reportBuildProgress(callback, stage, 0, 0, 0, processed, total);
 }
 
-void extractFeaturesToStore(const std::vector<fs::path> &image_paths, irt::features::ImageFeatureEncoder &extractor,
+void extractFeaturesToStore(const std::vector<fs::path> &image_paths, const std::vector<std::string> &checksums,
+                             irt::features::ImageFeatureEncoder &extractor,
                             priv::FeatureStore &store, const ImageSearchBuildProgressCallback &progress_callback)
 {
     const size_t image_count = image_paths.size();
@@ -230,7 +242,14 @@ void extractFeaturesToStore(const std::vector<fs::path> &image_paths, irt::featu
 
     internal::processFeatureBatches(
         image_count, extractor.maxBatchSize(), extractor.featureDim(),
-        [&](size_t begin, size_t count) { return extractor.extractBatch(image_paths, begin, count); },
+        [&](size_t begin, size_t count)
+        {
+            std::vector<cv::Mat> images;
+            images.reserve(count);
+            for (size_t i = begin; i < begin + count; ++i)
+                images.push_back(internal::loadImageForPreprocess(image_paths[i], extractor.preprocessSpec(), checksums[i]));
+            return extractor.extractBatch(images);
+        },
         [&](size_t begin, size_t count, const std::vector<float> &features)
         { store.writeBatch(begin, count, features); },
         [&](const internal::FeatureBatchProgress &progress)
@@ -308,10 +327,8 @@ struct ImageSearch::Impl::Snapshot
             {
                 if (encoder)
                     return;
-                if (checksum != util::fileChecksum(weights))
-                    throw Exception(Status::ERROR_INVALID_ARGUMENT, "ImageSearch weights changed after load");
-                auto candidate = std::make_unique<features::ImageFeatureEncoder>(config, weights);
-                if (candidate->featureDim() != bundle.index->d || checksum != util::fileChecksum(weights))
+                auto candidate = priv::loadEncoder<features::ImageFeatureEncoder>(config, weights, checksum);
+                if (candidate->featureDim() != bundle.index->d)
                     throw Exception(Status::ERROR_INVALID_ARGUMENT, "ImageSearch encoder does not match index");
                 encoder = std::move(candidate);
             });
@@ -456,7 +473,8 @@ void ImageSearch::Impl::buildOrLoadItems(const fs::path &weights_file, const fs:
 {
     const auto checksum = util::fileChecksum(weights_file);
     auto       expected = searchContract(config_, checksum);
-    const auto gallery  = galleryIdentity(gallery_items);
+    std::vector<std::string> checksums;
+    const auto gallery = galleryIdentity(gallery_items, &checksums);
     expected.insert(expected.end(), gallery.begin(), gallery.end());
     if (!rebuild_index && indexExists(index_path))
     {
@@ -476,7 +494,7 @@ void ImageSearch::Impl::buildOrLoadItems(const fs::path &weights_file, const fs:
     }
     auto stage = internal::IndexGeneration::stage(index_path, internal::IndexFormat::Faiss);
     reportStage(progress_callback, ImageSearchBuildStage::LoadingModel, 0, 1);
-    auto extractor = std::make_unique<irt::features::ImageFeatureEncoder>(config_, weights_file);
+    auto extractor = priv::loadEncoder<features::ImageFeatureEncoder>(config_, weights_file, checksum);
     reportStage(progress_callback, ImageSearchBuildStage::LoadingModel, 1, 1);
 
     const auto &staged        = stage->payload();
@@ -484,7 +502,7 @@ void ImageSearch::Impl::buildOrLoadItems(const fs::path &weights_file, const fs:
     auto        gallery_ids   = imageItemIds(gallery_items);
     {
         priv::FeatureStore feature_store(priv::featureStorePath(staged), gallery_items.size(), extractor->featureDim());
-        extractFeaturesToStore(gallery_paths, *extractor, feature_store, progress_callback);
+        extractFeaturesToStore(gallery_paths, checksums, *extractor, feature_store, progress_callback);
 
         if (gallery != galleryIdentity(gallery_items) || checksum != util::fileChecksum(weights_file))
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "ImageSearch inputs changed during extraction");

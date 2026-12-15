@@ -6,6 +6,8 @@
  */
 
 #include "ImageSearchFaissIndex.hpp"
+#include "Fnv1a.hpp"
+#include "ArtifactStaging.hpp"
 
 #include <inferrt/core/Tensor.hpp>
 #include <inferrt/util/FileManifest.hpp>
@@ -24,6 +26,7 @@ class StandardGpuResources;
 #endif
 #pragma warning(pop)
 
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -32,6 +35,45 @@ class StandardGpuResources;
 #include <vector>
 
 namespace irt::search::priv {
+
+// A backend may reopen its input by name. Give it only the verified bytes,
+// including on lazy initialization after the original path has been replaced.
+template<class Encoder, class Config>
+std::unique_ptr<Encoder> loadEncoder(const Config &config, const std::filesystem::path &weights,
+                                     const std::string &checksum)
+{
+    internal::ArtifactStaging stage(std::filesystem::temp_directory_path());
+    stage.data.replace_extension(weights.extension());
+    // copy_file propagates the read-only attribute on Windows, preventing cleanup.
+    internal::Fnv1a64 digest;
+    stage.write([&](std::ostream &out)
+    {
+        std::ifstream input(weights, std::ios::binary);
+        if (!input)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Cannot open search weights: %s", weights.string().c_str());
+        std::array<char, 65536> buffer;
+        while (input.read(buffer.data(), buffer.size()) || input.gcount())
+        {
+            digest.update({buffer.data(), static_cast<size_t>(input.gcount())});
+            out.write(buffer.data(), input.gcount());
+        }
+        if (input.bad() || !input.eof())
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Cannot read search weights: %s", weights.string().c_str());
+    });
+    if (std::to_string(digest.value()) != checksum)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Cannot snapshot matching search weights: %s",
+                        weights.string().c_str());
+    return std::make_unique<Encoder>(config, stage.data);
+}
+
+// Both row formats use canonical decimal IDs and newline-free source identities.
+inline void addRow(internal::Fnv1a64 &digest, std::string_view id, std::string_view source)
+{
+    digest.update(id);
+    digest.update("\n");
+    digest.update(source);
+    digest.update("\n");
+}
 
 /**
  * @brief 返回构建阶段使用的临时特征文件路径。
