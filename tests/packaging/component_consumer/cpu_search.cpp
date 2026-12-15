@@ -6,6 +6,7 @@
 #include <inferrt/features/RoiFeatureEncoder.hpp>
 #include <opencv2/imgcodecs.hpp>
 #ifdef INFERRT_COMPONENT_search
+#    include <inferrt/search/RoiGallery.hpp>
 #    include <inferrt/search/RoiSearch.hpp>
 #    include <inferrt/util/FileManifest.hpp>
 #    include <fstream>
