@@ -131,7 +131,7 @@ def test_region_gallery_failed_rebuild_preserves_previous_generation_across_proc
 
     corrupt = tmp_path / "corrupt.jpg"
     corrupt.write_bytes(b"corrupt-non-image-payload")
-    with pytest.raises(Exception):
+    with pytest.raises(ValueError):
         irt.RegionGallery.build(weights, profile, {1: shape2, 2: corrupt}, index)
 
     child_script = f"""

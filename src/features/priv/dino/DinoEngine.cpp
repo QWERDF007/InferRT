@@ -419,6 +419,11 @@ DinoBuildReport dinoBuildItemsWithViewExtractor(const std::vector<DinoImageItem>
         }
         catch (const irt::Exception &error)
         {
+            if (error.code() == irt::Status::INVALID_OPERATION)
+            {
+                writer.abort();
+                throw;
+            }
             const bool recoverable_input = (error.code() == irt::Status::ERROR_INVALID_ARGUMENT
                                             || error.code() == irt::Status::ERROR_NOT_IMPLEMENTED);
             if (!recoverable_input || !control.allow_partial_failures)
