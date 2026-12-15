@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-02T01:06:15Z",
-  "updated_at": "2026-12-15T00:46:49Z",
+  "updated_at": "2026-12-15T01:49:29Z",
   "files": {
     ".clang-format": {
       "role": "index",
@@ -335,15 +335,15 @@
     },
     "WORKLOG.md": {
       "role": "index",
-      "sha256": "d8576b45c285ddf8d786121f2cff2ed100bc2b2aa7ce6f18beb4bfcc3799802c",
-      "size": 291120,
-      "normalized_sha256": "d8576b45c285ddf8d786121f2cff2ed100bc2b2aa7ce6f18beb4bfcc3799802c"
+      "sha256": "a2ec4e6e14edb410dd8fec0750a7bccf28e18b1c007a202cefaf32cfb45c12e7",
+      "size": 294620,
+      "normalized_sha256": "a2ec4e6e14edb410dd8fec0750a7bccf28e18b1c007a202cefaf32cfb45c12e7"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "6b1a32a4ab4daedd09d8b2037c6c11a349c9e7f4b0ff9e7075b637969141e6e2",
-      "size": 257737,
-      "normalized_sha256": "6b1a32a4ab4daedd09d8b2037c6c11a349c9e7f4b0ff9e7075b637969141e6e2"
+      "sha256": "3784b426da3488f8ff082d9c5c2442e9dfc07239befbefeb29f28fe0250da262",
+      "size": 258049,
+      "normalized_sha256": "3784b426da3488f8ff082d9c5c2442e9dfc07239befbefeb29f28fe0250da262"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -917,9 +917,9 @@
     },
     "docs/manual/components/features.md": {
       "role": "index",
-      "sha256": "2b39e2229f74f9ea7578e2371c8b713381245a9b424aed6c74dbd2f4e6d7e919",
-      "size": 15566,
-      "normalized_sha256": "c4e5e75a51738c92d92985d2a5dbcc8bbaa7e9e314ef2a26569e0ca29e666fb1"
+      "sha256": "af803e135bc565fe68c1dc528fffc384e5b7443e296dfc75b1a18e3efd16e01e",
+      "size": 15485,
+      "normalized_sha256": "af803e135bc565fe68c1dc528fffc384e5b7443e296dfc75b1a18e3efd16e01e"
     },
     "docs/manual/components/index.md": {
       "role": "index",
@@ -1019,9 +1019,9 @@
     },
     "docs/manual/guides/dino_region_search.md": {
       "role": "index",
-      "sha256": "47a94d093600c4d575f60c6e4c310da35698858bf98d31c0b49d648f9f4ff704",
-      "size": 10567,
-      "normalized_sha256": "47a94d093600c4d575f60c6e4c310da35698858bf98d31c0b49d648f9f4ff704"
+      "sha256": "2927176ffa640100f8b59ba53ded5ecaf224c4e09b56ea1b7ee0b7acc134b49e",
+      "size": 10701,
+      "normalized_sha256": "2927176ffa640100f8b59ba53ded5ecaf224c4e09b56ea1b7ee0b7acc134b49e"
     },
     "docs/manual/guides/roi_search_and_cluster.md": {
       "role": "index",
@@ -1100,6 +1100,12 @@
       "sha256": "1eef2ce433bd5d378bddfad1c49f073a3fcb657a0899311300f4b73ab3b69ec4",
       "size": 2842,
       "normalized_sha256": "1eef2ce433bd5d378bddfad1c49f073a3fcb657a0899311300f4b73ab3b69ec4"
+    },
+    "docs/neon-分析和方案.md": {
+      "role": "index",
+      "sha256": "504747f7dfc3e91fd399d4c768255d07f8518be8c46ff80c3e5c47d9cca17a5b",
+      "size": 55683,
+      "normalized_sha256": "504747f7dfc3e91fd399d4c768255d07f8518be8c46ff80c3e5c47d9cca17a5b"
     },
     "docs/requirements.txt": {
       "role": "index",
@@ -2513,9 +2519,9 @@
     },
     "src/features/RegionGallery.cpp": {
       "role": "index",
-      "sha256": "a3e7b5334ebd1de025b0e7fa0299325c46ad584e98fb456e12e3217aa832536c",
-      "size": 4529,
-      "normalized_sha256": "a3e7b5334ebd1de025b0e7fa0299325c46ad584e98fb456e12e3217aa832536c"
+      "sha256": "7d44c9ea1a4d92eda89f896263e3feccec4fb08da648fb8a8a00a288c753cfaa",
+      "size": 4418,
+      "normalized_sha256": "7d44c9ea1a4d92eda89f896263e3feccec4fb08da648fb8a8a00a288c753cfaa"
     },
     "src/features/RegionMatcher.cpp": {
       "role": "index",
@@ -2597,9 +2603,9 @@
     },
     "src/features/include/inferrt/features/DinoRegionSearch.hpp": {
       "role": "index",
-      "sha256": "55db7df88091855d8bd5b54d3a4dcf20c576041b888674dee2da0750de5ad5a6",
-      "size": 25501,
-      "normalized_sha256": "55db7df88091855d8bd5b54d3a4dcf20c576041b888674dee2da0750de5ad5a6"
+      "sha256": "37a9c48f75f0a7ccb1452be8db963091d8749ba048da44785436dafce52876be",
+      "size": 25815,
+      "normalized_sha256": "37a9c48f75f0a7ccb1452be8db963091d8749ba048da44785436dafce52876be"
     },
     "src/features/include/inferrt/features/FeatureConfig.hpp": {
       "role": "index",
@@ -2993,9 +2999,9 @@
     },
     "src/features/priv/dino/DinoEngine.cpp": {
       "role": "index",
-      "sha256": "6282f71fa7cfe66be5ef5c61bc890213c7182501c9b56ae4fc5541d7fc209dfd",
-      "size": 36118,
-      "normalized_sha256": "6282f71fa7cfe66be5ef5c61bc890213c7182501c9b56ae4fc5541d7fc209dfd"
+      "sha256": "03cabce409fea84b25d3294cc7256efc81d6eda489e4826b5d76807a8a13d050",
+      "size": 37202,
+      "normalized_sha256": "03cabce409fea84b25d3294cc7256efc81d6eda489e4826b5d76807a8a13d050"
     },
     "src/features/priv/dino/DinoEngine.hpp": {
       "role": "index",
@@ -5093,9 +5099,9 @@
     },
     "tests/features/TestDinoRegionSearch.cpp": {
       "role": "observe",
-      "sha256": "e4a966d0f06aaaee2acbfaf9ea19188f6569c727c3e62312beb1ab6273d4046b",
-      "size": 89722,
-      "normalized_sha256": "e4a966d0f06aaaee2acbfaf9ea19188f6569c727c3e62312beb1ab6273d4046b"
+      "sha256": "61cebea2b1529972ea2f84e673206e1d0d0081e6354296a3d68b859df7d1ac30",
+      "size": 96434,
+      "normalized_sha256": "61cebea2b1529972ea2f84e673206e1d0d0081e6354296a3d68b859df7d1ac30"
     },
     "tests/features/TestImageCluster.cpp": {
       "role": "observe",
@@ -5525,9 +5531,9 @@
     },
     "tests/python/test_dino_gallery.py": {
       "role": "observe",
-      "sha256": "0f32ed3e7b2e67ed496f55f245adae4a3dde53bfb97a7ec42ed457f269b002fc",
-      "size": 4672,
-      "normalized_sha256": "5fa53973b3ac2cb728821ac60fe02d09c7206a969c9a9dd5f964f3793272880a"
+      "sha256": "f21c346ac1cb9da5ab1c018785f457a284cacf024aabb2ef3bdf3acf22ca30fb",
+      "size": 7619,
+      "normalized_sha256": "f21c346ac1cb9da5ab1c018785f457a284cacf024aabb2ef3bdf3acf22ca30fb"
     },
     "tests/python/test_dino_integration.py": {
       "role": "observe",
