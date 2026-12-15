@@ -37,7 +37,8 @@ enum class TensorLayout
     NCHW,
     NHWC,
     CHW,
-    Opaque,
+    Opaque, // Typed tensor with unspecified axis semantics.
+    RawBytes, // Explicit allocation view, never inferred from U8.
 };
 
 using Layout = TensorLayout;
@@ -335,10 +336,10 @@ struct TensorDesc
         case TensorLayout::CHW:
             return shape.rank() == 3;
         case TensorLayout::NCHW:
-            return shape.rank() == 3 || shape.rank() == 4;
         case TensorLayout::NHWC:
-            return shape.rank() == 4;
+            return shape.rank() == 3 || shape.rank() == 4;
         case TensorLayout::Opaque:
+        case TensorLayout::RawBytes:
             return false;
         }
         return false;
@@ -376,7 +377,7 @@ struct TensorDesc
             throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Tensor '%s' shape must not be empty", name.c_str());
         }
         (void)shape.elementCount();
-        if (layout != TensorLayout::Opaque && !hasGeometry())
+        if (layout != TensorLayout::Opaque && layout != TensorLayout::RawBytes && !hasGeometry())
         {
             throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
                                  "Tensor '%s' shape rank %zu is incompatible with layout", name.c_str(), shape.rank());
@@ -396,11 +397,7 @@ private:
     {
         const bool channel_first = layout == TensorLayout::NCHW || layout == TensorLayout::CHW;
         const bool batched = shape.rank() == 4;
-        if ((layout == TensorLayout::NCHW && !batched && shape.rank() != 3)
-            || (layout == TensorLayout::CHW && shape.rank() != 3)
-            || (layout == TensorLayout::HWC && shape.rank() != 3)
-            || (layout == TensorLayout::NHWC && !batched)
-            || layout == TensorLayout::Opaque)
+        if (!hasGeometry())
         {
             throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
                                  "Tensor layout does not expose image geometry");
@@ -479,7 +476,7 @@ struct BufferView
             {
                 throw irt::Exception(Status::ERROR_INVALID_ARGUMENT, "Opaque buffer size exceeds int64 range");
             }
-            view.desc = TensorDesc{TensorDataType::U8, TensorLayout::Opaque, memory,
+            view.desc = TensorDesc{TensorDataType::U8, TensorLayout::RawBytes, memory,
                                    Shape{static_cast<int64_t>(bytes)}};
         }
         else

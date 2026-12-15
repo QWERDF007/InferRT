@@ -7,8 +7,9 @@ namespace irt {
 
 namespace {
 
-bool matchesExecutionShape(const Shape &buffer_shape, const Shape &declared_shape)
+bool matchesExecutionShape(const BufferView &view, const Shape &declared_shape)
 {
+    const auto &buffer_shape = view.desc.shape;
     if (buffer_shape.empty() || declared_shape.empty())
     {
         return false;
@@ -39,7 +40,9 @@ bool matchesExecutionShape(const Shape &buffer_shape, const Shape &declared_shap
     // the view, but all remaining dimensions still follow the declaration.
     if (declared_shape.rank() == buffer_shape.rank() + 1)
     {
-        return matches_dimensions(buffer_shape, declared_shape, 1);
+        const bool batch_ok = declared_shape[0] < 0
+                           || (declared_shape[0] > 0 && declared_shape[0] <= view.capacity_batch);
+        return batch_ok && matches_dimensions(buffer_shape, declared_shape, 1);
     }
 
     return false;
@@ -117,14 +120,25 @@ std::vector<BufferView> normalizeExecutionBuffers(const std::span<const BufferVi
             throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
                                  "Execution buffer memory kind mismatch: %s", buffer.tensor_name.c_str());
         }
-        if (buffer.desc.layout != TensorLayout::Opaque)
+        if (buffer.desc.layout == TensorLayout::RawBytes)
+        {
+            if (buffer.desc.data_type != TensorDataType::U8 || buffer.desc.shape.rank() != 1
+                || buffer.capacity_batch != 1 || buffer.desc.shape[0] <= 0
+                || buffer.desc.byteSize() != buffer.bytes_per_request)
+                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid raw allocation: %s", buffer.tensor_name.c_str());
+        }
+        else
         {
             if (buffer.desc.data_type != expected.desc.data_type)
             {
                 throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
                                      "Execution buffer data type mismatch: %s", buffer.tensor_name.c_str());
             }
-            if (!matchesExecutionShape(buffer.desc.shape, expected.desc.shape))
+            // Engine represents a scalar per request as [1] plus a separate batch capacity.
+            const bool scalar_batch = expected.desc.shape.rank() == 1 && buffer.desc.shape.rank() == 1
+                                   && buffer.desc.shape[0] == 1 && expected.desc.shape[0] > 0
+                                   && buffer.capacity_batch >= expected.desc.shape[0];
+            if (!scalar_batch && !matchesExecutionShape(buffer, expected.desc.shape))
             {
                 throw irt::Exception(Status::ERROR_INVALID_ARGUMENT,
                                      "Execution buffer shape mismatch: %s", buffer.tensor_name.c_str());

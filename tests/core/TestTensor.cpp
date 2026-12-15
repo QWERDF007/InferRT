@@ -103,6 +103,21 @@ TEST(TensorTest, TensorDescBytesPerRequest)
     EXPECT_THROW(invalid_desc.validate("invalid_tensor"), irt::Exception);
 }
 
+TEST(TensorTest, NhwcSingleAndBatchedGeometry)
+{
+    const TensorDesc sample{TensorDataType::F32, TensorLayout::NHWC, MemoryKind::HOST, 224, 112, 3};
+    const TensorDesc batch{TensorDataType::F32, TensorLayout::NHWC, MemoryKind::HOST, Shape{2, 112, 224, 3}};
+    for (const auto *desc : {&sample, &batch})
+    {
+        ASSERT_NO_THROW(desc->validate("image"));
+        EXPECT_EQ(desc->width(), 224);
+        EXPECT_EQ(desc->height(), 112);
+        EXPECT_EQ(desc->channels(), 3);
+    }
+    EXPECT_EQ(sample.byteSize(), 224U * 112U * 3U * sizeof(float));
+    EXPECT_EQ(batch.byteSize(), 2 * sample.byteSize());
+}
+
 TEST(TensorTest, TensorViewBoundsCheck)
 {
     std::vector<uint8_t> buffer(224 * 224 * 3 * sizeof(float) * 4);
@@ -379,6 +394,19 @@ TEST(ExecutionContractTest, ExecutableModelsAndPlansShareOneCapabilityContract)
     EXPECT_NE(plan.createSession(), nullptr);
 }
 
+TEST(ExecutionContractTest, FixedBatchRequiresEnoughLanesWithDynamicSpatialDimensions)
+{
+    const std::vector<irt::TensorInfo> inputs{
+        {"input", {irt::DType::F32, irt::Layout::NCHW, MemoryKind::HOST, Shape{4, 3, -1, 2}}, irt::TensorIOMode::Input}};
+    const TensorDesc sample{irt::DType::F32, irt::Layout::CHW, MemoryKind::HOST, Shape{3, 5, 2}};
+    std::vector<float> data(4 * sample.elementCount());
+    std::vector<irt::BufferView> views{
+        {data.data(), sample, sample.byteSize(), 3, 4 * sample.byteSize(), "input"}};
+    EXPECT_THROW((void)irt::normalizeExecutionBuffers(views, inputs, {}), irt::Exception);
+    views[0].capacity_batch = 4;
+    EXPECT_NO_THROW((void)irt::normalizeExecutionBuffers(views, inputs, {}));
+}
+
 TEST(ExecutionContractTest, AcceptsConcreteBuffersForDeclaredDynamicDimensions)
 {
     const std::vector<irt::TensorInfo> inputs{
@@ -404,6 +432,16 @@ TEST(ExecutionContractTest, AcceptsConcreteBuffersForDeclaredDynamicDimensions)
     };
 
     const auto normalized = irt::normalizeExecutionBuffers(buffers, inputs, outputs);
+    auto wrong = buffers;
+    wrong[0].desc.layout = irt::TensorLayout::Opaque;
+    wrong[0].desc.data_type = irt::TensorDataType::I32;
+    EXPECT_THROW(irt::normalizeExecutionBuffers(wrong, inputs, outputs), irt::Exception);
+    wrong[0].desc.data_type = irt::TensorDataType::F32;
+    wrong[0].desc.shape = irt::Shape{4, 5, 3, 2};
+    EXPECT_THROW(irt::normalizeExecutionBuffers(wrong, inputs, outputs), irt::Exception);
+    wrong[0].desc.shape = input_desc.shape;
+    wrong[0].capacity_bytes = input_desc.byteSize() - 1;
+    EXPECT_THROW(irt::normalizeExecutionBuffers(wrong, inputs, outputs), irt::Exception);
     ASSERT_EQ(normalized.size(), 2U);
     EXPECT_EQ(normalized[0].tensor_name, "input");
     EXPECT_EQ(normalized[1].tensor_name, "output");
@@ -486,3 +524,38 @@ TEST(HostTensorTest, RejectsTypeMismatchElementMismatchAndInvalidBytes)
 }
 
 } // namespace
+
+TEST(ExecutionContractTest, ScalarOutputCanReuseLargerBatchSlot)
+{
+    float data[4]{};
+    const TensorDesc sample{irt::DType::F32, irt::Layout::Opaque, MemoryKind::HOST, Shape{1}};
+    std::vector<irt::BufferView> views{{data, sample, sizeof(float), 4, sizeof(data), "score"}};
+    for (int batch : {4, 2, 1, 4})
+    {
+        const std::vector<irt::TensorInfo> outputs{
+            {"score", {irt::DType::F32, irt::Layout::Opaque, MemoryKind::HOST, Shape{batch}}, irt::TensorIOMode::Output}};
+        EXPECT_NO_THROW((void)irt::normalizeExecutionBuffers(views, {}, outputs));
+    }
+    views.front().capacity_batch = 1;
+    const std::vector<irt::TensorInfo> pair{
+        {"score", {irt::DType::F32, irt::Layout::Opaque, MemoryKind::HOST, Shape{2}}, irt::TensorIOMode::Output}};
+    EXPECT_THROW((void)irt::normalizeExecutionBuffers(views, {}, pair), irt::Exception);
+}
+
+TEST(ExecutionContractTest, RejectsZeroBatchDeclaredShapeWhileAllowingDynamicBatch)
+{
+    float buf[8]{};
+    const TensorDesc sample{irt::DType::F32, irt::Layout::Opaque, MemoryKind::HOST, Shape{4}};
+    std::vector<irt::BufferView> views{{buf, sample, 4U * sizeof(float), 2, sizeof(buf), "x"}};
+
+    const std::vector<irt::TensorInfo> dynamic_batch{
+        {"x", {irt::DType::F32, irt::Layout::Opaque, MemoryKind::HOST, Shape{-1, 4}}, irt::TensorIOMode::Input}};
+    EXPECT_NO_THROW((void)irt::normalizeExecutionBuffers(views, dynamic_batch, {}));
+
+    const std::vector<irt::TensorInfo> zero_batch{
+        {"x", {irt::DType::F32, irt::Layout::Opaque, MemoryKind::HOST, Shape{0, 4}}, irt::TensorIOMode::Input}};
+    EXPECT_THROW((void)irt::normalizeExecutionBuffers(views, zero_batch, {}), irt::Exception);
+
+    const TensorDesc nhwc_desc{irt::DType::F32, irt::TensorLayout::NHWC, MemoryKind::HOST, 4, 3, 2};
+    EXPECT_NO_THROW(nhwc_desc.validate("nhwc"));
+}

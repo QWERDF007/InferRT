@@ -20,6 +20,31 @@ namespace fs = std::filesystem;
 
 namespace {
 
+struct TrackedStatus
+{
+    bool ok{true};
+    inline static int preprocess_calls{0};
+};
+
+} // namespace
+
+namespace irt::util {
+
+template<> inline bool CheckSucceeded(TrackedStatus status) { return status.ok; }
+template<> inline IRTStatus TranslateError(TrackedStatus status)
+{
+    return status.ok ? IRT_SUCCESS : IRT_ERROR_INVALID_ARGUMENT;
+}
+template<> inline void PreprocessError(TrackedStatus) { ++TrackedStatus::preprocess_calls; }
+template<> inline const char *ToString(TrackedStatus status, const char **)
+{
+    return status.ok ? "OK" : "FAILED";
+}
+
+} // namespace irt::util
+
+namespace {
+
 /**
  * @brief 自动清理的临时目录，避免路径类测试污染系统临时目录。
  */
@@ -312,6 +337,47 @@ TEST(CheckErrorUtilTest, CheckLogReturnsTrueOnSuccessStatus)
     EXPECT_TRUE((IRT_CHECK_LOG(cudaSuccess, "unused")));
     const std::string stderr_text = testing::internal::GetCapturedStderr();
     EXPECT_TRUE(stderr_text.empty());
+}
+
+TEST(CheckErrorUtilTest, SuccessPathSkipsPreprocessErrorAndEmptyFileOmitsColonZero)
+{
+    TrackedStatus::preprocess_calls = 0;
+    EXPECT_NO_THROW({ IRT_CHECK_THROW(TrackedStatus{true}); });
+    EXPECT_TRUE((IRT_CHECK_LOG(TrackedStatus{true}, "ignored")));
+    EXPECT_EQ(TrackedStatus::preprocess_calls, 0);
+
+    testing::internal::CaptureStderr();
+    EXPECT_FALSE((IRT_CHECK_LOG(TrackedStatus{false}, "expected failure")));
+    (void)testing::internal::GetCapturedStderr();
+    EXPECT_EQ(TrackedStatus::preprocess_calls, 1);
+
+    try
+    {
+        irt::util::detail::DoThrow(TrackedStatus{false}, "", 0, "stmt()", "details");
+        FAIL() << "Expected irt::Exception";
+    }
+    catch (const irt::Exception &e)
+    {
+        EXPECT_EQ(std::string(e.what()).find(":0 "), std::string::npos);
+    }
+}
+
+TEST(CheckErrorUtilTest, SuccessCheckPreservesUnrelatedCudaLastError)
+{
+    cudaGetLastError();
+    const cudaError_t invalid_dev = cudaSetDevice(999999);
+    ASSERT_NE(invalid_dev, cudaSuccess);
+    ASSERT_EQ(cudaPeekAtLastError(), invalid_dev);
+
+    EXPECT_NO_THROW({ IRT_CHECK_THROW(cudaSuccess); });
+    EXPECT_EQ(cudaPeekAtLastError(), invalid_dev);
+
+    testing::internal::CaptureStderr();
+    EXPECT_TRUE((IRT_CHECK_LOG(cudaSuccess, "unused")));
+    (void)testing::internal::GetCapturedStderr();
+    EXPECT_EQ(cudaPeekAtLastError(), invalid_dev);
+
+    cudaGetLastError();
 }
 #endif
 

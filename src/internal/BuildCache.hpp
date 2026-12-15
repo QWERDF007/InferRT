@@ -35,17 +35,21 @@ public:
         return hash.value();
     }
 
-    void open(IndexFormat format, uint64_t id, const Path &base = {})
+    enum class Domain { Feature, Model };
+
+    void open(IndexFormat format, uint64_t id, const Path &base = {}, Domain domain = Domain::Feature)
     {
         try
         {
             format_ = format;
             const bool graph = format == IndexFormat::Portable;
-            budget_ = budget(graph ? "INFERRT_GRAPH_CACHE_BYTES" : "INFERRT_FEATURE_CACHE_BYTES");
+            const bool model = domain == Domain::Model;
+            budget_ = budget(graph ? "INFERRT_GRAPH_CACHE_BYTES"
+                                   : model ? "INFERRT_MODEL_CACHE_BYTES" : "INFERRT_FEATURE_CACHE_BYTES");
             if (!budget_)
                 return;
             root_ = (base.empty() ? userDirectory() : std::filesystem::absolute(base)) / "InferRT"
-                  / (graph ? "onnx-v1" : "trt-features-v1") / ("entry-" + std::to_string(id));
+                  / (graph ? "onnx-v1" : model ? "trt-models-v1" : "trt-features-v1") / ("entry-" + std::to_string(id));
             writer_ = IndexGeneration::lockBuild(root_);
             generation_ = IndexGeneration::open(root_, format_);
         }

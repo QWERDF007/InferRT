@@ -139,7 +139,7 @@ template<class T>
 void DoThrow(T error, const char *file, int line, const std::string_view &stmt, const std::string_view &errmsg)
 {
     // 检查是否可以暴露源文件信息
-    if (file != nullptr)
+    if (file != nullptr && file[0] != '\0')
     {
         // 包含文件名和行号的异常消息
         throw Exception(static_cast<Status>(TranslateError(error)), "%s:%d %s", file, line,
@@ -170,7 +170,7 @@ void DoLog(T error, const char *file, int line, const std::string_view &stmt, co
     // TODO: 替换为真正的日志设施
 
     // 检查是否可以暴露源文件信息
-    if (file != nullptr)
+    if (file != nullptr && file[0] != '\0')
     {
         // 输出文件名和行号
         std::cerr << file << ":" << line << ' ';
@@ -204,9 +204,9 @@ void DoLog(T error, const char *file, int line, const std::string_view &stmt, co
         using ::irt::util::PreprocessError;                                                                      \
         using ::irt::util::CheckSucceeded;                                                                       \
         auto status = (STMT);                                                                                    \
-        PreprocessError(status);                                                                                 \
         if (!CheckSucceeded(status))                                                                             \
         {                                                                                                        \
+            PreprocessError(status);                                                                             \
             char buf[IRT_MAX_STATUS_MESSAGE_LENGTH];                                                             \
             ::irt::util::detail::DoThrow(status, IRT_SOURCE_FILE_NAME, IRT_SOURCE_FILE_LINENO,                   \
                                          IRT_OPTIONAL_STRINGIFY(STMT),                                           \
@@ -243,9 +243,9 @@ void DoLog(T error, const char *file, int line, const std::string_view &stmt, co
         using ::irt::util::PreprocessError;                                                                    \
         using ::irt::util::CheckSucceeded;                                                                     \
         auto status = (STMT);                                                                                  \
-        PreprocessError(status);                                                                               \
         if (!CheckSucceeded(status))                                                                           \
         {                                                                                                      \
+            PreprocessError(status);                                                                           \
             char buf[IRT_MAX_STATUS_MESSAGE_LENGTH];                                                           \
             ::irt::util::detail::DoLog(status, IRT_SOURCE_FILE_NAME, IRT_SOURCE_FILE_LINENO,                   \
                                        IRT_OPTIONAL_STRINGIFY(STMT),                                           \

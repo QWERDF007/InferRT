@@ -80,7 +80,7 @@ class ITensorRuntimeSession;
  *   - 缓冲区数量与声明的输入输出总数不匹配，或存在缺失、未知、重复张量名；
  *   - 缓冲区不完整（空指针、``bytes_per_request == 0`` 或 ``capacity_batch <= 0``）；
  *   - ``memory_kind`` 与声明不匹配；
- *   - 非 ``TensorLayout::Opaque`` 视图的 ``data_type`` 或 ``shape`` 与声明不兼容（允许单请求视图省略第 0 维 batch）；
+ *   - 非 ``TensorLayout::RawBytes`` 视图的 ``data_type`` 或 ``shape`` 与声明不兼容（允许单请求视图省略第 0 维 batch）；
  *   - 声明形状为静态且缓冲区可用字节数小于所需字节数。
  */
 INFERRT_CORE_API std::vector<BufferView> normalizeExecutionBuffers(std::span<const BufferView> buffers,

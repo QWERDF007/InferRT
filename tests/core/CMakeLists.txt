@@ -3,5 +3,4 @@ add_inferrt_test(core
         GTest::gtest_main
         GTest::gmock
         inferrt_core
-        vtest
 )
