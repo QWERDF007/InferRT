@@ -190,3 +190,27 @@ TEST(DBSCANTest, RejectsInvalidArguments)
     config.leaf_size   = 0;
     EXPECT_THROW((void)irt::ops::dbscan(samples.data(), 1, 2, config), irt::Exception);
 }
+
+TEST(DBSCANTest, LowDimCosineMixedZeroAndNonZeroVectorsClusterCorrectly)
+{
+    // 5 samples in 2D triggers block4Avx2 over [1..4] containing a zero vector alongside collinear non-zero vectors.
+    const std::vector<float> samples{
+        1.0f, 0.0f,  // 0: +x
+        0.0f, 0.0f,  // 1: zero vector
+        2.0f, 0.0f,  // 2: +x (cosine distance 0 to sample 0)
+        3.0f, 0.0f,  // 3: +x (cosine distance 0 to sample 0)
+        -1.0f, 0.0f, // 4: -x (cosine distance 2 to sample 0)
+    };
+    irt::ops::DBSCANConfig config;
+    config.algorithm   = irt::ops::ClusteringAlgorithm::Brute;
+    config.metric      = irt::ops::ClusteringMetric::Cosine;
+    config.eps         = 0.1f;
+    config.min_samples = 3;
+    const auto result = irt::ops::dbscan(samples.data(), 5, 2, config);
+    ASSERT_EQ(result.labels.size(), 5U);
+    EXPECT_EQ(result.labels[0], 0);
+    EXPECT_EQ(result.labels[1], -1);
+    EXPECT_EQ(result.labels[2], 0);
+    EXPECT_EQ(result.labels[3], 0);
+    EXPECT_EQ(result.labels[4], -1);
+}

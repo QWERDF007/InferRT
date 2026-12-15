@@ -795,11 +795,20 @@ __device__ void hls2bgr_f(float h, float l, float s, float &b, float &g, float &
         float p1 = 2 * l - p2;
 
         h *= hscale;
-        // We need both loops to clamp (e.g. for h == -1e-40).
-        while (h < 0) h += 6;
-        while (h >= 6) h -= 6;
+        if (!isfinite(h))
+        {
+            h = 0.f;
+        }
+        else
+        {
+            h = fmodf(h, 6.f);
+            if (h < 0.f)
+                h += 6.f;
+            if (h >= 6.f)
+                h -= 6.f;
+        }
 
-        sector = __float2int_rd(h);
+        sector = min(max(__float2int_rd(h), 0), 5);
         h -= sector;
 
         tab[0] = p2;

@@ -4,7 +4,7 @@
 #include <inferrt/core/Status.h>
 #include <inferrt/cvcuda/Export.h>
 #include <inferrt/cvcuda/ImagePreprocess.hpp>
-#include <opencv2/opencv.hpp>
+#include <opencv2/core/types.hpp>
 
 namespace irt::cvcuda {
 

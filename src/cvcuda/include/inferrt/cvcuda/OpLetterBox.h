@@ -4,7 +4,7 @@
 #include <inferrt/core/PreprocessSpec.hpp>
 #include <inferrt/core/Status.h>
 #include <inferrt/cvcuda/Export.h>
-#include <opencv2/opencv.hpp>
+#include <opencv2/core/types.hpp>
 
 #include <cstddef>
 #include <cstdint>

@@ -5,7 +5,8 @@
 #include <cuda_runtime.h>
 #include <inferrt/core/Status.h>
 #include <inferrt/cvcuda/Export.h>
-#include <opencv2/opencv.hpp>
+#include <opencv2/core/types.hpp>
+#include <opencv2/imgproc.hpp>
 
 namespace irt::cvcuda {
 

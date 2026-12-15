@@ -204,3 +204,11 @@ TEST(IntegralFunctionEdgeCaseTest, RejectsPotentialUint32SumOverflowBeforeLaunch
     EXPECT_EQ((irt::cvcuda::integral<uint8_t, uint32_t>(&src, &dst, {4096, 4113}, 1, nullptr)),
               IRT_ERROR_INVALID_ARGUMENT);
 }
+
+TEST(IntegralFunctionEdgeCaseTest, RejectsWidthOverflowForFloatIntegral)
+{
+    float src{};
+    float dst{};
+    EXPECT_EQ((irt::cvcuda::integral<float, float>(&src, &dst, {std::numeric_limits<int>::max(), 3}, 1, nullptr)),
+              IRT_ERROR_INVALID_ARGUMENT);
+}

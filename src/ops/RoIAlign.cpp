@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <vector>
 
 namespace irt::ops {
 namespace {
@@ -48,69 +49,21 @@ size_t outputElementCount(int64_t num_rois, int64_t channels, int pooled_height,
     return count;
 }
 
-float bilinearInterpolate(const float *input, int64_t batch, int64_t channel, int64_t channels, int64_t height,
-                          int64_t width, float y, float x)
+struct YSample
 {
-    y = std::max(y, 0.0f);
-    x = std::max(x, 0.0f);
+    size_t row_low;
+    size_t row_high;
+    float  hy;
+    float  ly;
+};
 
-    int64_t y_low = static_cast<int64_t>(y);
-    int64_t x_low = static_cast<int64_t>(x);
-
-    int64_t y_high = 0;
-    if (y_low >= height - 1)
-    {
-        y_low  = height - 1;
-        y_high = height - 1;
-    }
-    else
-    {
-        y_high = y_low + 1;
-    }
-
-    int64_t x_high = 0;
-    if (x_low >= width - 1)
-    {
-        x_low  = width - 1;
-        x_high = width - 1;
-    }
-    else
-    {
-        x_high = x_low + 1;
-    }
-
-    const float ly = y - static_cast<float>(y_low);
-    const float lx = x - static_cast<float>(x_low);
-    const float hy = 1.0f - ly;
-    const float hx = 1.0f - lx;
-
-    const size_t batch_offset = irt::checkedSizeMul(irt::checkedInt64ToSize(batch, "RoIAlign batch index"),
-                                                    irt::checkedInt64ToSize(channels, "RoIAlign channels"),
-                                                    "RoIAlign input batch offset");
-    const size_t channel_offset = irt::checkedSizeAdd(batch_offset,
-                                                      irt::checkedInt64ToSize(channel, "RoIAlign channel index"),
-                                                      "RoIAlign input channel offset");
-    const size_t spatial = irt::checkedSizeMul(irt::checkedInt64ToSize(height, "RoIAlign height"),
-                                               irt::checkedInt64ToSize(width, "RoIAlign width"),
-                                               "RoIAlign input plane");
-    const size_t base = irt::checkedSizeMul(channel_offset, spatial, "RoIAlign input offset");
-    const auto   at   = [&](int64_t iy, int64_t ix) -> float
-    {
-        const size_t row = irt::checkedSizeMul(irt::checkedInt64ToSize(iy, "RoIAlign y index"),
-                                               irt::checkedInt64ToSize(width, "RoIAlign width"),
-                                               "RoIAlign row offset");
-        const size_t offset = irt::checkedSizeAdd(row, irt::checkedInt64ToSize(ix, "RoIAlign x index"),
-                                                  "RoIAlign pixel offset");
-        return input[irt::checkedSizeAdd(base, offset, "RoIAlign input index")];
-    };
-
-    const float v1 = at(y_low, x_low);
-    const float v2 = at(y_low, x_high);
-    const float v3 = at(y_high, x_low);
-    const float v4 = at(y_high, x_high);
-
-    return hy * hx * v1 + hy * lx * v2 + ly * hx * v3 + ly * lx * v4;
-}
+struct XSample
+{
+    size_t x_low;
+    size_t x_high;
+    float  hx;
+    float  lx;
+};
 
 int adaptiveGridSize(float roi_size, int pooled_size)
 {
@@ -202,14 +155,26 @@ void RoIAlign::forward(const float *input, const int64_t input_shape[4], const f
         return;
     }
 
+    const size_t height_sz = irt::checkedInt64ToSize(height, "RoIAlign height");
+    const size_t width_sz  = irt::checkedInt64ToSize(width, "RoIAlign width");
+    const size_t spatial   = irt::checkedSizeMul(height_sz, width_sz, "RoIAlign input plane");
+    const size_t channels_sz = irt::checkedInt64ToSize(channels, "RoIAlign channels");
+    const size_t batch_stride = irt::checkedSizeMul(channels_sz, spatial, "RoIAlign input batch offset");
+    (void)irt::checkedSizeMul(irt::checkedInt64ToSize(batches, "RoIAlign batches"), batch_stride,
+                              "RoIAlign input buffer");
+    (void)irt::checkedSizeMul(irt::checkedInt64ToSize(num_rois, "RoIAlign ROI count"), 5U, "RoIAlign ROI buffer");
+    const size_t pooled_plane = irt::checkedSizeMul(static_cast<size_t>(pooled_height_),
+                                                    static_cast<size_t>(pooled_width_), "RoIAlign pooled plane");
+
     const bool  exact_sampling = sampling_ratio_ > 0;
     const float offset         = aligned_ ? 0.5f : 0.0f;
 
+    std::vector<YSample> y_samples;
+    std::vector<XSample> x_samples;
+
     for (int64_t roi_index = 0; roi_index < num_rois; ++roi_index)
     {
-        const float *roi = rois
-                         + irt::checkedSizeMul(irt::checkedInt64ToSize(roi_index, "RoIAlign ROI index"), 5U,
-                                               "RoIAlign ROI offset");
+        const float *roi = rois + static_cast<size_t>(roi_index) * 5U;
         for (int i = 0; i < 5; ++i)
         {
             if (!std::isfinite(roi[i]))
@@ -249,42 +214,108 @@ void RoIAlign::forward(const float *input, const int64_t input_shape[4], const f
         const size_t grid_count = irt::checkedSizeProduct({static_cast<size_t>(std::max(grid_h, 0)),
                                                            static_cast<size_t>(std::max(grid_w, 0))},
                                                           "RoIAlign sampling grid");
-        const size_t count = std::max(grid_count, static_cast<size_t>(1));
+        const size_t count     = std::max(grid_count, static_cast<size_t>(1));
+        const float  inv_count = 1.0f / static_cast<float>(count);
 
         const int loop_grid_h = std::max(grid_h, 0);
         const int loop_grid_w = std::max(grid_w, 0);
 
-        for (int64_t channel = 0; channel < channels; ++channel)
+        float *const roi_out_base = output + static_cast<size_t>(roi_index) * channels_sz * pooled_plane;
+        if (loop_grid_h == 0 || loop_grid_w == 0)
         {
+            std::fill_n(roi_out_base, channels_sz * pooled_plane, 0.0f);
+            continue;
+        }
+
+        y_samples.resize(static_cast<size_t>(pooled_height_) * static_cast<size_t>(loop_grid_h));
+        x_samples.resize(static_cast<size_t>(pooled_width_) * static_cast<size_t>(loop_grid_w));
+
+        const float bin_step_h = bin_size_h / static_cast<float>(grid_h);
+        const float bin_step_w = bin_size_w / static_cast<float>(grid_w);
+
+        for (int ph = 0; ph < pooled_height_; ++ph)
+        {
+            const float ph_base = roi_start_h + static_cast<float>(ph) * bin_size_h;
+            for (int iy = 0; iy < loop_grid_h; ++iy)
+            {
+                const float y_raw = std::max(ph_base + (static_cast<float>(iy) + 0.5f) * bin_step_h, 0.0f);
+                size_t      y_low{};
+                size_t      y_high{};
+                float       ly{};
+                if (y_raw >= static_cast<float>(height - 1))
+                {
+                    y_low  = height_sz - 1U;
+                    y_high = height_sz - 1U;
+                    ly     = y_raw - static_cast<float>(height - 1);
+                }
+                else
+                {
+                    const auto yi = static_cast<size_t>(y_raw);
+                    y_low         = yi;
+                    y_high        = yi + 1U;
+                    ly            = y_raw - static_cast<float>(yi);
+                }
+                y_samples[static_cast<size_t>(ph) * static_cast<size_t>(loop_grid_h) + static_cast<size_t>(iy)]
+                    = YSample{y_low * width_sz, y_high * width_sz, 1.0f - ly, ly};
+            }
+        }
+
+        for (int pw = 0; pw < pooled_width_; ++pw)
+        {
+            const float pw_base = roi_start_w + static_cast<float>(pw) * bin_size_w;
+            for (int ix = 0; ix < loop_grid_w; ++ix)
+            {
+                const float x_raw = std::max(pw_base + (static_cast<float>(ix) + 0.5f) * bin_step_w, 0.0f);
+                size_t      x_low{};
+                size_t      x_high{};
+                float       lx{};
+                if (x_raw >= static_cast<float>(width - 1))
+                {
+                    x_low  = width_sz - 1U;
+                    x_high = width_sz - 1U;
+                    lx     = x_raw - static_cast<float>(width - 1);
+                }
+                else
+                {
+                    const auto xi = static_cast<size_t>(x_raw);
+                    x_low         = xi;
+                    x_high        = xi + 1U;
+                    lx            = x_raw - static_cast<float>(xi);
+                }
+                x_samples[static_cast<size_t>(pw) * static_cast<size_t>(loop_grid_w) + static_cast<size_t>(ix)]
+                    = XSample{x_low, x_high, 1.0f - lx, lx};
+            }
+        }
+
+        const float *const batch_ptr = input + static_cast<size_t>(roi_batch_ind) * batch_stride;
+        for (size_t channel = 0; channel < channels_sz; ++channel)
+        {
+            const float *const channel_ptr = batch_ptr + channel * spatial;
+            float             *out_ptr     = roi_out_base + channel * pooled_plane;
             for (int ph = 0; ph < pooled_height_; ++ph)
             {
+                const YSample *const y_bin = y_samples.data() + static_cast<size_t>(ph) * static_cast<size_t>(loop_grid_h);
                 for (int pw = 0; pw < pooled_width_; ++pw)
                 {
+                    const XSample *const x_bin
+                        = x_samples.data() + static_cast<size_t>(pw) * static_cast<size_t>(loop_grid_w);
                     float sum = 0.0f;
                     for (int iy = 0; iy < loop_grid_h; ++iy)
                     {
-                        const float y = roi_start_h + static_cast<float>(ph) * bin_size_h
-                                      + (static_cast<float>(iy) + 0.5f) * bin_size_h / static_cast<float>(grid_h);
+                        const YSample ys     = y_bin[iy];
+                        const float  *row_lo = channel_ptr + ys.row_low;
+                        const float  *row_hi = channel_ptr + ys.row_high;
                         for (int ix = 0; ix < loop_grid_w; ++ix)
                         {
-                            const float x = roi_start_w + static_cast<float>(pw) * bin_size_w
-                                          + (static_cast<float>(ix) + 0.5f) * bin_size_w / static_cast<float>(grid_w);
-                            sum += bilinearInterpolate(input, roi_batch_ind, channel, channels, height, width, y, x);
+                            const XSample xs = x_bin[ix];
+                            const float   v1 = row_lo[xs.x_low];
+                            const float   v2 = row_lo[xs.x_high];
+                            const float   v3 = row_hi[xs.x_low];
+                            const float   v4 = row_hi[xs.x_high];
+                            sum += ys.hy * xs.hx * v1 + ys.hy * xs.lx * v2 + ys.ly * xs.hx * v3 + ys.ly * xs.lx * v4;
                         }
                     }
-
-                    size_t out_index = irt::checkedSizeMul(
-                        irt::checkedInt64ToSize(roi_index, "RoIAlign ROI index"),
-                        irt::checkedInt64ToSize(channels, "RoIAlign channels"), "RoIAlign output index");
-                    out_index = irt::checkedSizeAdd(out_index, irt::checkedInt64ToSize(channel, "RoIAlign channel"),
-                                                    "RoIAlign output index");
-                    out_index = irt::checkedSizeMul(out_index, static_cast<size_t>(pooled_height_),
-                                                    "RoIAlign output index");
-                    out_index = irt::checkedSizeAdd(out_index, static_cast<size_t>(ph), "RoIAlign output index");
-                    out_index = irt::checkedSizeMul(out_index, static_cast<size_t>(pooled_width_),
-                                                    "RoIAlign output index");
-                    out_index = irt::checkedSizeAdd(out_index, static_cast<size_t>(pw), "RoIAlign output index");
-                    output[out_index] = sum / static_cast<float>(count);
+                    *out_ptr++ = sum * inv_count;
                 }
             }
         }

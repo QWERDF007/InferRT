@@ -36,6 +36,7 @@ public:
     [[nodiscard]] IRTStatus operator()(const float *d_boxes, const float *d_scores, int64_t *d_keep,
                                        int *d_keep_count, int num_boxes, float iou_threshold,
                                        cudaStream_t stream = nullptr);
+    // Low-level tensor contract: d_boxes has shape [num_boxes, 4] in row-major xyxy (x1, y1, x2, y2).
 
     /** Returns allocation/reuse counters for the current workspace. */
     [[nodiscard]] NMSWorkspaceStats workspaceStats() const noexcept;

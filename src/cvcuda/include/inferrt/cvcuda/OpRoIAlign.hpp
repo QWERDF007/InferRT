@@ -5,7 +5,7 @@
 #include <cuda_runtime.h>
 #include <inferrt/core/Status.h>
 #include <inferrt/cvcuda/Export.h>
-#include <opencv2/opencv.hpp>
+#include <opencv2/core/types.hpp>
 
 namespace irt::cvcuda {
 
@@ -22,6 +22,7 @@ public:
     RoIAlign(RoIAlign &&) noexcept;
     RoIAlign &operator=(RoIAlign &&) noexcept;
 
+    /// Low-level tensor contract: d_rois has shape [num_rois, 5] as row-major [batch_index, x1, y1, x2, y2] (xyxy).
     [[nodiscard]] IRTStatus operator()(const float *d_input, const float *d_rois, float *d_output, int batches,
                                        int channels, cv::Size input_size, int num_rois,
                                        cudaStream_t stream = nullptr);

@@ -1099,13 +1099,15 @@ __global__ void resize_nearest_bitexact_kernel(const uint8_t *src, uint8_t *dst,
     dst_coord.x = dsize.left + idx % dsize.width;
     dst_coord.y = dsize.top + idx / dsize.width;
 
-    // 16 位定点缩放因子：((src_size << 16) + dst_size/2) / dst_size
-    const int2 ifactor  = {((ssize.x << 16) + dsize.full_width / 2) / dsize.full_width, ((ssize.y << 16) + dsize.full_height / 2) / dsize.full_height};
-    const int2 ifactor0 = {ifactor.x / 2 - 1, ifactor.y / 2 - 1}; // 偏移修正（使用中心像素坐标）
+    // 16 位定点缩放因子（用 64 位整数避免宽图移位和乘法溢出）
+    const int64_t ifactor_x  = ((static_cast<int64_t>(ssize.x) << 16) + dsize.full_width / 2) / dsize.full_width;
+    const int64_t ifactor_y  = ((static_cast<int64_t>(ssize.y) << 16) + dsize.full_height / 2) / dsize.full_height;
+    const int64_t ifactor0_x = ifactor_x / 2 - 1;
+    const int64_t ifactor0_y = ifactor_y / 2 - 1;
 
     int2 s;
-    s.x = min((ifactor.x * dst_coord.x + ifactor0.x) >> 16, ssize.x - 1);
-    s.y = min((ifactor.y * dst_coord.y + ifactor0.y) >> 16, ssize.y - 1);
+    s.x = static_cast<int>((ifactor_x * dst_coord.x + ifactor0_x) >> 16);
+    s.y = static_cast<int>((ifactor_y * dst_coord.y + ifactor0_y) >> 16);
 
     // OpenCV 特殊处理：2x 和 10x 缩放时额外偏移 +1
     if (scale.x == 2 || scale.x == 10)
@@ -1118,8 +1120,12 @@ __global__ void resize_nearest_bitexact_kernel(const uint8_t *src, uint8_t *dst,
         s.y += 1;
     }
 
-    const int src_base = s.y * sstride + s.x * CH;
-    const int dst_base = (dst_coord.y - dsize.top) * dstride + (dst_coord.x - dsize.left) * CH;
+    s.x = max(0, min(s.x, ssize.x - 1));
+    s.y = max(0, min(s.y, ssize.y - 1));
+
+    const int64_t src_base = static_cast<int64_t>(s.y) * sstride + static_cast<int64_t>(s.x) * CH;
+    const int64_t dst_base = static_cast<int64_t>(dst_coord.y - dsize.top) * dstride
+                           + static_cast<int64_t>(dst_coord.x - dsize.left) * CH;
 
 #pragma unroll
     for (int i = 0; i < CH; ++i)

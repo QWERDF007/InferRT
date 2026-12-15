@@ -819,3 +819,53 @@ TEST(ResizeFunctionTest, PitchedSubimagesPreserveDestinationGuardPixels)
     cudaFree(src);
     cudaFree(dst);
 }
+
+TEST(ResizeFunctionTest, NearestExactWideImageDoesNotOverflowFixedPoint)
+{
+    // First check against OpenCV at 16384 (where OpenCV's own 32-bit int does not overflow yet).
+    {
+        const int src_w = 16384, dst_w = 8192;
+        cv::Mat src(1, src_w, CV_8UC1);
+        cv::RNG(17).fill(src, cv::RNG::UNIFORM, 0, 256);
+        cv::Mat ref;
+        cv::resize(src, ref, cv::Size(dst_w, 1), 0, 0, cv::INTER_NEAREST_EXACT);
+
+        uint8_t *d_src = nullptr, *d_dst = nullptr;
+        ASSERT_EQ(cudaMalloc(&d_src, src_w), cudaSuccess);
+        ASSERT_EQ(cudaMalloc(&d_dst, dst_w), cudaSuccess);
+        ASSERT_EQ(cudaMemcpy(d_src, src.data, src_w, cudaMemcpyHostToDevice), cudaSuccess);
+        ASSERT_TRUE(AssertInferRTSuccess(
+            irt::cvcuda::resize<uint8_t>(d_src, d_dst, cv::Size(src_w, 1), cv::Size(dst_w, 1), 1,
+                                         cv::INTER_NEAREST_EXACT, nullptr)));
+        ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+        cv::Mat dst(1, dst_w, CV_8UC1);
+        ASSERT_EQ(cudaMemcpy(dst.data, d_dst, dst_w, cudaMemcpyDeviceToHost), cudaSuccess);
+        cudaFree(d_src);
+        cudaFree(d_dst);
+        EXPECT_EQ(cv::norm(dst, ref, cv::NORM_INF), 0);
+    }
+
+    // At 32768 -> 16384, (src_w << 16) overflows 32-bit int; verify exact 2x nearest mapping.
+    const int src_w = 32768, dst_w = 16384;
+    cv::Mat src(1, src_w, CV_8UC1);
+    cv::RNG(19).fill(src, cv::RNG::UNIFORM, 0, 256);
+
+    uint8_t *d_src = nullptr, *d_dst = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_src, src_w), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_dst, dst_w), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_src, src.data, src_w, cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_TRUE(AssertInferRTSuccess(
+        irt::cvcuda::resize<uint8_t>(d_src, d_dst, cv::Size(src_w, 1), cv::Size(dst_w, 1), 1,
+                                     cv::INTER_NEAREST_EXACT, nullptr)));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+
+    cv::Mat dst(1, dst_w, CV_8UC1);
+    ASSERT_EQ(cudaMemcpy(dst.data, d_dst, dst_w, cudaMemcpyDeviceToHost), cudaSuccess);
+    cudaFree(d_src);
+    cudaFree(d_dst);
+    for (int x = 0; x < dst_w; ++x)
+    {
+        ASSERT_EQ(dst.at<uint8_t>(0, x), src.at<uint8_t>(0, std::min(2 * x + 1, src_w - 1))) << "x=" << x;
+    }
+}

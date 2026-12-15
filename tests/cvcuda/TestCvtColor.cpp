@@ -194,3 +194,29 @@ TEST(CvtColorStatus, MovedFromSetsLastError)
     EXPECT_EQ(irt::GetLastErrorMessage(message, sizeof(message)), IRT_ERROR_NOT_IMPLEMENTED);
     EXPECT_NE(message[0], '\0');
 }
+
+TEST(CvtColorFunctionEdgeCaseTest, Hls2BgrHandlesNonfiniteHueWithoutHanging)
+{
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float host_src[9]{
+        inf, 0.5f, 1.0f,
+        -inf, 0.5f, 1.0f,
+        nan, 0.5f, 1.0f,
+    };
+    float *d_src = nullptr, *d_dst = nullptr;
+    ASSERT_EQ(cudaMalloc(&d_src, sizeof(host_src)), cudaSuccess);
+    ASSERT_EQ(cudaMalloc(&d_dst, sizeof(host_src)), cudaSuccess);
+    ASSERT_EQ(cudaMemcpy(d_src, host_src, sizeof(host_src), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_TRUE(AssertInferRTSuccess(
+        irt::cvcuda::cvtColor<float>(d_src, d_dst, cv::Size(3, 1), cv::COLOR_HLS2BGR, nullptr)));
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    float host_dst[9]{};
+    ASSERT_EQ(cudaMemcpy(host_dst, d_dst, sizeof(host_dst), cudaMemcpyDeviceToHost), cudaSuccess);
+    cudaFree(d_src);
+    cudaFree(d_dst);
+    for (float v : host_dst)
+    {
+        EXPECT_TRUE(std::isfinite(v));
+    }
+}
