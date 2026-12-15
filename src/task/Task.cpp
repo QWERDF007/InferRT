@@ -90,6 +90,12 @@ const Detector &Task::detector() const
     return *state_->detector;
 }
 
+search::RoiGallery::Snapshot Task::gallerySnapshot() const
+{
+    require(bool(state_->gallery), "Incomplete detection and retrieval task");
+    return state_->gallery->snapshot();
+}
+
 std::string Task::explain() const
 {
     auto size = detector().inputSize();
@@ -107,15 +113,22 @@ Task::Result Task::run(const cv::Mat &image) const
 
 std::vector<Task::Result> Task::runBatch(std::span<const cv::Mat> frames) const
 {
-    (void)detector();
+    auto snap = gallerySnapshot();
     if (frames.empty())
         return {};
-    return retrieve(frames, state_->detector->detectBatch(frames));
+    return retrieve(frames, state_->detector->detectBatch(frames), snap);
 }
 
 std::vector<Task::Result> Task::retrieve(std::span<const cv::Mat> frames, std::vector<Detections> detections) const
 {
+    return retrieve(frames, std::move(detections), gallerySnapshot());
+}
+
+std::vector<Task::Result> Task::retrieve(std::span<const cv::Mat> frames, std::vector<Detections> detections,
+                                         const search::RoiGallery::Snapshot &snapshot) const
+{
     require(state_->gallery && frames.size() == detections.size(), "Expected one detection list per frame");
+    require(snapshot.generationId() != nullptr, "Expected a valid gallery snapshot");
     std::vector<Result>  results(frames.size());
     std::vector<cv::Mat> crops;
     for (size_t i = 0; i < frames.size(); ++i)
@@ -131,7 +144,7 @@ std::vector<Task::Result> Task::retrieve(std::span<const cv::Mat> frames, std::v
     if (crops.empty())
         return results;
 
-    auto   rows  = state_->gallery->searchBatch(crops, state_->k);
+    auto   rows  = state_->gallery->searchBatch(snapshot, crops, state_->k);
     size_t index = 0;
     for (auto &frame : results)
         for (auto &object : frame) object.hits = std::move(rows.at(index++));

@@ -41,7 +41,9 @@ public:
     [[nodiscard]] TaskRequest                   submit(const cv::Mat &image, std::chrono::milliseconds deadline = {});
     [[nodiscard]] engine::EngineMetricsSnapshot metrics() const;
     [[nodiscard]] bool                          is_open() const noexcept;
-    void                                close();
+    /// Idempotently closes the stream and waits for any concurrent closer; stops accepting new submissions,
+    /// drains all accepted non-cancelled, non-expired requests through detection and retrieval, and joins the worker.
+    void                                        close();
 
 private:
     class Impl;

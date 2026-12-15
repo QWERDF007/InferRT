@@ -12,17 +12,33 @@
 
 namespace irt {
 
+namespace {
+enum class RequestLifecycle : uint8_t
+{
+    Active    = 0,
+    Cancelled = 1,
+    Completed = 2,
+};
+
+enum class CloseState : uint8_t
+{
+    Open    = 0,
+    Closing = 1,
+    Closed  = 2,
+};
+} // namespace
+
 struct TaskRequest::State
 {
-    engine::ImageRequest<Detections> detection;
-    std::shared_future<Task::Result> future;
-    std::shared_ptr<std::atomic<bool>> cancelled;
+    engine::ImageRequest<Detections>      detection;
+    std::shared_future<Task::Result>      future;
+    std::shared_ptr<std::atomic<uint8_t>> lifecycle;
 
     State(engine::ImageRequest<Detections> det, std::shared_future<Task::Result> fut,
-          std::shared_ptr<std::atomic<bool>> cancel_flag)
+          std::shared_ptr<std::atomic<uint8_t>> req_lifecycle)
         : detection(std::move(det))
         , future(std::move(fut))
-        , cancelled(std::move(cancel_flag))
+        , lifecycle(std::move(req_lifecycle))
     {
     }
 };
@@ -39,9 +55,14 @@ uint64_t TaskRequest::id() const noexcept
 
 bool TaskRequest::cancel() const
 {
-    const bool already_cancelled = state_->cancelled->exchange(true, std::memory_order_acq_rel);
-    const bool det_cancelled     = state_->detection.cancel();
-    return det_cancelled || !already_cancelled;
+    uint8_t expected = static_cast<uint8_t>(RequestLifecycle::Active);
+    if (!state_->lifecycle->compare_exchange_strong(
+            expected, static_cast<uint8_t>(RequestLifecycle::Cancelled), std::memory_order_acq_rel))
+    {
+        return false;
+    }
+    (void)state_->detection.cancel();
+    return true;
 }
 
 bool TaskRequest::done() const
@@ -64,12 +85,13 @@ class TaskStream::Impl
 public:
     struct WorkItem
     {
-        std::shared_ptr<const cv::Mat>                   frame;
-        std::optional<engine::ImageRequest<Detections>>  detection;
-        std::shared_ptr<std::atomic<bool>>               cancelled;
-        std::chrono::steady_clock::time_point start;
-        std::chrono::milliseconds          deadline;
-        std::promise<Task::Result>         promise;
+        std::shared_ptr<const cv::Mat>                  frame;
+        std::optional<engine::ImageRequest<Detections>> detection;
+        std::shared_ptr<std::atomic<uint8_t>>           lifecycle;
+        search::RoiGallery::Snapshot                    snapshot;
+        std::chrono::steady_clock::time_point           start;
+        std::chrono::milliseconds                       deadline;
+        std::promise<Task::Result>                      promise;
     };
 
     Impl(Task t, engine::ImageStreamOptions options)
@@ -94,28 +116,53 @@ public:
             || deadline > std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::microseconds::max()))
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid task deadline");
 
+        search::RoiGallery::Snapshot snapshot;
+        {
+            std::lock_guard lock(mutex);
+            if (close_state != CloseState::Open)
+                throw Exception(Status::INVALID_OPERATION, "Task stream is closed");
+            std::erase_if(inflight, [](const TaskRequest &r) { return r.done(); });
+            if (inflight.size() + reserved_inflight >= limit)
+                throw Exception(Status::NOT_READY, "Task stream reached max_inflight");
+            ++reserved_inflight;
+            snapshot = task.gallerySnapshot();
+        }
+        struct ReserveGuard
+        {
+            Impl *self;
+            bool  active{true};
+            ~ReserveGuard()
+            {
+                if (active)
+                {
+                    std::lock_guard lock(self->mutex);
+                    --self->reserved_inflight;
+                }
+            }
+        } guard{this};
+
         auto frame     = std::make_shared<const cv::Mat>(image.clone());
-        auto cancelled = std::make_shared<std::atomic<bool>>(false);
+        auto lifecycle = std::make_shared<std::atomic<uint8_t>>(static_cast<uint8_t>(RequestLifecycle::Active));
         auto work      = std::make_shared<WorkItem>();
-        work->frame     = frame;
-        work->cancelled = cancelled;
+        work->frame     = std::move(frame);
+        work->lifecycle = lifecycle;
+        work->snapshot  = std::move(snapshot);
         work->start     = std::chrono::steady_clock::now();
         work->deadline  = deadline;
         auto future     = work->promise.get_future().share();
 
         std::lock_guard lock(mutex);
-        if (closed.load(std::memory_order_acquire))
+        if (close_state != CloseState::Open)
             throw Exception(Status::INVALID_OPERATION, "Task stream is closed");
-        std::erase_if(inflight, [](const TaskRequest &r) { return r.done(); });
-        if (inflight.size() >= limit)
-            throw Exception(Status::NOT_READY, "Task stream reached max_inflight");
 
-        auto detection  = stream.submit(*frame, deadline);
+        auto detection = stream.submit(*work->frame, deadline);
         work->detection.emplace(detection);
-        auto request    = TaskRequest(std::make_shared<TaskRequest::State>(
-            std::move(detection), std::move(future), std::move(cancelled)));
+        auto request = TaskRequest(
+            std::make_shared<TaskRequest::State>(std::move(detection), std::move(future), std::move(lifecycle)));
         work_queue.push_back(std::move(work));
         inflight.push_back(request);
+        --reserved_inflight;
+        guard.active = false;
         cv.notify_one();
         return request;
     }
@@ -127,22 +174,26 @@ public:
 
     bool isOpen() const noexcept
     {
-        return !closed.load(std::memory_order_acquire);
+        return open_.load(std::memory_order_acquire);
     }
 
     void close()
     {
         {
-            std::lock_guard lock(mutex);
-            if (!closed.exchange(true, std::memory_order_acq_rel))
+            std::unique_lock lock(mutex);
+            if (close_state == CloseState::Closed)
+                return;
+            if (close_state == CloseState::Closing)
             {
-                // Keep lock released while closing detection stream so pending futures finish.
-            }
-            else if (!worker.joinable())
-            {
-                inflight.clear();
+                if (worker.get_id() == std::this_thread::get_id())
+                    return;
+                close_cv.wait(lock, [this] { return close_state == CloseState::Closed; });
                 return;
             }
+            if (worker.get_id() == std::this_thread::get_id())
+                throw Exception(Status::INVALID_OPERATION, "Cannot close TaskStream from its own worker thread");
+            close_state = CloseState::Closing;
+            open_.store(false, std::memory_order_release);
         }
         stream.close();
         {
@@ -152,11 +203,20 @@ public:
         cv.notify_all();
         if (worker.joinable())
             worker.join();
-        std::lock_guard lock(mutex);
-        inflight.clear();
+        {
+            std::lock_guard lock(mutex);
+            inflight.clear();
+            close_state = CloseState::Closed;
+        }
+        close_cv.notify_all();
     }
 
 private:
+    static bool isCancelled(const WorkItem &item) noexcept
+    {
+        return item.lifecycle->load(std::memory_order_acquire) == static_cast<uint8_t>(RequestLifecycle::Cancelled);
+    }
+
     static bool isExpired(const WorkItem &item) noexcept
     {
         return item.deadline.count() > 0 && std::chrono::steady_clock::now() - item.start >= item.deadline;
@@ -164,6 +224,21 @@ private:
 
     static void failItem(WorkItem &item, std::exception_ptr ex) noexcept
     {
+        uint8_t expected = static_cast<uint8_t>(RequestLifecycle::Active);
+        (void)item.lifecycle->compare_exchange_strong(
+            expected, static_cast<uint8_t>(RequestLifecycle::Completed), std::memory_order_acq_rel);
+        if (expected == static_cast<uint8_t>(RequestLifecycle::Cancelled))
+        {
+            try
+            {
+                item.promise.set_exception(
+                    std::make_exception_ptr(Exception(Status::INVALID_OPERATION, "Task cancelled")));
+            }
+            catch (...)
+            {
+            }
+            return;
+        }
         try
         {
             item.promise.set_exception(std::move(ex));
@@ -173,9 +248,27 @@ private:
         }
     }
 
+    static void completeValue(WorkItem &item, Task::Result &&value) noexcept
+    {
+        uint8_t expected = static_cast<uint8_t>(RequestLifecycle::Active);
+        if (item.lifecycle->compare_exchange_strong(
+                expected, static_cast<uint8_t>(RequestLifecycle::Completed), std::memory_order_acq_rel))
+        {
+            try
+            {
+                item.promise.set_value(std::move(value));
+            }
+            catch (...)
+            {
+            }
+            return;
+        }
+        failItem(item, std::make_exception_ptr(Exception(Status::INVALID_OPERATION, "Task cancelled")));
+    }
+
     void processSingleFallback(const std::shared_ptr<WorkItem> &item, Detections &&dets)
     {
-        if (item->cancelled->load(std::memory_order_acquire))
+        if (isCancelled(*item))
         {
             failItem(*item, std::make_exception_ptr(Exception(Status::INVALID_OPERATION, "Task cancelled")));
             return;
@@ -189,8 +282,8 @@ private:
         {
             std::vector<Detections> single_det;
             single_det.push_back(std::move(dets));
-            auto rows = task.retrieve({item->frame.get(), 1}, std::move(single_det));
-            if (item->cancelled->load(std::memory_order_acquire))
+            auto rows = task.retrieve({item->frame.get(), 1}, std::move(single_det), item->snapshot);
+            if (isCancelled(*item))
             {
                 failItem(*item, std::make_exception_ptr(Exception(Status::INVALID_OPERATION, "Task cancelled")));
                 return;
@@ -200,7 +293,7 @@ private:
                 failItem(*item, std::make_exception_ptr(Exception(Status::NOT_READY, "Task deadline expired")));
                 return;
             }
-            item->promise.set_value(std::move(rows.front()));
+            completeValue(*item, std::move(rows.front()));
         }
         catch (...)
         {
@@ -242,7 +335,7 @@ private:
                 try
                 {
                     auto dets = item->detection->result();
-                    if (item->cancelled->load(std::memory_order_acquire))
+                    if (isCancelled(*item))
                     {
                         failItem(*item, std::make_exception_ptr(Exception(Status::INVALID_OPERATION, "Task cancelled")));
                         return;
@@ -268,7 +361,9 @@ private:
                 std::vector<std::shared_ptr<WorkItem>> extra;
                 {
                     std::lock_guard lock(mutex);
-                    while (extra.size() + 1 < max_batch && !work_queue.empty() && work_queue.front()->detection->done())
+                    while (extra.size() + 1 < max_batch && !work_queue.empty()
+                           && work_queue.front()->snapshot.generationId() == items.front()->snapshot.generationId()
+                           && work_queue.front()->detection->done())
                     {
                         extra.push_back(std::move(work_queue.front()));
                         work_queue.pop_front();
@@ -299,11 +394,11 @@ private:
 
             try
             {
-                auto rows = task.retrieve(frames, std::move(dets));
+                auto rows = task.retrieve(frames, std::move(dets), ready.front().item->snapshot);
                 for (size_t i = 0; i < ready.size(); ++i)
                 {
                     auto &item = *ready[i].item;
-                    if (item.cancelled->load(std::memory_order_acquire))
+                    if (isCancelled(item))
                     {
                         failItem(item, std::make_exception_ptr(Exception(Status::INVALID_OPERATION, "Task cancelled")));
                         continue;
@@ -313,7 +408,7 @@ private:
                         failItem(item, std::make_exception_ptr(Exception(Status::NOT_READY, "Task deadline expired")));
                         continue;
                     }
-                    item.promise.set_value(std::move(rows[i]));
+                    completeValue(item, std::move(rows[i]));
                 }
             }
             catch (...)
@@ -331,8 +426,11 @@ private:
     engine::ImageStream<Detections>       stream;
     mutable std::mutex                    mutex;
     std::condition_variable               cv;
-    std::atomic<bool>                     closed{false};
+    std::condition_variable               close_cv;
+    std::atomic<bool>                     open_{true};
+    CloseState                            close_state{CloseState::Open};
     bool                                  stop_requested{false};
+    size_t                                reserved_inflight{0};
     std::deque<std::shared_ptr<WorkItem>> work_queue;
     std::vector<TaskRequest>              inflight;
     std::thread                           worker;
@@ -362,11 +460,15 @@ TaskStream::~TaskStream() noexcept
 
 TaskRequest TaskStream::submit(const cv::Mat &image, std::chrono::milliseconds deadline)
 {
+    if (!impl_)
+        throw Exception(Status::INVALID_OPERATION, "Task stream is closed");
     return impl_->submit(image, deadline);
 }
 
 engine::EngineMetricsSnapshot TaskStream::metrics() const
 {
+    if (!impl_)
+        throw Exception(Status::INVALID_OPERATION, "Moved-from TaskStream");
     return impl_->metrics();
 }
 

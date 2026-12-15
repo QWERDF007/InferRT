@@ -13,8 +13,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <latch>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -347,35 +349,250 @@ TEST(TaskStreamTest, MicroBatchesAndHandlesCancelDeadlineAndClose)
     ASSERT_EQ(out3.size(), 1U);
     EXPECT_EQ(out3[0].hits.at(0).roi_id, 1);
 
-    // Cancellation propagates across full pipeline cleanly without crashing.
-    auto req_cancel = stream.submit(red);
-    (void)req_cancel.cancel();
-    try
-    {
-        (void)req_cancel.result();
-    }
-    catch (const irt::Exception &e)
-    {
-        EXPECT_TRUE(e.code() == irt::Status::INVALID_OPERATION || e.code() == irt::Status::NOT_READY);
-    }
-
     EXPECT_THROW((void)stream.submit(red, std::chrono::milliseconds(-1)), irt::Exception);
-
-    // Expired deadline is rejected with Status::NOT_READY.
-    auto req_deadline = stream.submit(red, std::chrono::milliseconds(1));
-    try
-    {
-        (void)req_deadline.result();
-    }
-    catch (const irt::Exception &e)
-    {
-        EXPECT_EQ(e.code(), irt::Status::NOT_READY);
-    }
 
     // Close is idempotent and rejects further submissions.
     stream.close();
     EXPECT_FALSE(stream.is_open());
     stream.close();
     EXPECT_THROW((void)stream.submit(red), irt::Exception);
+}
+
+TEST(TaskStreamTest, ConcurrentCloseFromMultipleThreadsIsSafeAndDeterministic)
+{
+    TempDirGuard tmp("inferrt_test_task_concurrent_close");
+    const auto   det_graph = tmp.dir / "det.onnx";
+    const auto   enc_graph = tmp.dir / "rgb.onnx";
+    onnxpb::writeRfDetrTestGraph(det_graph);
+    writeRgbGraph(enc_graph);
+
+    irt::DetectorConfig det_cfg;
+    det_cfg.runtime           = activeCpuOrGpuRuntime();
+    det_cfg.max_batch         = 4;
+    det_cfg.options.min_score = 0.5f;
+    auto detector             = std::make_shared<irt::Detector>(irt::Detector::load(det_graph.string(), det_cfg));
+
+    auto enc_cfg             = irt::features::ImageFeatureEncoder::configFor("dinov3_vits16", "x_norm_clstoken");
+    enc_cfg.model_runtime    = irt::model::ModelRuntime::parse(activeCpuOrGpuRuntime());
+    enc_cfg.model_precision  = irt::model::ModelPrecision::FP32;
+    enc_cfg.model_batch_size = 4;
+    auto encoder             = std::make_shared<irt::features::ImageFeatureEncoder>(enc_cfg, enc_graph);
+    auto gallery             = std::make_shared<irt::search::RoiGallery>(encoder);
+
+    const cv::Mat red(64, 64, CV_8UC3, cv::Scalar(10, 10, 230));
+    gallery->add(red, std::vector<cv::Rect>{{0, 0, 64, 64}}, std::vector<int64_t>{101});
+    const auto task = irt::Task().detect(detector).crop().encode(encoder).search(gallery, 1);
+
+    for (int iter = 0; iter < 15; ++iter)
+    {
+        irt::TaskStream stream(task, {.max_inflight = 8, .batch_size = 2});
+        std::vector<irt::TaskRequest> requests;
+        requests.reserve(6);
+        for (int i = 0; i < 6; ++i)
+            requests.push_back(stream.submit(red));
+
+        std::latch               start_latch(4);
+        std::vector<std::thread> closers;
+        closers.reserve(4);
+        for (int t = 0; t < 4; ++t)
+        {
+            closers.emplace_back([&]
+            {
+                start_latch.arrive_and_wait();
+                stream.close();
+            });
+        }
+        for (auto &th : closers)
+            th.join();
+
+        EXPECT_FALSE(stream.is_open());
+        for (const auto &req : requests)
+        {
+            const auto res = req.result();
+            ASSERT_EQ(res.size(), 1U);
+            EXPECT_EQ(res[0].hits.at(0).roi_id, 101);
+        }
+        try
+        {
+            (void)stream.submit(red);
+            FAIL() << "Expected submit after close to throw INVALID_OPERATION";
+        }
+        catch (const irt::Exception &e)
+        {
+            EXPECT_EQ(e.code(), irt::Status::INVALID_OPERATION);
+        }
+    }
+}
+
+TEST(TaskStreamTest, CancelAndDeadlineSemanticsAreDeterministic)
+{
+    TempDirGuard tmp("inferrt_test_task_cancel_deadline");
+    const auto   det_graph = tmp.dir / "det.onnx";
+    const auto   enc_graph = tmp.dir / "rgb.onnx";
+    onnxpb::writeRfDetrTestGraph(det_graph);
+    writeRgbGraph(enc_graph);
+
+    irt::DetectorConfig det_cfg;
+    det_cfg.runtime           = activeCpuOrGpuRuntime();
+    det_cfg.max_batch         = 4;
+    det_cfg.options.min_score = 0.5f;
+    auto detector             = std::make_shared<irt::Detector>(irt::Detector::load(det_graph.string(), det_cfg));
+
+    auto enc_cfg             = irt::features::ImageFeatureEncoder::configFor("dinov3_vits16", "x_norm_clstoken");
+    enc_cfg.model_runtime    = irt::model::ModelRuntime::parse(activeCpuOrGpuRuntime());
+    enc_cfg.model_precision  = irt::model::ModelPrecision::FP32;
+    enc_cfg.model_batch_size = 4;
+    auto encoder             = std::make_shared<irt::features::ImageFeatureEncoder>(enc_cfg, enc_graph);
+    auto gallery             = std::make_shared<irt::search::RoiGallery>(encoder);
+
+    const cv::Mat red(64, 64, CV_8UC3, cv::Scalar(10, 10, 230));
+    gallery->add(red, std::vector<cv::Rect>{{0, 0, 64, 64}}, std::vector<int64_t>{101});
+    const auto task = irt::Task().detect(detector).crop().encode(encoder).search(gallery, 1);
+
+    // 1. Completion before cancel: cancel() must return false.
+    {
+        irt::TaskStream stream(task, {.max_inflight = 4, .batch_size = 1});
+        auto            done_req = stream.submit(red);
+        const auto      res      = done_req.result();
+        ASSERT_EQ(res.size(), 1U);
+        EXPECT_FALSE(done_req.cancel());
+        stream.close();
+    }
+
+    // 2. Cancel before completion: first cancel() returns true, second returns false, result() throws INVALID_OPERATION.
+    {
+        irt::TaskStream stream(
+            task, {.max_inflight = 4, .batch_size = 4, .batch_wait = std::chrono::milliseconds(500)});
+        auto req = stream.submit(red);
+        EXPECT_TRUE(req.cancel());
+        EXPECT_FALSE(req.cancel());
+        try
+        {
+            (void)req.result();
+            FAIL() << "Expected cancelled TaskRequest::result() to throw irt::Exception";
+        }
+        catch (const irt::Exception &e)
+        {
+            EXPECT_EQ(e.code(), irt::Status::INVALID_OPERATION);
+        }
+        stream.close();
+    }
+
+    // 3. Deadline before completion: result() throws Status::NOT_READY.
+    {
+        irt::TaskStream stream(
+            task, {.max_inflight = 4, .batch_size = 4, .batch_wait = std::chrono::milliseconds(200)});
+        auto req = stream.submit(red, std::chrono::milliseconds(1));
+        try
+        {
+            (void)req.result();
+            FAIL() << "Expected expired TaskRequest::result() to throw Status::NOT_READY";
+        }
+        catch (const irt::Exception &e)
+        {
+            EXPECT_EQ(e.code(), irt::Status::NOT_READY);
+        }
+        stream.close();
+    }
+}
+
+TEST(TaskStreamTest, SubmitPinsGallerySnapshotAgainstConcurrentReload)
+{
+    TempDirGuard tmp("inferrt_test_task_snapshot_pin");
+    const auto   det_graph = tmp.dir / "det.onnx";
+    const auto   enc_graph = tmp.dir / "rgb.onnx";
+    onnxpb::writeRfDetrTestGraph(det_graph);
+    writeRgbGraph(enc_graph);
+
+    irt::DetectorConfig det_cfg;
+    det_cfg.runtime           = activeCpuOrGpuRuntime();
+    det_cfg.max_batch         = 4;
+    det_cfg.options.min_score = 0.5f;
+    auto detector             = std::make_shared<irt::Detector>(irt::Detector::load(det_graph.string(), det_cfg));
+
+    auto enc_cfg             = irt::features::ImageFeatureEncoder::configFor("dinov3_vits16", "x_norm_clstoken");
+    enc_cfg.model_runtime    = irt::model::ModelRuntime::parse(activeCpuOrGpuRuntime());
+    enc_cfg.model_precision  = irt::model::ModelPrecision::FP32;
+    enc_cfg.model_batch_size = 4;
+    auto encoder             = std::make_shared<irt::features::ImageFeatureEncoder>(enc_cfg, enc_graph);
+
+    const cv::Mat red(64, 64, CV_8UC3, cv::Scalar(10, 10, 230));
+    const auto    dir_a = tmp.dir / "dir_a";
+    const auto    dir_b = tmp.dir / "dir_b";
+    {
+        irt::search::RoiGallery gallery_a(encoder);
+        gallery_a.add(red, std::vector<cv::Rect>{{0, 0, 64, 64}}, std::vector<int64_t>{101});
+        gallery_a.save(dir_a);
+    }
+    {
+        irt::search::RoiGallery gallery_b(encoder);
+        gallery_b.add(red, std::vector<cv::Rect>{{0, 0, 64, 64}}, std::vector<int64_t>{202});
+        gallery_b.save(dir_b);
+    }
+
+    auto gallery = std::make_shared<irt::search::RoiGallery>(encoder);
+    gallery->load(dir_a);
+    const auto task = irt::Task().detect(detector).crop().encode(encoder).search(gallery, 1);
+
+    irt::TaskStream stream(task, {.max_inflight = 4, .batch_size = 4, .batch_wait = std::chrono::milliseconds(300)});
+    auto            req_a = stream.submit(red);
+    gallery->load(dir_b);
+    auto req_b = stream.submit(red);
+
+    const auto out_a = req_a.result();
+    const auto out_b = req_b.result();
+    ASSERT_EQ(out_a.size(), 1U);
+    ASSERT_EQ(out_b.size(), 1U);
+    EXPECT_EQ(out_a[0].hits.at(0).roi_id, 101);
+    EXPECT_EQ(out_b[0].hits.at(0).roi_id, 202);
+    stream.close();
+}
+
+TEST(TaskStreamTest, BackpressureRejectsWithoutHoldingOrCorruptingQueue)
+{
+    TempDirGuard tmp("inferrt_test_task_backpressure");
+    const auto   det_graph = tmp.dir / "det.onnx";
+    const auto   enc_graph = tmp.dir / "rgb.onnx";
+    onnxpb::writeRfDetrTestGraph(det_graph);
+    writeRgbGraph(enc_graph);
+
+    irt::DetectorConfig det_cfg;
+    det_cfg.runtime           = activeCpuOrGpuRuntime();
+    det_cfg.max_batch         = 4;
+    det_cfg.options.min_score = 0.5f;
+    auto detector             = std::make_shared<irt::Detector>(irt::Detector::load(det_graph.string(), det_cfg));
+
+    auto enc_cfg             = irt::features::ImageFeatureEncoder::configFor("dinov3_vits16", "x_norm_clstoken");
+    enc_cfg.model_runtime    = irt::model::ModelRuntime::parse(activeCpuOrGpuRuntime());
+    enc_cfg.model_precision  = irt::model::ModelPrecision::FP32;
+    enc_cfg.model_batch_size = 4;
+    auto encoder             = std::make_shared<irt::features::ImageFeatureEncoder>(enc_cfg, enc_graph);
+    auto gallery             = std::make_shared<irt::search::RoiGallery>(encoder);
+
+    const cv::Mat red(64, 64, CV_8UC3, cv::Scalar(10, 10, 230));
+    gallery->add(red, std::vector<cv::Rect>{{0, 0, 64, 64}}, std::vector<int64_t>{101});
+    const auto task = irt::Task().detect(detector).crop().encode(encoder).search(gallery, 1);
+
+    irt::TaskStream stream(task, {.max_inflight = 1, .batch_size = 1, .batch_wait = std::chrono::milliseconds(200)});
+    auto            req1 = stream.submit(red);
+    try
+    {
+        (void)stream.submit(red);
+        FAIL() << "Expected second submit at max_inflight=1 to throw Status::NOT_READY";
+    }
+    catch (const irt::Exception &e)
+    {
+        EXPECT_EQ(e.code(), irt::Status::NOT_READY);
+    }
+
+    const auto out1 = req1.result();
+    ASSERT_EQ(out1.size(), 1U);
+    EXPECT_EQ(out1[0].hits.at(0).roi_id, 101);
+
+    auto       req3 = stream.submit(red);
+    const auto out3 = req3.result();
+    ASSERT_EQ(out3.size(), 1U);
+    EXPECT_EQ(out3[0].hits.at(0).roi_id, 101);
+    stream.close();
 }
 #endif

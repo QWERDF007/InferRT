@@ -54,6 +54,55 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-15 — WP2 细节收口：修复 `TaskStream::close()` 排空竞态并更新方案文档状态
+
+1. **目标**　消除 `TaskStream::close()` 置位 `stop_requested` 后对队列未检索项提前报错与 `with task.stream()` / `ImageStream::close()` drain 语义冲突导致的线程调度竞态，并同步更新 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) 的 WP1/WP2 核查状态。
+2. **当前状态**
+   - **已完成**：
+     - [TaskStream.cpp](src/task/TaskStream.cpp)：移除 `workerLoop()` 中因 `stop_requested` 提前以 `INVALID_OPERATION` 截断队列待处理项的逻辑，以及微批合批循环上的 `if (!stop_requested)` 限制；关闭期间完整排空所有已接受且未取消、未超时的在途请求，直至 `work_queue.empty() && stop_requested` 后退出。
+     - [TaskStream.hpp](src/task/include/inferrt/task/TaskStream.hpp) 与 [task.md](docs/manual/components/task.md)：更新 `close()` 契约说明，与 `InferenceEngine::shutdown()` / `ImageStream::close()` 排空语义保持一致。
+     - [TestTask.cpp](tests/task/TestTask.cpp) 与 [test_detector.py](tests/python/test_detector.py)：收紧并发关闭回归断言，要求 `close()` 前成功提交的 6 个无超时/未取消请求全部成功返回有效结果（不再吞掉异常）。
+     - [docs/neon-分析和方案.md](docs/neon-分析和方案.md)：同步 WP1/WP2 已闭环状态与 `TaskStream::close()` drain 排空说明。
+   - **未完成**：WP3–WP6 尚未实施；Linux 与 `cpu-search` Python 流式接口（属 WP3 `GAP-10`）未在本轮验证（标记未验证）。
+3. **验证证据**（Windows Release、`build/full` 与 `build/cpu-search`、`D:/Software/anaconda3/envs/py312/python.exe`）
+   - **构建**：`build/full`（`inferrt_features` / `inferrt_task` / `inferrt_test_features` / `inferrt_test_task` / `inferrt_model_py` / `inferrt_search_py`）与 `build/cpu-search`（`inferrt_task` / `inferrt_test_task`）均以退出码 `0` 编译通过。
+   - **C++ 测试**：`build/cpu-search/bin/inferrt_test_task.exe` **7/7 passed**（CTest `1/1 passed`）；`ROI_DINO_WEIGHTS=F:/models/dinov3/dinov3_vits16.wts` 下 `build/full/bin/inferrt_test_features.exe --gtest_filter="*DinoRegion*StrictBuild*:*DinoRegion*"` **52 passed / 2 skipped（需 `INFERRT_DINO_SESSION_WEIGHTS`）/ 0 failed**；`ctest --test-dir build/full -C Release -R '^inferrt_test_(features|search|engine|task)$' --output-on-failure` **4/4 passed**。
+   - **Python 集成**：`pytest tests/python/test_dino_gallery.py tests/python/test_detector.py tests/python/test_image_stream.py --inferrt-build-dir=build/full --inferrt-strict-skips -v` **19 passed / 0 failed / 0 skipped**（含 `pytest.raises(ValueError)` 收窄断言与子进程 4 线程并发 `close()` 全部 6 个已接受请求排空返回有效结果）。
+   - **门禁与文档**：`tools/quality_gates.py` `finding_count=0`、`tools/build_docs.py --check-sync` 退出码 `0`、`git diff --check` 退出码 `0`。
+   - **未验证**：Linux 平台、WP3–WP6 对应范围。
+4. **下一步**　按 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) 进入 **WP3（P1，`GAP-10`）**。
+
+### 2026-12-15 — 执行 WP2（GAP-02/03/06/11/12）：修复 `TaskStream` 并发关闭、取消状态机、准入克隆与组合请求快照固定
+
+1. **目标**　按照 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) WP2 修复 `GAP-02`、`GAP-03`、`GAP-06`、`GAP-11`、`GAP-12`（均为 P1），公开图库不可变 `Snapshot` 句柄并在 `Task::runBatch` / `TaskStream::submit` 固定提交期快照，消除 `TaskStream::close()` 并发 UB、`TaskRequest::cancel()` 误报 `true`、拒收前克隆及弱断言测试。
+2. **当前状态**
+   - **已完成**：
+     - **图库快照句柄（`GAP-12`）**：[FlatGalleryCore.hpp](src/search/priv/FlatGalleryCore.hpp) 拆分 `searchBatchOnSnapshot`；[RoiGallery.hpp](src/search/include/inferrt/search/RoiGallery.hpp)、[RoiSearchImpl.cpp](src/search/priv/RoiSearchImpl.cpp)、[ImageGallery.hpp](src/search/include/inferrt/search/ImageGallery.hpp)、[ImageGallery.cpp](src/search/ImageGallery.cpp) 公开零第三方类型泄漏的 `Snapshot`（`size`/`empty`/`generationId`）、`snapshot()` 与校验归属者的 `searchBatch(snapshot, ...)`。
+     - **任务快照固定（`GAP-06`）**：[Task.hpp](src/task/include/inferrt/task/Task.hpp) 与 [Task.cpp](src/task/Task.cpp) 新增 `gallerySnapshot()` 及 `retrieve(..., snapshot)`，`runBatch` 在入口固定快照；[TaskStream.cpp](src/task/TaskStream.cpp) `WorkItem` 持有提交期 `snapshot`，微批合批限定 `generationId()` 一致并传入同代快照。
+     - **流生命周期、准入与并发关闭（`GAP-02/03/11`）**：[TaskStream.cpp](src/task/TaskStream.cpp) 与 [TaskStream.hpp](src/task/include/inferrt/task/TaskStream.hpp) 落地 `RequestLifecycle` 原子终态机（`Active`/`Cancelled`/`Completed`）、`submit()` 先锁内准入预占与锁快照再锁外 `clone()`、`CloseState`（`Open`/`Closing`/`Closed`）唯一关闭者模式及 `stop_requested` 队列未检索项快速以 `INVALID_OPERATION` 终结。
+     - **TDD 红→绿回归与文档**：[TestTask.cpp](tests/task/TestTask.cpp) 清理弱断言并新增 4 组确定性 `TaskStreamTest`；[TestImageGallery.cpp](tests/search/TestImageGallery.cpp) 新增 `ImageGallery`/`RoiGallery` 快照测试；[test_detector.py](tests/python/test_detector.py) 新增跨进程 4 线程并发 `close()` 与已完成 `cancel()` 测试；同步更新 [search.md](docs/manual/components/search.md) 与 [task.md](docs/manual/components/task.md)。
+   - **未完成**：WP3–WP6 尚未实施；Linux、多 GPU 与 `cpu-search` 下 Python 流式接口（属 WP3 `GAP-10`）未在本轮修改/验证（标记未验证）。
+3. **验证证据**（Windows Release、`build/full` 与新建 `build/cpu-search`、`D:/Software/anaconda3/envs/py312/python.exe`）
+   - **TDD 红灯复现**：修改生产代码前，`build/full/bin/inferrt_test_task.exe` 复现 `CancelAndDeadlineSemanticsAreDeterministic`（`done_req.cancel()` 误返 `true`）、`SubmitPinsGallerySnapshotAgainstConcurrentReload`（`out_a` 误命中 `202`）及 `ConcurrentCloseFromMultipleThreadsIsSafeAndDeterministic` 并发崩溃；Python `test_task_stream_concurrent_close_and_cancel_across_process` 复现 `AssertionError: completed request cancel() must be False`。
+   - **完整构建（TRT+CUDA+Faiss GPU）**：`cmake --build build/full --config Release --target inferrt_search inferrt_task inferrt_test_search inferrt_test_task inferrt_search_py --parallel` 退出码 `0`；`ctest --test-dir build/full -C Release -R '^inferrt_test_(engine|search|task)$' --output-on-failure` **3/3 passed**（含 `TestImageGallery` 与全部 7 项 `TestTask`）。
+   - **纯 CPU 构建（ORT CPU + Faiss CPU）**：`cmake --preset cpu-search -DFaiss_HOME=F:/Github/faiss/install-cpu-1.16.1 -DONNXRUNTIME_ROOT=D:/Software/onnxruntime-gpu-1.19.0` + `tools/link_dependencies.py --build-dir build/cpu-search` + `build/cpu-search/bin/inferrt_test_task.exe` **7/7 passed**，`ctest --test-dir build/cpu-search -C Release -R '^inferrt_test_task$'` **1/1 passed**（`tests/search/` 在 `INFERRT_BUILD_TENSORRT=OFF` 下按 `tests/CMakeLists.txt` 未启用）。
+   - **Python 集成**：`pytest tests/python/test_detector.py tests/python/test_image_stream.py --inferrt-build-dir=build/full --inferrt-strict-skips -v` **13 passed / 0 failed / 0 skipped**（含独立子进程 4 线程并发 `stream.close()`）。
+   - **门禁与文档**：`tools/quality_gates.py` `finding_count=0`、`tools/build_docs.py --check-sync` 退出码 `0`、`git diff --check` 退出码 `0`。
+   - **未验证**：Linux 平台、WP3–WP6 对应范围。
+4. **下一步**　按 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) 顺序进入 **WP3（P1）**：解除 Python 层对 `INFERRT_BUILD_TENSORRT` 的残留绑定，统一 CPU/GPU 流式接口与 `inferrt-benchmark` 安装消费（`GAP-10`）。
+
+### 2026-12-15 — WP1 细节收口：保留取消异常原文案并收窄 Python 异常断言
+
+1. **目标**　收口 WP1 审查中识别的两处非阻断细节：避免 `DinoEngine` 在内层取消时重包装 `Status::INVALID_OPERATION` 异常文案，以及收窄 `test_dino_gallery.py` 对严格建库坏图异常类型的断言。
+2. **当前状态**
+   - **已完成**：
+     - [DinoEngine.cpp](src/features/priv/dino/DinoEngine.cpp) 在单图 `catch (const irt::Exception &error)` 开头优先判断 `error.code() == irt::Status::INVALID_OPERATION`，直接 `writer.abort(); throw;` 保留原始 `"Cancelled"` 文案。
+     - [test_dino_gallery.py](tests/python/test_dino_gallery.py) 将坏图严格建库断言由 `pytest.raises(Exception)` 收窄为 `pytest.raises(ValueError)`（与 `DinoIngest.cpp` 抛出 `ERROR_INVALID_ARGUMENT` 及 `PyRegionGallery.cpp` 映射 `py::value_error` 对齐）。
+   - **未完成**：当前会话无本地构建/测试执行权限，尚未重编并复跑测试。
+3. **验证证据**
+   - **未验证**（需在本机重编 `inferrt_features`、`inferrt_test_features`、`inferrt_model_py` 并复跑 `inferrt_test_features --gtest_filter="*DinoRegion*"` 与 `pytest tests/python/test_dino_gallery.py --inferrt-build-dir=build/full --inferrt-strict-skips -v`）。
+4. **下一步**　复跑上述 C++/Python 定向验证确认通过后，进入 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) 中的 **WP2（P1）**。
+
 ### 2026-12-15 — 执行 WP1（GAP-01）：修复 DINO 严格建库失败提前发布，守住“失败保旧代”
 
 1. **目标**　按照 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) WP1 修复 `GAP-01`（P0），确保 `RegionGallery::build` 等严格建库在任一图像加载/编码失败时立即中止并保留已有活动代，不再调用 `writer.finish()` / `publish()` 覆盖 `CURRENT`。

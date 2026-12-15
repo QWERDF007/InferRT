@@ -217,11 +217,12 @@ struct FlatGalleryStore
     }
 
     template<class Result>
-    std::vector<std::vector<Result>> searchBatch(std::span<const cv::Mat> samples, int top_k) const
+    std::vector<std::vector<Result>> searchBatchOnSnapshot(
+        const std::shared_ptr<const FlatGallerySnapshot> &snap,
+        std::span<const cv::Mat> samples, int top_k) const
     {
-        if (top_k <= 0)
-            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected positive top_k");
-        auto                             snap = active.load();
+        if (!snap || top_k <= 0)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected valid gallery snapshot and positive top_k");
         std::vector<std::vector<Result>> results;
         if (samples.empty())
             return results;
@@ -233,6 +234,12 @@ struct FlatGalleryStore
         for (size_t i = 0; i < samples.size(); ++i)
             results.push_back(toSearchResults<Result>(snap->search(rows.data() + i * snap->flat.d, top_k)));
         return results;
+    }
+
+    template<class Result>
+    std::vector<std::vector<Result>> searchBatch(std::span<const cv::Mat> samples, int top_k) const
+    {
+        return searchBatchOnSnapshot<Result>(active.load(), samples, top_k);
     }
 
     size_t size() const noexcept

@@ -2,7 +2,10 @@
 
 > **文档定位**：本文整合 [6.3-分析.md](6.3-分析.md)（提交 `7165792...e23cdc2` 的审查与实测复现）、Neon 源码级交叉复核，以及面向接手执行 Agent 的 **WP1–WP6 可立即上手实施方案**。所有源码路径、行号、类型签名与测试入口均已对照当前工作树核实，执行 Agent 可按本文逐包实施、验证并记录至根 [WORKLOG.md](../WORKLOG.md)。
 >
-> **综合结论**：当前代码（版本 `0.4.0`）的架构方向、模块分层、原生 OpenCV/NumPy 接口与 `AGENTS.md`/Stop Hook 治理**基本符合** [重构方案.md](重构方案.md)，但**尚未通过 M0–M4 全部验收门槛，严禁现阶段删除旧底层类或升级版本号至 `1.0.0`**。共定位 **13 项待整改缺口**（1 项 P0、9 项 P1、3 项 P2），需按 **WP1 → WP2 → WP3 → WP4 → WP5 → WP6** 顺序闭环。
+> **综合结论**：当前代码（版本 `0.4.0`）的架构方向、模块分层、原生 OpenCV/NumPy 接口与 `AGENTS.md`/Stop Hook 治理**基本符合** [重构方案.md](重构方案.md)，但**尚未通过 M0–M4 全部验收门槛，严禁现阶段删除旧底层类或升级版本号至 `1.0.0`**。共定位 **13 项待整改缺口**（1 项 P0、9 项 P1、3 项 P2），按 **WP1 → WP2 → WP3 → WP4 → WP5 → WP6** 顺序推进：
+> - **WP1（`GAP-01`，P0）**：✅ **已闭环并通过红→绿与细节收口复测**（2026-12-15）：包含取消原文案保留与 Python `ValueError` 收窄断言，已重编 `build/full` 并通过 C++/Python 全量复验。
+> - **WP2（`GAP-02/03/06/11/12`，P1）**：✅ **已闭环并通过双预设红→绿与 drain 排空收口复测**（2026-12-15）：`TaskStream::close()` 已统一为与 `ImageStream::close()` 一致的排空语义，已重编 `build/full` 与 `build/cpu-search` 并通过 C++/Python 复验。
+> - **WP3–WP6**：⏳ **待实施**（下一步进入 WP3 `GAP-10`）。
 
 ---
 
@@ -57,10 +60,10 @@
 
 | 阶段 / 维度 | 方案核心要求 | 当前已有成果 | 尚需满足的阻断门槛 | 当前判定 |
 | --- | --- | --- | --- | --- |
-| **M0 基线与可靠性（28 项）** | 消除崩溃、错误复用、半成品发布与调度/数值缺陷，95 项逐号留证 | 分代存储、内容校验、NHWC/RawBytes 拆分、大量数值/缓存修复与回归已落地 | ① `RegionGallery::build` 失败仍发布部分新代（`GAP-01`）；② `TaskStream` 并发 `close` UB、取消误报、弱断言测试（`GAP-02/03/11`）；③ 缺 95 项逐号闭环台账（`GAP-07`） | **未闭环** |
+| **M0 基线与可靠性（28 项）** | 消除崩溃、错误复用、半成品发布与调度/数值缺陷，95 项逐号留证 | 分代存储、内容校验、NHWC/RawBytes 拆分、大量数值/缓存修复与回归已落地；**WP1（`GAP-01`）与 WP2（`GAP-02/03/11`）已彻底闭环并完成收口复测** | 缺 95 项逐号闭环台账（`GAP-07`） | **收口中（缺 95 项台账）** |
 | **M1 原生图像与传统视觉（10 项）** | `cv::Mat`/`np.ndarray` 原生输入、模板/量具独立结果、纯 CPU 消费与真实基准 | `vision.hpp` 落地全部定位/量具/`Inspection`；纯 CPU 视觉与单件重放已有通过记录 | ① `inferrt-benchmark` 绑定在 TRT 条件内，纯 CPU 安装包缺基准 CLI（`GAP-10`）；② 50 查询逐类别/逐方法与扰动实验需统一留档 | **主体符合，交付缺口待补** |
-| **M2 模型能力与统一执行（18 项）** | 统一执行与强类型任务，同步/批量/异步与跨语言输出一致 | `Detector`/`Classifier`/`InstanceSegmenter`/`Encoder`/`Segmenter`/`Task` 与 CPU `engine`/`task` 已落地 | ① Python 流式接口仍被 TRT 门控（`GAP-10`）；② `TaskStream` 并发/取消/准入缺陷（`GAP-02/03/11`）；③ 基准伪通过导致缺可靠一致性证明（`GAP-04`）；④ 任务缺内省接口（`GAP-08/13`） | **部分符合** |
-| **M3 图库、缓存与构建（17 项）** | 不可变快照、失败保旧代、A/B/A 独立查询、无 CUDA 消费 CPU 检索 | `FlatGalleryStore` 统一 `ImageGallery`/`RoiGallery`、`IndexGeneration` 分代、CPU 预设已拆出 | ① DINO 严格建库破坏旧代（`GAP-01`）；② `TaskStream` 提交期未固定图库快照（`GAP-06/12`）；③ Python CPU 检索包缺失 `Task.stream()` 与基准 CLI（`GAP-10`） | **部分符合** |
+| **M2 模型能力与统一执行（18 项）** | 统一执行与强类型任务，同步/批量/异步与跨语言输出一致 | `Detector`/`Classifier`/`InstanceSegmenter`/`Encoder`/`Segmenter`/`Task` 与 CPU `engine`/`task` 已落地；**WP2 已修复 `TaskStream` 并发关闭/取消/准入/排空契约** | ① Python 流式接口仍被 TRT 门控（`GAP-10`）；② 基准伪通过导致缺可靠一致性证明（`GAP-04`）；③ 任务缺内省接口（`GAP-08/13`） | **部分符合（WP2 已收口）** |
+| **M3 图库、缓存与构建（17 项）** | 不可变快照、失败保旧代、A/B/A 独立查询、无 CUDA 消费 CPU 检索 | `FlatGalleryStore` 统一 `ImageGallery`/`RoiGallery`、`IndexGeneration` 分代、CPU 预设已拆出；**WP1 已守住失败保旧代，WP2 已落地 `Snapshot` 句柄与提交期版本固定** | Python CPU 检索包缺失 `Task.stream()` 与基准 CLI（`GAP-10`） | **大部分符合（待 WP3）** |
 | **M4 性能与开发者交付（18 项）** | 8 组基准、同条件优化对照、执行计划解释、诊断与资源监测 | 局部优化有实测对照；视觉重放与 `RoiEncoder::trace` 已落地；8 组入口已建 | ① `benchmark_suites.py` 存在误报、空数组与零预热崩溃、多项口径不符（`GAP-04/05/09`）；② 缺显存/锁页内存/拷贝/分配统计与精度解耦；③ `Task::explain()` 残缺（`GAP-08/13`） | **未达到门槛** |
 | **M5 清理与正式发布（4 项）** | 删旧入口、下游迁移、Linux/多卡/重定位/回滚演练、升版 `1.0.0` | 已清理部分死 CMake/头文件，在 `public_contracts.md` 固化 `0.4.0` 迁移与回滚契约 | 仍为 `0.4.0`，旧底层类未删；Linux、多 GPU、真实下游去兼容迁移未完成 | **明确延期（待 M0–M4 闭环）** |
 | **第六章 Agent 规则与 Hook** | 重构 `AGENTS.md`、`-z` 解析、仅认根 `WORKLOG.md`、纯 `.md` 豁免 | `AGENTS.md`（151 行）与 `.codex/hooks/worklog_reminder.py`（101 行）已完整落地 | 仅需维持测试回归 | **已达标** |
@@ -95,21 +98,21 @@ Get-Content (Join-Path $out 'image.json')
 
 ## 2. 统一缺陷与缺口总账（`GAP-01` ~ `GAP-13`）
 
-| 编号 | 级别 | 来源 | 精确源码位置 | 问题描述与方案违背点 | 归属 WP |
-| --- | --- | --- | --- | --- | --- |
-| **GAP-01** | **P0** | 6.3 + Neon 核实 | `src/features/priv/dino/DinoEngine.cpp:427,483-487`<br>`src/features/priv/dino/DinoIndexStore.cpp:615`<br>`src/features/RegionGallery.cpp:42-45` | `RegionGallery::build` 混合有效与损坏图重建时，先调用 `writer.finish()` → `generation_->publish()` 切换活动代指针，随后才检查 `ready_with_errors` 并抛异常，违背“重建失败保留可用旧代”（方案 §3.5 / L381）。 | **WP1** |
-| **GAP-02** | **P1** | 6.3 + Neon 核实 | `src/task/TaskStream.cpp:133-154`<br>`src/python/PyImageStream.hpp:56` | `TaskStream::close()` 在互斥区内设 `closed=true`，但第二并发调用者见 `worker.joinable()` 仍会穿出并在锁外与第一调用者同时调 `stream.close()` 与 `worker.join()`，触发 UB；Python `close()` 释放 GIL 放大该竞态。 | **WP2** |
-| **GAP-03** | **P1** | 6.3 + Neon 核实 | `tests/task/TestTask.cpp:351-374` | 取消和截止时间测试忽略 `cancel()` 返回值且 `try { req.result(); } catch (...)` 无失败断言，请求正常返回也会静默通过。 | **WP2** |
-| **GAP-04** | **P1** | 6.3 + Neon 核实 | `tools/benchmark_suites.py:702-810` | `run_runtime` 仅在 `direct` 建 `ref_output`，先跑 `batch`/`stream` 伪报 `parity_ok=True`；`batch`/`stream` 仅比 `encoder` 首项，忽略 `classifier`/`detector`；空检测 `np.max` 崩溃；`engine-cpp` 退出 0 即硬填 `parity_ok=True`。 | **WP4** |
-| **GAP-05** | **P1** | 6.3 + Neon 核实 | `tools/benchmark_suites.py:127,277-295,364-398,589-609,710-810` | `gallery-cpu/gpu` 用首图查自己充当 `recall_at_k`；`features` 仅随机图缺真实检索质量与一致性；`cuda-ops-cpp` 硬填 `max_abs_error=0.0` 并混聚不同 op 耗时；`compute_precision` 混入 runtime/backend/explain 字符串；缺显存/锁页内存/分配统计。 | **WP4** |
-| **GAP-06** | **P1** | 6.3 + Neon 核实 | `src/task/TaskStream.cpp:112-118`<br>`src/task/Task.cpp:134`<br>`src/search/priv/FlatGalleryCore.hpp:224` | 组合请求 `submit()` 时未固定图库快照，直到 `retrieve()` 才调 `active.load()`，检测期间换库会改变在途请求所用版本（方案 §3.5 / L381）。 | **WP2** |
-| **GAP-07** | **P1** | 6.3 + Neon 核实 | `docs/architecture-review.md`<br>`WORKLOG.md:56-75` | 95 项审计缺乏逐编号（`P0-1..P2-26`）的处置方式、回归用例锚点与实测状态核销台账（方案 §5 / L486）。 | **WP6** |
-| **GAP-08** | **P2** | 6.3 + Neon 核实 | `src/task/Task.cpp:93-101` | `Task::explain()` 仅输出检测输入尺寸、编码器名/特征/运行时/最大批及 `flat IP top_k`，缺少实际设备、执行精度、数据传输、缓存复用依据、工作区需求与资源预算（方案 §2.6 / L254）。 | **WP5** |
-| **GAP-09** | **P2** | 6.3 + Neon 核实 | `tools/benchmark_suites.py:638-641` | `run_image` 中 `inferrt-integral` 仅在预热循环内赋值 `got`，`--warmup 0` 时计算 `max_err` 抛出 `UnboundLocalError`。 | **WP4** |
-| **GAP-10** | **P1** | **Neon 新增** | `src/python/CMakeLists.txt:36-74`<br>`src/python/PyImageTasks.hpp:7,25,80,122`<br>`src/python/PyEncoder.cpp:3,78,90,135`<br>`src/python/PyRoiGallery.cpp:4,130,138`<br>`src/python/__init__.py.in` | C++ `inferrt_engine`/`inferrt_task` 已脱离 TRT/CUDA 支持纯 CPU 构建，但 Python 层所有 `.stream()`、`TaskStream`、统一 `Encoder.load()` 签名及 `inferrt-benchmark` 安装仍被 `INFERRT_BUILD_TENSORRT` 门控，导致纯 CPU Python 与 C++ 能力分裂（违背方案 §2.6 / M1 / M2 / M3）。 | **WP3** |
-| **GAP-11** | **P1** | **Neon 新增** | `src/task/TaskStream.cpp:40-44,104-112,133-154` | ① `submit()` 在检查 `closed` 与 `max_inflight` 前即执行 `image.clone()`，背压/关闭拒收时白耗整帧拷贝；② `TaskRequest::cancel()` 对已完成请求首次调用仍误返 `true`；③ `close()` 对已入队未检索条目的排空/取消语义未明确。 | **WP2** |
-| **GAP-12** | **P1** | **Neon 新增** | `src/search/include/inferrt/search/RoiGallery.hpp`<br>`src/search/include/inferrt/search/ImageGallery.hpp`<br>`src/search/priv/FlatGalleryCore.hpp` | `FlatGalleryStore` 内部已有不可变原子快照 `std::shared_ptr<const FlatGallerySnapshot>`，但 `RoiGallery`/`ImageGallery` 未公开只读 `Snapshot` 句柄及绑定快照的 `searchBatch`，阻断 `GAP-06` 的干净实现。 | **WP2** |
-| **GAP-13** | **P2** | **Neon 新增** | `src/model/include/inferrt/model/Detector.hpp`<br>`src/model/priv/ImageSession.hpp`<br>`src/internal/ImageTaskSource.hpp`<br>`src/features/include/inferrt/features/ImageFeatureEncoder.hpp` | `Detector`/`Classifier`/`InstanceSegmenter` 仅暴露 `inputSize()`，未暴露运行设备、请求/实测精度、预处理域、缓存来源与会话工作区字节（`ImagePlan::caps.session_device_memory_bytes` 已有），直接制约 `Task::explain()`（`GAP-08`）与基准精度真实采集（`GAP-05`）。 | **WP5** |
+| 编号 | 级别 | 来源 | 精确源码位置 | 问题描述与方案违背点 | 归属 WP | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **GAP-01** | **P0** | 6.3 + Neon 核实 | `src/features/priv/dino/DinoEngine.cpp:427,483-487`<br>`src/features/priv/dino/DinoIndexStore.cpp:615`<br>`src/features/RegionGallery.cpp:42-45` | `RegionGallery::build` 混合有效与损坏图重建时，先调用 `writer.finish()` → `generation_->publish()` 切换活动代指针，随后才检查 `ready_with_errors` 并抛异常，违背“重建失败保留可用旧代”（方案 §3.5 / L381）。 | **WP1** | **已闭环** |
+| **GAP-02** | **P1** | 6.3 + Neon 核实 | `src/task/TaskStream.cpp:133-154`<br>`src/python/PyImageStream.hpp:56` | `TaskStream::close()` 在互斥区内设 `closed=true`，但第二并发调用者见 `worker.joinable()` 仍会穿出并在锁外与第一调用者同时调 `stream.close()` 与 `worker.join()`，触发 UB；Python `close()` 释放 GIL 放大该竞态。 | **WP2** | **已闭环** |
+| **GAP-03** | **P1** | 6.3 + Neon 核实 | `tests/task/TestTask.cpp:351-374` | 取消和截止时间测试忽略 `cancel()` 返回值且 `try { req.result(); } catch (...)` 无失败断言，请求正常返回也会静默通过。 | **WP2** | **已闭环** |
+| **GAP-04** | **P1** | 6.3 + Neon 核实 | `tools/benchmark_suites.py:702-810` | `run_runtime` 仅在 `direct` 建 `ref_output`，先跑 `batch`/`stream` 伪报 `parity_ok=True`；`batch`/`stream` 仅比 `encoder` 首项，忽略 `classifier`/`detector`；空检测 `np.max` 崩溃；`engine-cpp` 退出 0 即硬填 `parity_ok=True`。 | **WP4** | Open |
+| **GAP-05** | **P1** | 6.3 + Neon 核实 | `tools/benchmark_suites.py:127,277-295,364-398,589-609,710-810` | `gallery-cpu/gpu` 用首图查自己充当 `recall_at_k`；`features` 仅随机图缺真实检索质量与一致性；`cuda-ops-cpp` 硬填 `max_abs_error=0.0` 并混聚不同 op 耗时；`compute_precision` 混入 runtime/backend/explain 字符串；缺显存/锁页内存/分配统计。 | **WP4** | Open |
+| **GAP-06** | **P1** | 6.3 + Neon 核实 | `src/task/TaskStream.cpp:112-118`<br>`src/task/Task.cpp:134`<br>`src/search/priv/FlatGalleryCore.hpp:224` | 组合请求 `submit()` 时未固定图库快照，直到 `retrieve()` 才调 `active.load()`，检测期间换库会改变在途请求所用版本（方案 §3.5 / L381）。 | **WP2** | **已闭环** |
+| **GAP-07** | **P1** | 6.3 + Neon 核实 | `docs/architecture-review.md`<br>`WORKLOG.md:56-75` | 95 项审计缺乏逐编号（`P0-1..P2-26`）的处置方式、回归用例锚点与实测状态核销台账（方案 §5 / L486）。 | **WP6** | Open |
+| **GAP-08** | **P2** | 6.3 + Neon 核实 | `src/task/Task.cpp:93-101` | `Task::explain()` 仅输出检测输入尺寸、编码器名/特征/运行时/最大批及 `flat IP top_k`，缺少实际设备、执行精度、数据传输、缓存复用依据、工作区需求与资源预算（方案 §2.6 / L254）。 | **WP5** | Open |
+| **GAP-09** | **P2** | 6.3 + Neon 核实 | `tools/benchmark_suites.py:638-641` | `run_image` 中 `inferrt-integral` 仅在预热循环内赋值 `got`，`--warmup 0` 时计算 `max_err` 抛出 `UnboundLocalError`。 | **WP4** | Open |
+| **GAP-10** | **P1** | **Neon 新增** | `src/python/CMakeLists.txt:36-74`<br>`src/python/PyImageTasks.hpp:7,25,80,122`<br>`src/python/PyEncoder.cpp:3,78,90,135`<br>`src/python/PyRoiGallery.cpp:4,130,138`<br>`src/python/__init__.py.in` | C++ `inferrt_engine`/`inferrt_task` 已脱离 TRT/CUDA 支持纯 CPU 构建，但 Python 层所有 `.stream()`、`TaskStream`、统一 `Encoder.load()` 签名及 `inferrt-benchmark` 安装仍被 `INFERRT_BUILD_TENSORRT` 门控，导致纯 CPU Python 与 C++ 能力分裂（违背方案 §2.6 / M1 / M2 / M3）。 | **WP3** | Open |
+| **GAP-11** | **P1** | **Neon 新增** | `src/task/TaskStream.cpp:40-44,104-112,133-154` | ① `submit()` 在检查 `closed` 与 `max_inflight` 前即执行 `image.clone()`，背压/关闭拒收时白耗整帧拷贝；② `TaskRequest::cancel()` 对已完成请求首次调用仍误返 `true`；③ `close()` 对已入队未检索条目的排空语义未对齐 `ImageStream::close()`。 | **WP2** | **已闭环** |
+| **GAP-12** | **P1** | **Neon 新增** | `src/search/include/inferrt/search/RoiGallery.hpp`<br>`src/search/include/inferrt/search/ImageGallery.hpp`<br>`src/search/priv/FlatGalleryCore.hpp` | `FlatGalleryStore` 内部已有不可变原子快照 `std::shared_ptr<const FlatGallerySnapshot>`，但 `RoiGallery`/`ImageGallery` 未公开只读 `Snapshot` 句柄及绑定快照的 `searchBatch`，阻断 `GAP-06` 的干净实现。 | **WP2** | **已闭环** |
+| **GAP-13** | **P2** | **Neon 新增** | `src/model/include/inferrt/model/Detector.hpp`<br>`src/model/priv/ImageSession.hpp`<br>`src/internal/ImageTaskSource.hpp`<br>`src/features/include/inferrt/features/ImageFeatureEncoder.hpp` | `Detector`/`Classifier`/`InstanceSegmenter` 仅暴露 `inputSize()`，未暴露运行设备、请求/实测精度、预处理域、缓存来源与会话工作区字节（`ImagePlan::caps.session_device_memory_bytes` 已有），直接制约 `Task::explain()`（`GAP-08`）与基准精度真实采集（`GAP-05`）。 | **WP5** | Open |
 
 ---
 
@@ -117,7 +120,9 @@ Get-Content (Join-Path $out 'image.json')
 
 ---
 
-### WP1（P0）：修复 DINO 严格建库失败提前发布，守住“失败保旧代”底线
+### WP1（P0）：修复 DINO 严格建库失败提前发布，守住“失败保旧代”底线 【状态：✅ 已闭环】
+
+> **核查记录（2026-12-15）**：`DinoOperationControl::allow_partial_failures`、`DinoEngine.cpp` 三重守卫（含 `INVALID_OPERATION` 取消原文案保留）、`RegionGallery::Impl::create` 严格模式、C++ 合成/真权重单测（52 passed / 2 env-skipped）与 `ctest inferrt_test_features`（1/1 passed）及 Python 跨进程回归（`test_dino_gallery.py` 6 passed / 0 skipped，含 `pytest.raises(ValueError)` 收窄断言）、手册更新与门禁均已重编复验通过。
 
 - **对应缺口**：`GAP-01`（方案 §3.5 / M0 / M3）。
 - **涉及文件**：
@@ -206,7 +211,10 @@ Get-Content (Join-Path $out 'image.json')
 
 ---
 
-### WP2（P1）：修复 `TaskStream` 并发关闭、取消状态机、准入克隆与组合请求快照固定
+### WP2（P1）：修复 `TaskStream` 并发关闭、取消状态机、准入克隆与组合请求快照固定 【状态：✅ 已闭环】
+
+> **核查记录（2026-12-15）**：`RoiGallery`/`ImageGallery` `Snapshot` 句柄、`Task` 提交期快照固定与同代微批、`CloseState` 唯一关闭者、`RequestLifecycle` 原子取消机、`ReserveGuard` 先准入后锁外克隆均已落地。
+> **复核修正（排空竞态，已复测全绿）**：初版按旧说明在 `stop_requested` 置位后将队列中未开始 `retrieve()` 的条目直接以 `INVALID_OPERATION` 失败，这与 `InferenceEngine::shutdown()` / `ImageStream::close()` 的排空（drain）契约以及 `with task.stream(): req = stream.submit(img)` 用法存在线程调度竞态。修正为**排空所有已接受且未取消、未超时的请求**并收紧 C++/Python 断言后，已重编并实测通过 `build/full` CTest（`inferrt_test_features/search/engine/task` 4/4 passed）、`build/cpu-search`（`inferrt_test_task.exe` 7/7 passed，CTest 1/1 passed）及 Python 回归（19 passed / 0 failed / 0 skipped）。
 
 - **对应缺口**：`GAP-02`、`GAP-03`、`GAP-06`、`GAP-11`、`GAP-12`（方案 §2.6 / §3.3 / §3.5 / M0 / M2 / M3）。
 - **涉及文件**：
@@ -430,7 +438,7 @@ Get-Content (Join-Path $out 'image.json')
        close_cv.notify_all();
    }
    ```
-   - 同时明确关闭排空语义并在 `TaskStream.hpp` 注释声明：当 `stop_requested` 置位后，`workerLoop` 对队列中尚未开始 `retrieve()` 的待处理项直接以 `Exception(Status::INVALID_OPERATION, "Task stream closed")` 终结（避免关闭被长检索阻塞），保证所有等待者快速解阻且每请求只完成一次。
+   - 同时明确关闭排空（drain）语义并在 `TaskStream.hpp` 注释声明：与 `InferenceEngine::shutdown()` / `ImageStream::close()` 保持一致，`close()` 停止接收新提交并等待 `stream.close()` 排空检测，随后 `workerLoop` 继续排空 `work_queue` 中所有已接受且未取消、未超时的待检索条目直至队列为空再退出（已取消项按 `INVALID_OPERATION` 交付，已超时项按 `NOT_READY` 交付），避免 `with task.stream(): req = stream.submit(img)` 出现线程调度竞态，保证每请求严格完成一次。
 
 #### 3.2.2 TDD 实施与验证
 
@@ -690,12 +698,12 @@ cmake --build --preset full-release --parallel
 
 ## 4. 执行顺序与依赖关系总图
 
-| 执行次序 | 工作包 | 前置依赖 | 预计影响范围 | 完成后即可验收的独立价值 |
-| --- | --- | --- | --- | --- |
-| **Step 1** | **WP1（P0）** | 无 | `features`（3 文件 + 2 测试） | 彻底堵住图库失败重建污染旧代的数据破坏漏洞 |
-| **Step 2** | **WP2（P1）** | 无（与 WP1 并行可行，建议串行稳妥推进） | `search` + `task`（8 文件 + 2 测试） | 消除多线程 `close` UB、取消误报、背压拷贝与在途请求跨代混用 |
-| **Step 3** | **WP3（P1）** | 建议在 WP2 之后（避免重复编 Python 扩展） | `python` + CMake（10 文件） | 打通无 CUDA/TRT 的 Python 流式接口与 `inferrt-benchmark` 安装消费 |
-| **Step 4** | **WP4（P1/P2）** | 无（可在 WP3 后同步测 CPU/GPU 基准） | `tools/benchmark_suites.py` + 测试 | 消除基准伪通过与崩溃，恢复 M2/M4 验收数据可信度 |
-| **Step 5** | **WP5（P2）** | 建议在 WP3/WP4 之后（顺带接入 `benchmark_suites.py`） | `core` + `model` + `features` + `task` + `python` | 补齐四阶段 `Task::explain()` 与真实精度/设备/工作区内省 |
-| **Step 6** | **WP6（P1）** | WP1–WP5 全部完成 | `docs/architecture-review.md` + `WORKLOG.md` | 完成 95 项逐号闭环审计，给出客观的 `1.0.0` 放行/暂缓裁决 |
+| 执行次序 | 工作包 | 当前状态 | 前置依赖 | 预计影响范围 | 完成后即可验收的独立价值 |
+| --- | --- | --- | --- | --- | --- |
+| **Step 1** | **WP1（P0）** | ✅ 已闭环 | 无 | `features`（3 文件 + 2 测试） | 彻底堵住图库失败重建污染旧代的数据破坏漏洞 |
+| **Step 2** | **WP2（P1）** | ✅ 已闭环 | 无 | `search` + `task`（8 文件 + 3 测试） | 消除多线程 `close` UB、取消误报、背压拷贝、排空竞态与在途请求跨代混用 |
+| **Step 3** | **WP3（P1）** | ⏳ 待实施（下一步） | 建议在 WP2 之后（避免重复编 Python 扩展） | `python` + CMake（10 文件） | 打通无 CUDA/TRT 的 Python 流式接口与 `inferrt-benchmark` 安装消费 |
+| **Step 4** | **WP4（P1/P2）** | ⏳ 待实施 | 无（可在 WP3 后同步测 CPU/GPU 基准） | `tools/benchmark_suites.py` + 测试 | 消除基准伪通过与崩溃，恢复 M2/M4 验收数据可信度 |
+| **Step 5** | **WP5（P2）** | ⏳ 待实施 | 建议在 WP3/WP4 之后（顺带接入 `benchmark_suites.py`） | `core` + `model` + `features` + `task` + `python` | 补齐四阶段 `Task::explain()` 与真实精度/设备/工作区内省 |
+| **Step 6** | **WP6（P1）** | ⏳ 待实施 | WP1–WP5 全部完成 | `docs/architecture-review.md` + `WORKLOG.md` | 完成 95 项逐号闭环审计，给出客观的 `1.0.0` 放行/暂缓裁决 |
 

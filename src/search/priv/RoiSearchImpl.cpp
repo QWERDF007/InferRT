@@ -595,9 +595,30 @@ const features::ImageFeatureEncoder &RoiGallery::encoder() const noexcept
     return *impl_->encoder;
 }
 
+RoiGallery::Snapshot RoiGallery::snapshot() const noexcept
+{
+    Snapshot snap;
+    if (!impl_)
+        return snap;
+    auto active = impl_->active.load();
+    snap.size_  = active ? active->ids.size() : 0U;
+    snap.owner_ = impl_.get();
+    snap.data_  = std::move(active);
+    return snap;
+}
+
 std::vector<std::vector<RoiSearchResult>> RoiGallery::searchBatch(std::span<const cv::Mat> samples, int top_k) const
 {
     return impl_->searchBatch<RoiSearchResult>(samples, top_k);
+}
+
+std::vector<std::vector<RoiSearchResult>> RoiGallery::searchBatch(const Snapshot &snapshot,
+                                                                  std::span<const cv::Mat> samples, int top_k) const
+{
+    if (!impl_ || snapshot.owner_ != impl_.get() || !snapshot.data_)
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected a valid snapshot belonging to this gallery");
+    auto typed = std::static_pointer_cast<const priv::FlatGallerySnapshot>(snapshot.data_);
+    return impl_->searchBatchOnSnapshot<RoiSearchResult>(typed, samples, top_k);
 }
 
 void RoiGallery::save(const fs::path &path) const

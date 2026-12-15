@@ -251,3 +251,56 @@ def test_detection_gallery_task(sdk, yolo_files, repo_root, model_root):
     assert request.done()
     with pytest.raises(sdk.GalleryError):
         stream.submit(image)
+
+
+@pytest.mark.integration
+def test_task_stream_concurrent_close_and_cancel_across_process(sdk, yolo_files, repo_root, model_root, build_dir):
+    if not hasattr(sdk, "RoiGallery") or not hasattr(sdk, "TaskStream"):
+        pytest.skip("search or TaskStream disabled")
+    import subprocess
+    import sys
+
+    weights = require_file(model_root / "dinov3/dinov3_vits16.wts", "DINOv3 S16")
+    image_path = repo_root / "assets/pics/bus.jpg"
+    child = f"""
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import threading
+sys.path.insert(0, {str(repo_root / 'tests' / 'python')!r})
+from helpers.vision import ensure_module_path
+ensure_module_path(Path({str(build_dir)!r}))
+import cv2
+import inferrt as sdk
+
+image = cv2.imread({str(image_path)!r})
+detector = sdk.Detector.load({str(yolo_files[0])!r}, model="yolov8n", max_batch=2)
+encoder = sdk.Encoder.load(Path({str(weights)!r}), model="dinov3_vits16", max_batch=2)
+gallery = sdk.RoiGallery(encoder)
+gallery.add(image, [(0, 0, 320, 300), (60, 400, 450, 300)], [1, 2])
+task = sdk.Task().detect(detector).crop().encode(encoder).search(gallery, top_k=2)
+
+# Completed request cancel() must return False.
+with task.stream(max_inflight=4, batch_size=1) as s0:
+    done_req = s0.submit(image)
+    res = done_req.result()
+    assert res and not done_req.cancel(), "completed request cancel() must be False"
+
+# Concurrent close from 4 threads across multiple rounds must exit cleanly.
+for _ in range(10):
+    stream = task.stream(max_inflight=8, batch_size=2)
+    reqs = [stream.submit(image) for _ in range(6)]
+    barrier = threading.Barrier(4, timeout=10)
+    def closer():
+        barrier.wait()
+        stream.close()
+    with ThreadPoolExecutor(4) as pool:
+        futs = [pool.submit(closer) for _ in range(4)]
+        for f in futs:
+            f.result()
+    for r in reqs:
+        out = r.result()
+        assert out, "accepted request must be drained on close()"
+"""
+    proc = subprocess.run([sys.executable, "-c", child], capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, f"returncode={proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"

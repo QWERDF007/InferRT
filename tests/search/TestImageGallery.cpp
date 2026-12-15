@@ -127,4 +127,43 @@ TEST(ImageGalleryTest, SupportsAtomicAddInterleavedQueriesConcurrencyAndPersiste
     EXPECT_EQ(rois.size(), 0U);
     rois.add(red, std::vector<cv::Rect>{{0, 0, 32, 32}}, std::vector<int64_t>{1});
     EXPECT_EQ(rois.size(), 1U);
+
+    // Snapshot handles validate ownership, reject empty defaults, and pin generations across mutations.
+    {
+        irt::search::ImageGallery::Snapshot empty_img_snap;
+        EXPECT_TRUE(empty_img_snap.empty());
+        EXPECT_EQ(empty_img_snap.size(), 0U);
+        EXPECT_EQ(empty_img_snap.generationId(), nullptr);
+        EXPECT_THROW((void)gallery_a.searchBatch(empty_img_snap, std::vector<cv::Mat>{red}, 1), irt::Exception);
+        EXPECT_THROW((void)gallery_b.searchBatch(gallery_a.snapshot(), std::vector<cv::Mat>{red}, 1), irt::Exception);
+
+        const auto pinned_img = reloaded.snapshot();
+        EXPECT_EQ(pinned_img.size(), 3U);
+        const cv::Mat yellow(48, 48, CV_8UC3, cv::Scalar(10, 230, 230));
+        const auto    yellow_query = std::vector<cv::Mat>{yellow};
+        reloaded.add(yellow, 999);
+        EXPECT_NE(reloaded.snapshot().generationId(), pinned_img.generationId());
+        const auto old_img_hits = reloaded.searchBatch(pinned_img, yellow_query, 4).at(0);
+        EXPECT_EQ(old_img_hits.size(), 3U);
+        for (const auto &hit : old_img_hits)
+            EXPECT_NE(hit.image_id, 999);
+        EXPECT_EQ(reloaded.searchBatch(yellow_query, 1).at(0).at(0).image_id, 999);
+
+        irt::search::RoiGallery::Snapshot empty_roi_snap;
+        EXPECT_TRUE(empty_roi_snap.empty());
+        EXPECT_EQ(empty_roi_snap.generationId(), nullptr);
+        irt::search::RoiGallery other_rois(encoder);
+        EXPECT_THROW((void)rois.searchBatch(empty_roi_snap, std::vector<cv::Mat>{red}, 1), irt::Exception);
+        EXPECT_THROW((void)other_rois.searchBatch(rois.snapshot(), std::vector<cv::Mat>{red}, 1), irt::Exception);
+
+        const auto pinned_roi = rois.snapshot();
+        EXPECT_EQ(pinned_roi.size(), 1U);
+        rois.add(red, std::vector<cv::Rect>{{0, 0, 32, 32}}, std::vector<int64_t>{99});
+        EXPECT_NE(rois.snapshot().generationId(), pinned_roi.generationId());
+        const auto roi_hits_old = rois.searchBatch(pinned_roi, std::vector<cv::Mat>{red}, 2);
+        ASSERT_EQ(roi_hits_old.at(0).size(), 1U);
+        EXPECT_EQ(roi_hits_old[0][0].roi_id, 1);
+        const auto roi_hits_new = rois.searchBatch(std::vector<cv::Mat>{red}, 2);
+        EXPECT_EQ(roi_hits_new[0].size(), 2U);
+    }
 }
