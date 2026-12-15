@@ -79,13 +79,16 @@ public:
     std::vector<float>            extract(const RoiFeatureItem &item);
     std::vector<float>            extractBatch(const std::vector<RoiFeatureItem> &items, size_t begin, size_t count);
     std::vector<float>            extract(const std::vector<RoiFeatureItem> &items);
+    // Optional FNV-1a checksums in item order bind each decoded file to its expected bytes.
     std::vector<float>            extractAll(const std::vector<RoiFeatureItem>                         &items,
-                                             const std::function<void(size_t, size_t, size_t, size_t)> &progress = {});
+                                             const std::function<void(size_t, size_t, size_t, size_t)> &progress = {},
+                   std::span<const std::string> image_checksums = {});
 
     // Completed ROI rows in arbitrary original-index order, at most one crop batch per callback.
     using BatchConsumer = std::function<void(const std::vector<size_t> &, const std::vector<float> &)>;
     void extractTo(const std::vector<RoiFeatureItem> &items, const BatchConsumer &consume,
-                   const std::function<void(size_t, size_t, size_t, size_t)> &progress = {});
+                   const std::function<void(size_t, size_t, size_t, size_t)> &progress = {},
+                   std::span<const std::string> image_checksums = {});
 
 private:
     class Impl;

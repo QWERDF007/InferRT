@@ -21,6 +21,8 @@ const char *dinoStatusName(const DinoSearchStatus status) noexcept
     {
     case DinoSearchStatus::Completed:  return "completed";
     case DinoSearchStatus::Incomplete: return "incomplete";
+    case DinoSearchStatus::TimedOut:   return "timed_out";
+    case DinoSearchStatus::Cancelled:  return "cancelled";
     case DinoSearchStatus::Failed:     return "error";
     default:                           return "unknown";
     }

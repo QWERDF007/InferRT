@@ -10,24 +10,26 @@ if(NOT INFERRT_BUILD_TENSORRT)
     return()
 endif()
 
-if(MSVC)
-    set_source_files_properties(priv/dino/DinoSimilarityAvx2.cpp
-        PROPERTIES
-            COMPILE_OPTIONS "/arch:AVX2"
-            COMPILE_DEFINITIONS "INFERRT_DINO_SIMD_AVX2=1")
-    set_source_files_properties(priv/patch/StageFrameAvx2.cpp
-        PROPERTIES
-            COMPILE_OPTIONS "/arch:AVX2"
-            COMPILE_DEFINITIONS "INFERRT_PATCH_SIMD_AVX2=1")
-else()
-    set_source_files_properties(priv/dino/DinoSimilarityAvx2.cpp
-        PROPERTIES
-            COMPILE_OPTIONS "-mavx2"
-            COMPILE_DEFINITIONS "INFERRT_DINO_SIMD_AVX2=1")
-    set_source_files_properties(priv/patch/StageFrameAvx2.cpp
-        PROPERTIES
-            COMPILE_OPTIONS "-mavx2"
-            COMPILE_DEFINITIONS "INFERRT_PATCH_SIMD_AVX2=1")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
+    if(MSVC)
+        set_source_files_properties(priv/dino/DinoSimilarityAvx2.cpp
+            PROPERTIES
+                COMPILE_OPTIONS "/arch:AVX2"
+                COMPILE_DEFINITIONS "INFERRT_DINO_SIMD_AVX2=1")
+        set_source_files_properties(priv/patch/StageFrameAvx2.cpp
+            PROPERTIES
+                COMPILE_OPTIONS "/arch:AVX2"
+                COMPILE_DEFINITIONS "INFERRT_PATCH_SIMD_AVX2=1")
+    else()
+        set_source_files_properties(priv/dino/DinoSimilarityAvx2.cpp
+            PROPERTIES
+                COMPILE_OPTIONS "-mavx2;-mfma"
+                COMPILE_DEFINITIONS "INFERRT_DINO_SIMD_AVX2=1")
+        set_source_files_properties(priv/patch/StageFrameAvx2.cpp
+            PROPERTIES
+                COMPILE_OPTIONS "-mavx2"
+                COMPILE_DEFINITIONS "INFERRT_PATCH_SIMD_AVX2=1")
+    endif()
 endif()
 
 set(_INFERRT_FEATURES_PRIVATE_LIBS

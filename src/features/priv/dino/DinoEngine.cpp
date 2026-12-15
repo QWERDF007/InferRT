@@ -227,12 +227,12 @@ DinoSearchResponse runSearchPipeline(DinoSearchSnapshot &snapshot, const DinoQue
     detail.diagnostics.query_local_selection
         = query.selection_note + ";similarity_backend=" + scan.similarity_backend;
 
-    if (deadline.expired() || scan.incomplete || fine.incomplete)
+    const bool timed_out = deadline.expired();
+    if (timed_out || scan.incomplete || fine.incomplete)
     {
-        detail.status   = DinoSearchStatus::Incomplete;
+        detail.status   = timed_out ? DinoSearchStatus::TimedOut : DinoSearchStatus::Incomplete;
         detail.decision = DinoSearchDecision::Incomplete;
-        detail.message
-            = "Query exceeded the wall deadline or some candidates failed; results are partial.";
+        detail.message = timed_out ? "Query exceeded the wall deadline" : "Some candidates failed";
     }
     else
     {
@@ -288,6 +288,58 @@ DinoBuildReport dinoBuildItems(const std::vector<DinoImageItem> &items, const Di
                                const fs::path &index_root, const DinoBuildProgressCallback &progress_callback,
                                const DinoOperationControl &control)
 {
+    dinoValidateConfig(config);
+    if (control.cancelled && control.cancelled())
+        throw Exception(Status::INVALID_OPERATION, "Cancelled");
+    if (items.empty())
+    {
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Gallery items list is empty");
+    }
+
+    reportProgress(progress_callback, DinoBuildStage::LoadingModel, 0, 0, 0, 0, 0, "loading frozen backbone");
+    DinoBackbone backbone(config);
+    return dinoBuildItemsWithViewExtractor(
+        items, config, index_root, backbone.signature().weights_checksum, backbone.patchSize(), backbone.encoderEdge(),
+        std::max<size_t>(1U, backbone.maxBatchSize()),
+        [&](const DinoCanonicalImage &canonical, const std::vector<DinoViewPlan> &plans)
+        {
+            auto       spec  = dinoViewPreprocessSpec(backbone.encoderEdge(), backbone.patchSize());
+            spec.backend     = config.runtime.preprocess_backend;
+            const auto batch = std::max<size_t>(1U, backbone.maxBatchSize());
+            std::vector<DinoFeatureGrid> all_grids;
+            all_grids.reserve(plans.size());
+            for (size_t begin = 0; begin < plans.size(); begin += batch)
+            {
+                if (control.cancelled && control.cancelled())
+                {
+                    throw irt::Exception(irt::Status::INVALID_OPERATION, "Cancelled");
+                }
+                const size_t                count = std::min(batch, plans.size() - begin);
+                std::vector<DinoViewRaster> rasters;
+                rasters.reserve(count);
+                for (size_t view_idx = 0; view_idx < count; ++view_idx)
+                {
+                    rasters.push_back(dinoRenderView(canonical.image, plans[begin + view_idx], spec));
+                }
+                auto grids = backbone.extract(rasters);
+                for (auto &grid : grids)
+                {
+                    all_grids.push_back(std::move(grid));
+                }
+            }
+            return all_grids;
+        },
+        progress_callback, control);
+}
+
+DinoBuildReport dinoBuildItemsWithViewExtractor(const std::vector<DinoImageItem> &items,
+                                                const DinoRegionSearchConfig &config, const fs::path &index_root,
+                                                const std::string &weights_checksum, const int patch_size,
+                                                const int encoder_edge, const size_t max_batch_size,
+                                                const DinoImageViewsExtractor &extract_views,
+                                                const DinoBuildProgressCallback &progress_callback,
+                                                const DinoOperationControl &control)
+{
     const auto started = dinoNowMs();
     dinoValidateConfig(config);
     if (control.cancelled && control.cancelled())
@@ -309,24 +361,23 @@ DinoBuildReport dinoBuildItems(const std::vector<DinoImageItem> &items, const Di
         }
     }
 
-    reportProgress(progress_callback, DinoBuildStage::LoadingModel, 0, 0, 0, 0, 0, "loading frozen backbone");
-    DinoBackbone backbone(config);
-    DinoViewPlanner  planner(backbone.patchSize(), backbone.encoderEdge(), config.gallery_views.view_overlap,
+    DinoViewPlanner planner(patch_size, encoder_edge, config.gallery_views.view_overlap,
                             config.gallery_views.gallery_tile_edges, config.query_features.query_roi_target_lengths);
     DinoDescriptorBuildConfig descriptor_config;
-    descriptor_config.coarse_dimension = config.descriptors.coarse_dimension;
-    descriptor_config.local_representatives = config.descriptors.local_representatives;
-    descriptor_config.window.ratios = config.descriptors.region_window_ratios;
-    descriptor_config.window.stride_ratio = config.descriptors.region_window_stride_ratio;
+    descriptor_config.coarse_dimension          = config.descriptors.coarse_dimension;
+    descriptor_config.local_representatives     = config.descriptors.local_representatives;
+    descriptor_config.window.ratios             = config.descriptors.region_window_ratios;
+    descriptor_config.window.stride_ratio       = config.descriptors.region_window_stride_ratio;
     descriptor_config.window.min_valid_fraction = config.descriptors.region_min_valid_fraction;
-    descriptor_config.merge_enabled = config.descriptors.merge_enabled;
-    descriptor_config.merge_epsilon = config.descriptors.merge_epsilon;
-    descriptor_config.max_leaf_side_patches = config.descriptors.max_leaf_side_patches;
+    descriptor_config.merge_enabled             = config.descriptors.merge_enabled;
+    descriptor_config.merge_epsilon             = config.descriptors.merge_epsilon;
+    descriptor_config.max_leaf_side_patches     = config.descriptors.max_leaf_side_patches;
 
-    const auto root = fs::absolute(index_root).lexically_normal();
-    const auto contract = DinoIndexContract::fromConfig(config, backbone.signature().weights_checksum);
+    const auto      root     = fs::absolute(index_root).lexically_normal();
+    const auto      contract = DinoIndexContract::fromConfig(config, weights_checksum);
     DinoIndexWriter writer(root, contract);
-    size_t processed = 0;
+    size_t          processed = 0;
+    const size_t    batch     = std::max<size_t>(1U, max_batch_size);
     for (size_t index = 0; index < items.size(); ++index)
     {
         const auto &item = items[index];
@@ -335,29 +386,15 @@ DinoBuildReport dinoBuildItems(const std::vector<DinoImageItem> &items, const Di
             writer.abort();
             throw irt::Exception(irt::Status::INVALID_OPERATION, "Cancelled");
         }
-        DinoCanonicalImage canonical;
+        DinoCanonicalImage             canonical;
+        std::vector<DinoViewPlan>      plans;
+        std::vector<DinoViewDescriptors> staged_descriptors;
+        bool                           staged_ok = false;
         try
         {
             canonical = DinoImageLoader::load(item.image_path, item.image_id);
-        }
-        catch (const irt::Exception &error)
-        {
-            if (error.code() != irt::Status::ERROR_INVALID_ARGUMENT && error.code() != irt::Status::ERROR_NOT_IMPLEMENTED)
-                throw;
-            report.failed_files.push_back(dinoPathToUtf8(fs::absolute(item.image_path).lexically_normal()));
-            report.messages.push_back(std::string("failed: ") + dinoPathToUtf8(item.image_path.filename()) + " -> "
-                                      + error.what());
-        }
-        // Once an image enters the writer, any error invalidates the entire unpublished generation.
-        if (!canonical.image.empty())
-        {
-            writer.addImage(canonical.record);
-            const auto image_index = writer.imageIdentities().size() - 1U;
-            const auto plans = planner.planGalleryViews(canonical.record.width, canonical.record.height);
-            auto       spec        = dinoViewPreprocessSpec(planner.encoderEdge(), planner.patchSize());
-            spec.backend           = config.runtime.preprocess_backend;
-            const auto batch = std::max<size_t>(1U, backbone.maxBatchSize());
-
+            plans     = planner.planGalleryViews(canonical.record.width, canonical.record.height);
+            staged_descriptors.reserve(plans.size());
             for (size_t begin = 0; begin < plans.size(); begin += batch)
             {
                 if (control.cancelled && control.cancelled())
@@ -365,18 +402,48 @@ DinoBuildReport dinoBuildItems(const std::vector<DinoImageItem> &items, const Di
                     writer.abort();
                     throw irt::Exception(irt::Status::INVALID_OPERATION, "Cancelled");
                 }
-                const size_t count = std::min(batch, plans.size() - begin);
-                std::vector<DinoViewRaster> rasters;
-                rasters.reserve(count);
-                for (size_t view_idx = 0; view_idx < count; ++view_idx)
+                const size_t              count = std::min(batch, plans.size() - begin);
+                std::vector<DinoViewPlan> slice(plans.begin() + begin, plans.begin() + begin + count);
+                const auto                grids = extract_views(canonical, slice);
+                if (grids.size() != slice.size())
                 {
-                    rasters.push_back(dinoRenderView(canonical.image, plans[begin + view_idx], spec));
+                    throw irt::Exception(irt::Status::ERROR_INTERNAL, "Extracted view count mismatch");
                 }
-                const auto grids = backbone.extract(rasters);
                 for (size_t view_idx = 0; view_idx < grids.size(); ++view_idx)
                 {
-                    const auto view_id = writer.addView(static_cast<int>(image_index), plans[begin + view_idx]);
-                    const auto descriptors = dinoBuildViewDescriptors(view_id, grids[view_idx], descriptor_config);
+                    staged_descriptors.push_back(dinoBuildViewDescriptors(
+                        static_cast<int>(begin + view_idx), grids[view_idx], descriptor_config));
+                }
+            }
+            staged_ok = !canonical.image.empty();
+        }
+        catch (const irt::Exception &error)
+        {
+            if (error.code() != irt::Status::ERROR_INVALID_ARGUMENT && error.code() != irt::Status::ERROR_NOT_IMPLEMENTED)
+            {
+                writer.abort();
+                throw;
+            }
+            report.failed_files.push_back(dinoPathToUtf8(fs::absolute(item.image_path).lexically_normal()));
+            report.messages.push_back(std::string("failed: ") + dinoPathToUtf8(item.image_path.filename()) + " -> "
+                                      + error.what());
+        }
+        catch (...)
+        {
+            writer.abort();
+            throw;
+        }
+        // Only commit an image into the writer once every view and descriptor succeeds.
+        if (staged_ok)
+        {
+            try
+            {
+                writer.addImage(canonical.record);
+                const auto image_index = writer.imageIdentities().size() - 1U;
+                for (size_t view_idx = 0; view_idx < plans.size(); ++view_idx)
+                {
+                    const auto  view_id     = writer.addView(static_cast<int>(image_index), plans[view_idx]);
+                    const auto &descriptors = staged_descriptors[view_idx];
                     for (size_t region = 0; region < descriptors.region_meta.size(); ++region)
                     {
                         writer.addRegion(view_id, descriptors.region_meta[region], descriptors.region_vectors[region]);
@@ -386,6 +453,11 @@ DinoBuildReport dinoBuildItems(const std::vector<DinoImageItem> &items, const Di
                         writer.addLocal(view_id, descriptors.local_meta[local], descriptors.local_vectors[local]);
                     }
                 }
+            }
+            catch (...)
+            {
+                writer.abort();
+                throw;
             }
         }
         ++processed;
@@ -567,8 +639,17 @@ DinoBuildReport dinoBuildIndex(const fs::path &gallery_root, const DinoRegionSea
      using Input = std::variant<FileInput, std::shared_ptr<const Query::Data>>;
 
      DinoSearchResponse run(Input input, const DinoSearchOptions &options, const DinoSearchProgressCallback &progress,
-                            const DinoOperationControl &control)
+                            const DinoOperationControl &caller)
      {
+         struct Cancelled {};
+         DinoOperationControl control;
+         if (caller.cancelled)
+             control.cancelled = [&caller]
+             {
+                 if (caller.cancelled())
+                     throw Cancelled{};
+                 return false;
+             };
          if (options.deadline_ms < 0)
              throw Exception(Status::ERROR_INVALID_ARGUMENT, "Request deadline must be zero or positive");
          if (options.exclude != DinoExclusion::None && options.query_image_id < 0)
@@ -579,11 +660,11 @@ DinoBuildReport dinoBuildIndex(const fs::path &gallery_root, const DinoRegionSea
          const auto        *root      = file ? file->root : nullptr;
          double             decode_ms = 0, extract_ms = 0;
          size_t             forwards   = 0;
-         auto               incomplete = [](const char *message)
+         auto stopped = [](DinoSearchStatus status, const char *message)
          {
              DinoSearchResponse result;
-             result.status   = DinoSearchStatus::Incomplete;
-             result.decision = DinoSearchDecision::Incomplete;
+             result.status   = status;
+             result.decision = status == DinoSearchStatus::Failed ? DinoSearchDecision::Error : DinoSearchDecision::Incomplete;
              result.message  = message;
              return result;
          };
@@ -593,13 +674,13 @@ DinoBuildReport dinoBuildIndex(const fs::path &gallery_root, const DinoRegionSea
              auto gallery = root ? nullptr : snapshot();
              checkCancellation(control);
              if (deadline.expired())
-                 return incomplete("Query deadline expired before opening index");
+                 return stopped(DinoSearchStatus::TimedOut, "Query deadline expired before opening index");
              if (root)
              {
                  gallery = open(*root);
                  checkCancellation(control);
                  if (deadline.expired())
-                     return incomplete("Query deadline expired while opening index");
+                     return stopped(DinoSearchStatus::TimedOut, "Query deadline expired while opening index");
              }
              DinoQuery        local;
              const DinoQuery *query = &local;
@@ -608,17 +689,17 @@ DinoBuildReport dinoBuildIndex(const fs::path &gallery_root, const DinoRegionSea
                  reportSearchProgress(progress, DinoSearchStage::Decode, 0, 0, 1, 1, 1, "decode query image");
                  checkCancellation(control);
                  if (deadline.expired())
-                     return incomplete("Query deadline expired before decoding");
+                     return stopped(DinoSearchStatus::TimedOut, "Query deadline expired before decoding");
                  const auto decoding = dinoNowMs();
                  const auto image    = DinoImageLoader::load(file->request.query_path);
                  const auto roi      = dinoToInternalRoi(file->request.roi, image.record.width, image.record.height);
                  decode_ms           = dinoNowMs() - decoding;
                  if (deadline.expired())
-                     return incomplete("Query deadline expired while decoding");
+                     return stopped(DinoSearchStatus::TimedOut, "Query deadline expired while decoding");
                  reportSearchProgress(progress, DinoSearchStage::QueryExtract, 0, 0, 1, 1, 1, "extract query features");
                  checkCancellation(control);
                  if (deadline.expired())
-                     return incomplete("Query deadline expired before extraction");
+                     return stopped(DinoSearchStatus::TimedOut, "Query deadline expired before extraction");
                  const auto extracting = dinoNowMs();
                  local                 = dinoBuildQuery(image, roi, backbone(), planner, config, forwards);
                  extract_ms            = dinoNowMs() - extracting;
@@ -631,7 +712,7 @@ DinoBuildReport dinoBuildIndex(const fs::path &gallery_root, const DinoRegionSea
                  query = &encoded->features;
              }
              if (deadline.expired())
-                 return incomplete("Query deadline expired before scanning");
+                 return stopped(DinoSearchStatus::TimedOut, "Query deadline expired before scanning");
              return runSearchPipeline(*gallery, *query, options, config, backbone(), planner, progress, deadline,
                                       control);
          };
@@ -641,15 +722,19 @@ DinoBuildReport dinoBuildIndex(const fs::path &gallery_root, const DinoRegionSea
          {
              result = execute();
          }
+         catch (const Cancelled &)
+         {
+             result = stopped(DinoSearchStatus::Cancelled, "Query cancelled");
+         }
          catch (const Exception &error)
          {
              if (error.code() != Status::ERROR_OUT_OF_MEMORY)
                  throw;
-             result = incomplete("GPU resource exhausted while searching");
+             result = stopped(DinoSearchStatus::Failed, "GPU resource exhausted while searching");
          }
          catch (const std::bad_alloc &)
          {
-             result = incomplete("Host memory exhausted while searching");
+             result = stopped(DinoSearchStatus::Failed, "Host memory exhausted while searching");
          }
          result.request_id               = options.request_id;
          result.timings.decode_ms        = decode_ms;

@@ -16,11 +16,23 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 
 
 namespace irt::features::priv {
+
+struct DinoCanonicalImage;
+
+using DinoImageViewsExtractor
+    = std::function<std::vector<DinoFeatureGrid>(const DinoCanonicalImage &, const std::vector<DinoViewPlan> &)>;
+INFERRT_FEATURES_API DinoBuildReport dinoBuildItemsWithViewExtractor(
+    const std::vector<DinoImageItem> &items, const DinoRegionSearchConfig &config,
+    const std::filesystem::path &index_root, const std::string &weights_checksum, int patch_size, int encoder_edge,
+    size_t max_batch_size, const DinoImageViewsExtractor &extract_views,
+    const DinoBuildProgressCallback &progress_callback = {}, const DinoOperationControl &control = {});
 
 /**
  * @brief 索引持久化契约（Manifest 强类型定义）。
@@ -181,6 +193,7 @@ private:
     std::vector<int64_t>         region_offsets_{0};
     std::vector<int64_t>         local_offsets_{0};
     std::vector<DinoImageIdentity> images_{};
+    std::unordered_set<int64_t>  image_ids_{};
     std::vector<size_t>          image_view_counts_{};
     std::vector<size_t>          image_region_counts_{};
     std::vector<size_t>          image_local_counts_{};
@@ -225,6 +238,11 @@ public:
     const std::vector<DinoIndexView> &views() const noexcept
     {
         return views_;
+    }
+
+    const std::vector<int64_t> &offsets() const noexcept
+    {
+        return offsets_;
     }
 
     size_t descriptorDim() const noexcept
@@ -307,9 +325,10 @@ private:
                                  size_t count, const char *label, DinoCompactScratch &scratch) const;
 
     std::shared_ptr<internal::IndexGeneration> generation_;
-    std::filesystem::path        index_root_{};
-    DinoIndexContract            contract_{};
+    std::filesystem::path          index_root_{};
+    DinoIndexContract              contract_{};
     std::vector<DinoImageIdentity> images_{};
+    std::unordered_map<int64_t, int> image_id_to_index_{};
     std::vector<DinoIndexView>   views_{};
     std::vector<int64_t>         offsets_{};
     size_t                       descriptor_dim_{0};

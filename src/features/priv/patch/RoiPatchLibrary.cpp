@@ -1352,6 +1352,30 @@ void RoiPatchLibrary::calibrate(const std::vector<RoiPatchCalibrationFrame> &fra
     state_->active.swap(next);
 }
 
+namespace {
+std::vector<RoiFeatureItem> toPatchItems(std::span<const cv::Rect2f> boxes, std::span<const int64_t> ids)
+{
+    if (boxes.size() != ids.size())
+        throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected one ID per ROI");
+    std::vector<RoiFeatureItem> items;
+    items.reserve(boxes.size());
+    for (size_t i = 0; i < boxes.size(); ++i)
+    {
+        const auto &b = boxes[i];
+        if (!std::isfinite(b.x) || !std::isfinite(b.y) || !std::isfinite(b.width) || !std::isfinite(b.height)
+            || b.width <= 0.0f || b.height <= 0.0f)
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected finite positive ROI dimensions");
+        items.push_back({ids[i], {}, {b.x, b.y, b.x + b.width, b.y + b.height}, {}});
+    }
+    return items;
+}
+} // namespace
+
+void RoiPatchLibrary::append(const cv::Mat &image, std::span<const cv::Rect2f> boxes, std::span<const int64_t> ids)
+{
+    append(image, toPatchItems(boxes, ids));
+}
+
 void RoiPatchLibrary::append(const cv::Mat &image, const std::vector<RoiFeatureItem> &items)
 {
     std::lock_guard                  lock(state_->mutex);
@@ -1372,6 +1396,12 @@ void RoiPatchLibrary::append(const cv::Mat &image, const std::vector<RoiFeatureI
     p.extractBatches(image, items,
                      [&](Vectors src, size_t start, int n, cudaStream_t s) { p.bank->appendSlice(src, start, n, s); });
     p.bank->commitAppendIds(items, incoming, p.stream.s);
+}
+
+RoiPatchLibrary::Query RoiPatchLibrary::encodeRects(const cv::Mat &image, std::span<const cv::Rect2f> boxes)
+{
+    const std::vector<int64_t> dummy_ids(boxes.size(), 0);
+    return encode(image, toPatchItems(boxes, dummy_ids));
 }
 
 RoiPatchLibrary::Query RoiPatchLibrary::encode(const cv::Mat &image, const std::vector<RoiFeatureItem> &items)

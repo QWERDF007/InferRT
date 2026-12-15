@@ -365,14 +365,11 @@ void DinoIndexWriter::addImage(const DinoImageIdentity &record)
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "Index image identity must contain positive dimensions");
     }
-    for (const auto &image : images_)
+    if (!image_ids_.insert(record.image_id).second)
     {
-        if (image.image_id == record.image_id)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                                 "Index image identity duplicates an existing image id: %lld",
-                                 static_cast<long long>(record.image_id));
-        }
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                             "Index image identity duplicates an existing image id: %lld",
+                             static_cast<long long>(record.image_id));
     }
     images_.push_back(record);
     image_view_counts_.push_back(0U);
@@ -674,7 +671,9 @@ DinoIndexReader::DinoIndexReader(std::shared_ptr<internal::IndexGeneration> gene
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Index descriptor dimension must be positive");
     }
-    for (const auto &image : json::array(json::member(metadata, "images")))
+    const auto &images_json = json::array(json::member(metadata, "images"));
+    image_id_to_index_.reserve(images_json.Size());
+    for (const auto &image : images_json)
     {
         DinoImageIdentity record;
         record.image_id = json::get<int64_t>(image, "image_id");
@@ -683,6 +682,7 @@ DinoIndexReader::DinoIndexReader(std::shared_ptr<internal::IndexGeneration> gene
         record.file_size = json::get<int64_t>(image, "file_size");
         record.mtime_ns = json::get<int64_t>(image, "mtime_ns");
         json::read(image, "content_checksum", record.content_checksum);
+        image_id_to_index_.try_emplace(record.image_id, static_cast<int>(images_.size()));
         images_.push_back(std::move(record));
     }
     loadViews();
@@ -1064,14 +1064,8 @@ int DinoIndexReader::viewOfLocalDescriptor(const size_t index) const
 
 int DinoIndexReader::imageIndexById(const int64_t image_id) const
 {
-    for (size_t index = 0; index < images_.size(); ++index)
-    {
-        if (images_[index].image_id == image_id)
-        {
-            return static_cast<int>(index);
-        }
-    }
-    return -1;
+    const auto it = image_id_to_index_.find(image_id);
+    return it == image_id_to_index_.end() ? -1 : it->second;
 }
 
 

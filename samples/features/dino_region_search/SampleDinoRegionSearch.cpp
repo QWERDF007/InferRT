@@ -288,6 +288,14 @@ irt::features::DinoSearchRequest buildRequest(const Arguments &arguments)
 }
 
 
+int searchExitCode(irt::features::DinoSearchStatus status) noexcept
+{
+    using irt::features::DinoSearchStatus;
+    if (status == DinoSearchStatus::Completed)
+        return 0;
+    return status == DinoSearchStatus::Failed ? 6 : 5;
+}
+
 int cliExitCode(const irt::Status status) noexcept
 {
     switch (status)
@@ -433,8 +441,7 @@ int main(int argc, char **argv)
                         loaded = true;
                     }
                     response = session.search(request);
-                    item_code = response.status == irt::features::DinoSearchStatus::Incomplete ? 5 :
-                                response.status == irt::features::DinoSearchStatus::Failed ? 6 : 0;
+                    item_code = searchExitCode(response.status);
                 } catch (const irt::Exception &error) {
                     response.request_id = request.request_id;
                     response.status = irt::features::DinoSearchStatus::Failed;
@@ -467,11 +474,7 @@ int main(int argc, char **argv)
             {
                 writeTextFile(fs::u8path(arguments.output), json);
             }
-            if (response.status == irt::features::DinoSearchStatus::Incomplete)
-            {
-                return 5;
-            }
-            return 0;
+            return searchExitCode(response.status);
         }
 
 

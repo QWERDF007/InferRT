@@ -157,42 +157,28 @@ std::string decodePipelineName()
 } // namespace
 
 DinoImageCache::DinoImageCache(const uint64_t budget_bytes)
-    : budget_bytes_(budget_bytes)
+    : cache_(budget_bytes)
 {
 }
 
 std::shared_ptr<const DinoCanonicalImage> DinoImageCache::find(const std::string &key)
 {
-    std::lock_guard lock(mutex_);
-    const auto      it = entries_.find(key);
-    if (it == entries_.end())
-    {
-        ++misses_;
-        return nullptr;
-    }
-    order_.erase(it->second.order);
-    order_.push_front(key);
-    it->second.order = order_.begin();
-    ++hits_;
-    return it->second.image;
+    return cache_.find(key);
 }
 
 size_t DinoImageCache::hits() const noexcept
 {
-    std::lock_guard lock(mutex_);
-    return hits_;
+    return cache_.hits();
 }
 
 size_t DinoImageCache::misses() const noexcept
 {
-    std::lock_guard lock(mutex_);
-    return misses_;
+    return cache_.misses();
 }
 
 uint64_t DinoImageCache::bytes() const noexcept
 {
-    std::lock_guard lock(mutex_);
-    return bytes_;
+    return cache_.bytes();
 }
 
 void DinoImageCache::insert(const std::string &key, std::shared_ptr<const DinoCanonicalImage> image)
@@ -207,39 +193,7 @@ void DinoImageCache::insert(const std::string &key, std::shared_ptr<const DinoCa
     const auto  bytes = step > 0U && rows > std::numeric_limits<uint64_t>::max() / step
                           ? std::numeric_limits<uint64_t>::max()
                           : rows * step;
-    if (bytes > budget_bytes_)
-    {
-        return;
-    }
-
-    std::lock_guard lock(mutex_);
-    const auto existing = entries_.find(key);
-    if (existing != entries_.end())
-    {
-        order_.erase(existing->second.order);
-        bytes_ -= existing->second.bytes;
-        entries_.erase(existing);
-    }
-
-    order_.push_front(key);
-    entries_.emplace(key, Entry{std::move(image), bytes, order_.begin()});
-    bytes_ += bytes;
-    evict();
-}
-
-void DinoImageCache::evict()
-{
-    while (bytes_ > budget_bytes_ && !order_.empty())
-    {
-        const auto &victim = order_.back();
-        const auto  it     = entries_.find(victim);
-        if (it != entries_.end())
-        {
-            bytes_ -= it->second.bytes;
-            entries_.erase(it);
-        }
-        order_.pop_back();
-    }
+    cache_.insert(key, std::move(image), bytes);
 }
 
 bool DinoImageLoader::isSupportedFile(const fs::path &path)

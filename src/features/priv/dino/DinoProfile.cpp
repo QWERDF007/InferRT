@@ -353,6 +353,7 @@ void profileGroups(Config &c, Group group)
         field("fine_template_max_sizes", c.fine_match.fine_template_max_sizes);
         field("fine_peaks_per_candidate", c.fine_match.fine_peaks_per_candidate);
         field("fine_refinement_rounds", c.fine_match.fine_refinement_rounds);
+        field("supplement_thin_templates", c.fine_match.supplement_thin_templates);
         field("fine_match_cosine_threshold", c.fine_match.fine_match_cosine_threshold);
         field("fine_nms_iou", c.fine_match.fine_nms_iou);
         field("consistency_mode", c.fine_match.consistency_mode);

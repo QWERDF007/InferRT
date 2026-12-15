@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -336,6 +337,7 @@ struct DinoMatchResult
     bool        from_region_channel{false};
     bool        from_local_channel{false};
     int         coarse_view_id{-1};
+    std::optional<DinoAffine> alignment{}; // Template to image, for rotated verification only.
 };
 
 /** @brief 一条 INT8 编码后的描述向量。 */

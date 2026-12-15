@@ -1,5 +1,6 @@
 /** Bounded original-D localization followed by tight-crop verification. */
 #include "DinoFineMatch.hpp"
+#include "DinoProfile.hpp"
 #include "DinoGeometry.hpp"
 #include "DinoPaths.hpp"
 #include "DinoRetrievalCore.hpp"
@@ -7,12 +8,67 @@
 #include <inferrt/core/Exception.hpp>
 #include <unordered_map>
 #include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <memory>
 #include <utility>
 
 namespace irt::features::priv {
+
+size_t dinoSelectVerificationSlots(const size_t sparse_count, const size_t rigid_count, const size_t max_peaks,
+                                   const size_t budget) noexcept
+{
+    const size_t min_sparse = sparse_count == 0U ? 0U : std::min(sparse_count, budget - budget / 2U);
+    const size_t max_rigid  = budget - min_sparse;
+    return std::min({rigid_count, max_peaks, max_rigid});
+}
+
 namespace {
+bool overlapsSource(const DinoRect &box, const DinoRect &source)
+{
+    return source.contains((box.x0 + box.x1) * .5, (box.y0 + box.y1) * .5) || dinoIoU(box, source) >= .5;
+}
+
+// Require coarse support for every extra pose. Thin templates can also
+// lose unrotated instances when several objects share a patch neighborhood.
+void appendRigidProposals(std::vector<DinoMatchResult> &rigid, const DinoQuery &query, const cv::Mat &image,
+                          const std::vector<const DinoCandidate *> &group, bool exclude, int limit, int edge,
+                          bool supplement)
+{
+    if (!query.rigid || cvRound(std::max(image.cols, image.rows) * query.rigid->workingScale()) > 2 * edge)
+        return;
+    const auto source = query.roi.boundingBox();
+    std::optional<cv::Rect> mask;
+    if (exclude)
+        mask = cv::Rect(cv::Point(cvFloor(source.x0), cvFloor(source.y0)), query.rigid->sampleSize());
+    for (const auto &pose : query.rigid->find(image, limit, mask, .5))
+    {
+        if (!supplement && std::abs(pose.angle) < CV_PI / 4)
+            continue;
+        const cv::Rect2d rect(pose.bbox);
+        DinoRect box{rect.x, rect.y, rect.br().x, rect.br().y};
+        if (exclude && overlapsSource(box, source))
+            continue;
+        for (const auto *candidate : group)
+        {
+            if (!candidate->source_bbox.contains(rect.x + rect.width * .5, rect.y + rect.height * .5))
+                continue;
+            DinoMatchResult result;
+            result.image_id = candidate->image_id;
+            result.bbox = box;
+            result.score = pose.score;
+            result.template_similarity = pose.score;
+            result.from_region_channel = candidate->from_region;
+            result.from_local_channel = candidate->from_local;
+            result.coarse_view_id = candidate->view_id;
+            auto &alignment = result.alignment.emplace();
+            std::copy_n(pose.alignment.ptr<double>(), 6, alignment.m);
+            rigid.push_back(std::move(result));
+            break; // Coarse windows can overlap, but each pose consumes only one slot.
+        }
+    }
+}
+
 struct FineQuery {
     DinoRect roi{};
     std::vector<retrieval::Evidence> evidence;
@@ -124,6 +180,10 @@ DinoFineMatchOutcome dinoFineMatch(const DinoIndexReader& reader,
     };
     size_t candidate_batch_index = 0;
     size_t processed_candidates = 0;
+    const auto source = query.roi.boundingBox();
+    const bool supplement = config.fine_match.supplement_thin_templates
+                         && std::min(source.width(), source.height()) < 2 * planner.patchSize();
+    std::vector<DinoMatchResult> rigid;
     for (size_t image_id = 0; image_id < groups.size(); ++image_id) {
         const auto& group = groups[image_id];if (group.empty()) continue;
         if (deadline.expired()) {outcome.incomplete = true;break;}
@@ -135,6 +195,14 @@ DinoFineMatchOutcome dinoFineMatch(const DinoIndexReader& reader,
         }
         catch (const std::exception&) {outcome.incomplete = true;continue;}
         outcome.extract_ms += dinoNowMs() - started;
+        started = dinoNowMs();
+        if (config.fine_match.fine_verify_k > 1 && !deadline.expired())
+        {
+            const int limit = supplement ? static_cast<int>(config.fine_match.fine_verify_k) : options.peaks;
+            appendRigidProposals(rigid, query, image->image, group, record.image_id == excluded_roi_image,
+                                 limit, planner.encoderEdge(), supplement);
+        }
+        outcome.match_ms += dinoNowMs() - started;
         for (size_t begin = 0; begin < group.size(); begin += batch) {
             if (deadline.expired()) {outcome.incomplete = true;break;}
             started = dinoNowMs();
@@ -191,7 +259,7 @@ DinoFineMatchOutcome dinoFineMatch(const DinoIndexReader& reader,
                     };
                     auto accept = [&](const DinoRect& b) {
                         return excluded_roi_image < 0 || record.image_id != excluded_roi_image
-                            || dinoIoU(toOriginal(b), query.roi.boundingBox()) < .5;
+                            || !overlapsSource(toOriginal(b), source);
                     };
                     auto located = matcher.locate(options, hint, [&] {return deadline.expired();}, accept);
                     if (deadline.expired()) completed = false;
@@ -227,7 +295,28 @@ DinoFineMatchOutcome dinoFineMatch(const DinoIndexReader& reader,
     if (config.fine_match.fine_verify_k == 0) return outcome;
     // Beam limits are visible acceptance metrics: localization and verification have different scores.
     dinoNmsWithinImages(outcome.results, .85);
-    if (outcome.results.size() > config.fine_match.fine_verify_k) outcome.results.resize(config.fine_match.fine_verify_k);
+    const auto budget = config.fine_match.fine_verify_k;
+    if (outcome.results.size() > budget)
+        outcome.results.resize(budget);
+    if (supplement)
+    {
+        // Spend the limited contour slots on spatial gaps in the sparse list.
+        std::erase_if(rigid, [&](const DinoMatchResult &pose)
+        {
+            return std::any_of(outcome.results.begin(), outcome.results.end(), [&](const DinoMatchResult &peak)
+            {
+                return peak.image_id == pose.image_id && dinoIoU(peak.bbox, pose.bbox) >= .5;
+            });
+        });
+    }
+    // Keep independent proposal scores separate. Share the verification
+    // budget, preserving at least one sparse slot. Only DINO ranks final hits.
+    std::stable_sort(rigid.begin(), rigid.end(), [](const auto &a, const auto &b) { return a.score > b.score; });
+    outcome.localized_results.insert(outcome.localized_results.end(), rigid.begin(), rigid.end());
+    const size_t slots = dinoSelectVerificationSlots(outcome.results.size(), rigid.size(), size_t(options.peaks), budget);
+    if (outcome.results.size() + slots > budget)
+        outcome.results.resize(budget - slots);
+    outcome.results.insert(outcome.results.end(), rigid.begin(), rigid.begin() + slots);
     outcome.verification_input = outcome.results;
     auto pending = std::move(outcome.results);outcome.results.clear();
     if (pending.empty()) return outcome;
@@ -246,6 +335,19 @@ DinoFineMatchOutcome dinoFineMatch(const DinoIndexReader& reader,
             {
                 const auto index = reader.imageIndexById(pending[i].image_id);
                 auto       image = resolve(reader.images().at(static_cast<size_t>(index)));
+                if (const auto &alignment = pending[i].alignment)
+                {
+                    const auto size = query.rigid->sampleSize();
+                    cv::Mat aligned;
+                    cv::warpAffine(image->image, aligned, cv::Matx23d(alignment->m), size,
+                                   cv::INTER_LINEAR | cv::WARP_INVERSE_MAP);
+                    const DinoRect bounds{0, 0, double(size.width), double(size.height)};
+                    const auto plan = planner.makePlan(bounds, size.width, size.height, false, -4);
+                    rasters.push_back(dinoRenderView(aligned, plan, spec));
+                    ids.push_back(i);
+                    rois.push_back({false, bounds});
+                    continue;
+                }
                 auto       roi   = targetRoi(query.roi, pending[i].bbox);
                 auto       crop  = dinoExpandRect(pending[i].bbox, 1.04, image->record.width, image->record.height);
                 rasters.push_back(dinoRenderView(

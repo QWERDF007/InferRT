@@ -1,3 +1,4 @@
+#include "priv/RigidTemplate.hpp"
 #include "priv/dino/DinoFineMatch.hpp"
 #include "priv/dino/DinoRetrievalCore.hpp"
 
@@ -87,55 +88,6 @@ std::vector<RegionCandidate> globalMatches(ImageFeatureEncoder &encoder, const c
     return matches;
 }
 
-// A coarse patch map can lose thin rotated objects. Also propose rigid poses at a bounded template resolution.
-std::vector<Candidate> rigidCandidates(const cv::Mat &image, const cv::Mat &sample, const RegionRankOptions &options)
-{
-    const double scale = std::min(1., 96. / std::max(sample.rows, sample.cols));
-    if (std::min(sample.rows, sample.cols) * scale < 8 || std::min(image.rows, image.cols) * scale < 8)
-        return {};
-    cv::Mat small, scene;
-    cv::resize(sample, small, {}, scale, scale, cv::INTER_AREA);
-    std::optional<ShapeMatcher> matcher;
-    try
-    {
-        matcher.emplace(ShapeMatcher::learn(small));
-    }
-    catch (const Exception &e)
-    {
-        if (e.code() != Status::ERROR_INVALID_ARGUMENT)
-            throw;
-        return {}; // No usable edges at this resolution. Spatial tokens still supply candidates.
-    }
-    cv::resize(image, scene, {}, scale, scale, cv::INTER_AREA);
-    MatchOptions search{.min_score = .3, .top_k = options.candidate_limit};
-    if (options.exclude)
-    {
-        const auto &r = *options.exclude;
-        cv::Rect    excluded(cvRound(r.x * scale), cvRound(r.y * scale), std::max(1, cvRound(r.width * scale)),
-                             std::max(1, cvRound(r.height * scale)));
-        excluded &= cv::Rect({}, scene.size());
-        if (!excluded.empty())
-            search.exclude = excluded;
-    }
-    std::vector<Candidate> result;
-    const cv::Point2d      origin((sample.cols - 1) * .5, (sample.rows - 1) * .5);
-    for (const auto &hit : matcher->find(scene, search))
-    {
-        const auto   center = (hit.center + cv::Point2d(.5, .5)) / scale - cv::Point2d(.5, .5);
-        const double c = std::abs(std::cos(hit.angle)), s = std::abs(std::sin(hit.angle));
-        const int    w = cvRound(c * sample.cols + s * sample.rows);
-        const int    h = cvRound(s * sample.cols + c * sample.rows);
-        cv::Rect     box(cvRound(center.x - (w - 1) * .5), cvRound(center.y - (h - 1) * .5), w, h);
-        if (!inside(box, image.size()) || !allowed(box, options))
-            continue;
-        auto matrix = cv::getRotationMatrix2D(origin, -hit.angle * 180 / CV_PI, 1);
-        matrix.at<double>(0, 2) += center.x - origin.x;
-        matrix.at<double>(1, 2) += center.y - origin.y;
-        result.push_back({box, std::move(matrix), RegionSource::Shape, float(hit.score)});
-    }
-    return result;
-}
-
 void appendPatchCandidates(std::vector<Candidate> &candidates, const priv::DinoFeatureGrid &query,
                            const priv::DinoFeatureGrid &target, cv::Size image, cv::Size sample,
                            const RegionRankOptions &options)
@@ -198,7 +150,12 @@ std::vector<RegionCandidate> spatialMatches(ImageFeatureEncoder &encoder, cv::Si
     const auto             query      = grid(features.data());
     std::vector<Candidate> candidates;
     if (!options.source || options.source == RegionSource::Shape)
-        candidates = rigidCandidates(image, sample, options);
+    {
+        priv::RigidTemplate shape(sample);
+        for (auto &pose : shape.find(image, options.candidate_limit, options.exclude, .3))
+            if (allowed(pose.bbox, options))
+                candidates.push_back({pose.bbox, std::move(pose.alignment), RegionSource::Shape, pose.score});
+    }
     if (options.source == RegionSource::NCC)
         candidates = translationCandidates(image, sample, options);
     if (usePatches)

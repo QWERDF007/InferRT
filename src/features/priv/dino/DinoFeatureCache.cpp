@@ -32,24 +32,13 @@ uint64_t gridBytes(const DinoFeatureGrid &grid) noexcept
 } // namespace
 
 DinoFeatureGridCache::DinoFeatureGridCache(const uint64_t budget_bytes)
-    : budget_bytes_(budget_bytes)
+    : cache_(budget_bytes)
 {
 }
 
 std::shared_ptr<const DinoFeatureGrid> DinoFeatureGridCache::find(const std::string &key)
 {
-    std::lock_guard lock(mutex_);
-    const auto      it = entries_.find(key);
-    if (it == entries_.end())
-    {
-        ++misses_;
-        return nullptr;
-    }
-    order_.erase(it->second.order);
-    order_.push_front(key);
-    it->second.order = order_.begin();
-    ++hits_;
-    return it->second.grid;
+    return cache_.find(key);
 }
 
 void DinoFeatureGridCache::insert(const std::string &key, std::shared_ptr<const DinoFeatureGrid> grid)
@@ -59,56 +48,22 @@ void DinoFeatureGridCache::insert(const std::string &key, std::shared_ptr<const 
         return;
     }
     const auto item_bytes = gridBytes(*grid);
-    if (item_bytes > budget_bytes_)
-    {
-        return;
-    }
-
-    std::lock_guard lock(mutex_);
-    const auto      existing = entries_.find(key);
-    if (existing != entries_.end())
-    {
-        order_.erase(existing->second.order);
-        bytes_ -= existing->second.bytes;
-        entries_.erase(existing);
-    }
-    order_.push_front(key);
-    entries_.emplace(key, Entry{std::move(grid), item_bytes, order_.begin()});
-    bytes_ += item_bytes;
-    evictLocked();
+    cache_.insert(key, std::move(grid), item_bytes);
 }
 
 size_t DinoFeatureGridCache::hits() const noexcept
 {
-    std::lock_guard lock(mutex_);
-    return hits_;
+    return cache_.hits();
 }
 
 size_t DinoFeatureGridCache::misses() const noexcept
 {
-    std::lock_guard lock(mutex_);
-    return misses_;
+    return cache_.misses();
 }
 
 uint64_t DinoFeatureGridCache::bytes() const noexcept
 {
-    std::lock_guard lock(mutex_);
-    return bytes_;
-}
-
-void DinoFeatureGridCache::evictLocked()
-{
-    while (bytes_ > budget_bytes_ && !order_.empty())
-    {
-        const auto &victim = order_.back();
-        const auto  it     = entries_.find(victim);
-        if (it != entries_.end())
-        {
-            bytes_ -= it->second.bytes;
-            entries_.erase(it);
-        }
-        order_.pop_back();
-    }
+    return cache_.bytes();
 }
 
 std::string dinoFeatureCacheKey(const std::string &image_identity, const std::string &extractor_signature,

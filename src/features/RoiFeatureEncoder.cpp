@@ -1,3 +1,4 @@
+#include "FeatureImage.hpp"
 #include "priv/ImageFeatureExtractor.hpp"
 #include "priv/RoiEmbeddingCore.hpp"
 
@@ -34,14 +35,9 @@ embedding::Shape shapeOf(const RoiFeatureBox &box, const std::vector<RoiFeatureP
     return s;
 }
 
-cv::Mat decodeImage(const std::filesystem::path &path)
+cv::Mat decodeImage(const std::filesystem::path &path, std::string_view checksum)
 {
-    // filesystem::path preserves wide Windows paths; no temporary crop files.
-    std::ifstream in(path, std::ios::binary);
-    if (!in)
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Cannot read ROI image");
-    std::vector<unsigned char> bytes((std::istreambuf_iterator<char>(in)), {});
-    cv::Mat                    image = cv::imdecode(bytes, cv::IMREAD_COLOR);
+    cv::Mat image = internal::decodeFile(path, cv::IMREAD_COLOR, checksum);
     if (image.empty())
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Cannot decode ROI image");
     return image;
@@ -173,23 +169,27 @@ public:
 
     std::vector<float> extractItems(const std::vector<RoiFeatureItem> &items)
     {
-        return extractAll(items, {});
+        return extractAll(items, {}, {});
     }
 
     std::vector<float> extractAll(const std::vector<RoiFeatureItem>                         &items,
-                                  const std::function<void(size_t, size_t, size_t, size_t)> &progress)
+                                  const std::function<void(size_t, size_t, size_t, size_t)> &progress,
+                   std::span<const std::string> checksums)
     {
         const size_t       dim = size_t(featureDim());
         std::vector<float> result(irt::checkedSizeMul(items.size(), dim, "ROI output elements"));
         extractTo(
             items, [&](const std::vector<size_t> &rows, const std::vector<float> &values)
-            { embedding::scatterRows(rows, values, dim, result.data(), items.size()); }, progress);
+            { embedding::scatterRows(rows, values, dim, result.data(), items.size()); }, progress, checksums);
         return result;
     }
 
     void extractTo(const std::vector<RoiFeatureItem> &items, const RoiFeatureEncoder::BatchConsumer &consume,
-                   const std::function<void(size_t, size_t, size_t, size_t)> &progress)
+                   const std::function<void(size_t, size_t, size_t, size_t)> &progress,
+                   std::span<const std::string> checksums)
     {
+        if (!checksums.empty() && checksums.size() != items.size())
+            throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected one checksum per ROI");
         std::map<std::filesystem::path, std::vector<size_t>> groups;
         for (size_t i = 0; i < items.size(); ++i) groups[items[i].image_path].push_back(i);
         encode(
@@ -197,7 +197,15 @@ public:
             {
                 for (const auto &[path, rows] : groups)
                 {
-                    const auto image = decodeImage(path);
+                    std::string_view expected;
+                    if (!checksums.empty())
+                    {
+                        expected = checksums[rows.front()];
+                        for (size_t row : rows)
+                            if (expected.empty() || expected != checksums[row])
+                                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Inconsistent ROI image identity");
+                    }
+                    const auto image = decodeImage(path, expected);
                     ++stats_.decoded_images;
                     submit(image, rows, [&](size_t i) { return shapeOf(items[i].roi, items[i].polygon); }, nullptr);
                 }
@@ -479,7 +487,7 @@ std::vector<float> RoiFeatureEncoder::extract(const RoiFeatureItem &item)
 
 std::vector<float> RoiFeatureEncoder::extract(const std::vector<RoiFeatureItem> &items)
 {
-    return impl_->extractAll(items, {});
+    return impl_->extractAll(items, {}, {});
 }
 
 std::vector<float> RoiFeatureEncoder::extractBatch(const std::vector<RoiFeatureItem> &items, size_t begin, size_t count)
@@ -488,14 +496,16 @@ std::vector<float> RoiFeatureEncoder::extractBatch(const std::vector<RoiFeatureI
 }
 
 std::vector<float> RoiFeatureEncoder::extractAll(const std::vector<RoiFeatureItem>                         &items,
-                                                 const std::function<void(size_t, size_t, size_t, size_t)> &progress)
+                                                 const std::function<void(size_t, size_t, size_t, size_t)> &progress,
+                   std::span<const std::string> checksums)
 {
-    return impl_->extractAll(items, progress);
+    return impl_->extractAll(items, progress, checksums);
 }
 
 void RoiFeatureEncoder::extractTo(const std::vector<RoiFeatureItem> &items, const BatchConsumer &consume,
-                                  const std::function<void(size_t, size_t, size_t, size_t)> &progress)
+                                  const std::function<void(size_t, size_t, size_t, size_t)> &progress,
+                   std::span<const std::string> checksums)
 {
-    impl_->extractTo(items, consume, progress);
+    impl_->extractTo(items, consume, progress, checksums);
 }
 } // namespace irt::features

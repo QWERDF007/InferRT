@@ -16,6 +16,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace irt::features::priv {
@@ -24,8 +26,75 @@ namespace {
 
 constexpr int kThreadsPerBlock = 256;
 
-/** @brief 设备探测结果只算一次；探测失败时永久回退到 CPU。 */
-bool probeCuda() noexcept
+class ScopedCudaDevice
+{
+public:
+    explicit ScopedCudaDevice(const int device_id) noexcept
+    {
+        if (device_id < 0)
+        {
+            return;
+        }
+        int prev = -1;
+        if (cudaGetDevice(&prev) == cudaSuccess)
+        {
+            previous_     = prev;
+            has_previous_ = true;
+        }
+        else
+        {
+            cudaGetLastError();
+        }
+        if (prev != device_id && cudaSetDevice(device_id) == cudaSuccess)
+        {
+            switched_ = true;
+        }
+        else if (prev != device_id)
+        {
+            cudaGetLastError();
+        }
+    }
+
+    ~ScopedCudaDevice()
+    {
+        if (switched_ && has_previous_)
+        {
+            if (cudaSetDevice(previous_) != cudaSuccess)
+            {
+                cudaGetLastError();
+            }
+        }
+    }
+
+    ScopedCudaDevice(const ScopedCudaDevice &)            = delete;
+    ScopedCudaDevice &operator=(const ScopedCudaDevice &) = delete;
+
+private:
+    int  previous_{-1};
+    bool has_previous_{false};
+    bool switched_{false};
+};
+
+int resolveTargetDevice(const int device_id) noexcept
+{
+    if (device_id >= 0)
+    {
+        return device_id;
+    }
+    if (device_id < -1)
+    {
+        return -1;
+    }
+    int active = -1;
+    if (cudaGetDevice(&active) == cudaSuccess && active >= 0)
+    {
+        return active;
+    }
+    cudaGetLastError();
+    return 0;
+}
+
+bool probeCudaDevice(const int target) noexcept
 {
     int device_count = 0;
     if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count <= 0)
@@ -33,18 +102,68 @@ bool probeCuda() noexcept
         cudaGetLastError();
         return false;
     }
-    if (cudaSetDevice(0) != cudaSuccess)
+    if (target < 0 || target >= device_count)
+    {
+        return false;
+    }
+    int prev = -1;
+    const bool has_prev = (cudaGetDevice(&prev) == cudaSuccess);
+    if (!has_prev)
+    {
+        cudaGetLastError();
+    }
+    if (cudaSetDevice(target) != cudaSuccess)
+    {
+        cudaGetLastError();
+        if (has_prev)
+        {
+            (void)cudaSetDevice(prev);
+            cudaGetLastError();
+        }
+        return false;
+    }
+    const cudaError_t init_status = cudaFree(nullptr);
+    if (init_status != cudaSuccess)
+    {
+        cudaGetLastError();
+    }
+    if (has_prev && prev != target)
+    {
+        if (cudaSetDevice(prev) != cudaSuccess)
+        {
+            cudaGetLastError();
+        }
+    }
+    return init_status == cudaSuccess;
+}
+
+bool cudaAvailable(const int device_id, int *resolved_device = nullptr) noexcept
+{
+    const int target = resolveTargetDevice(device_id);
+    if (resolved_device != nullptr)
+    {
+        *resolved_device = target;
+    }
+    if (target < 0)
+    {
+        return false;
+    }
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || target >= device_count)
     {
         cudaGetLastError();
         return false;
     }
-    return true;
-}
-
-bool cudaAvailable() noexcept
-{
-    static const bool available = probeCuda();
-    return available;
+    static std::mutex                   cache_mutex;
+    static std::unordered_map<int, bool> cache;
+    std::lock_guard<std::mutex>          lock(cache_mutex);
+    if (const auto it = cache.find(target); it != cache.end())
+    {
+        return it->second;
+    }
+    const bool ok = probeCudaDevice(target);
+    cache.emplace(target, ok);
+    return ok;
 }
 
 /** @brief 进程已用显存（字节）；查询失败时返回 0。 */
@@ -257,9 +376,11 @@ __global__ void localPairKernel(const int8_t *codes, const float *factors, const
 class CudaSimilarityEngine final : public DinoSimilarityEngine
 {
 public:
-    explicit CudaSimilarityEngine(const int dimension)
-        : dimension_(dimension), baseline_used_(deviceUsedBytes())
+    explicit CudaSimilarityEngine(const int dimension, const int device_id)
+        : dimension_(dimension), device_id_(device_id)
     {
+        ScopedCudaDevice scope(device_id_);
+        baseline_used_ = deviceUsedBytes();
         if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess)
         {
             cudaGetLastError();
@@ -269,6 +390,7 @@ public:
 
     ~CudaSimilarityEngine() override
     {
+        ScopedCudaDevice scope(device_id_);
         if (stream_ != nullptr)
         {
             cudaStreamSynchronize(stream_);
@@ -291,6 +413,7 @@ public:
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                                  "CUDA view reduction grid dimensions are too large");
         }
+        ScopedCudaDevice scope(device_id_);
 
         const auto descriptor_bytes = block.count * block.dimension * sizeof(int8_t);
         const auto factor_bytes     = block.count * sizeof(float);
@@ -331,6 +454,7 @@ public:
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "CUDA region reduction received a null buffer");
         }
+        ScopedCudaDevice scope(device_id_);
 
         const auto descriptor_bytes = block.count * block.dimension * sizeof(int8_t);
         const auto factor_bytes     = block.count * sizeof(float);
@@ -362,6 +486,7 @@ public:
     {
         validateBlock(block);
         if (views == 0 || token_count <= 0 || block.count == 0) return;
+        ScopedCudaDevice scope(device_id_);
         const size_t codes_bytes = block.count * block.dimension;
         const size_t factors_bytes = block.count * sizeof(float);
         const size_t view_bytes = views * sizeof(size_t);
@@ -430,6 +555,7 @@ private:
     }
 
     int          dimension_{0};
+    int          device_id_{0};
     cudaStream_t stream_{nullptr};
     DeviceBuffer tokens_{};
     DeviceBuffer roi_vectors_{};
@@ -446,14 +572,15 @@ private:
 
 } // namespace
 
-bool dinoCudaSimilarityAvailable() noexcept
+bool dinoCudaSimilarityAvailable(const int device_id) noexcept
 {
-    return cudaAvailable();
+    return cudaAvailable(device_id);
 }
 
-std::unique_ptr<DinoSimilarityEngine> dinoMakeCudaSimilarityEngine(const int dimension)
+std::unique_ptr<DinoSimilarityEngine> dinoMakeCudaSimilarityEngine(const int dimension, const int device_id)
 {
-    if (!cudaAvailable())
+    int target = -1;
+    if (!cudaAvailable(device_id, &target))
     {
         throw irt::Exception(irt::Status::INVALID_OPERATION, "No usable CUDA device for the similarity kernel");
     }
@@ -461,7 +588,7 @@ std::unique_ptr<DinoSimilarityEngine> dinoMakeCudaSimilarityEngine(const int dim
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Similarity dimension must be positive");
     }
-    return std::make_unique<CudaSimilarityEngine>(dimension);
+    return std::make_unique<CudaSimilarityEngine>(dimension, target);
 }
 
 } // namespace irt::features::priv

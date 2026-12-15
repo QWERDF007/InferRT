@@ -43,8 +43,10 @@ struct DinoOperationControl
 enum class DinoSearchStatus
 {
     Completed,  ///< 全部候选完成精算。
-    Incomplete, ///< 超时或部分候选失败；结果只是部分结果。
+    Incomplete, ///< 部分候选失败；结果只是部分结果。
     Failed,     ///< 查询整体失败，没有可用结果。
+    TimedOut,   ///< 截止时间到达，可能有部分结果。
+    Cancelled,  ///< 调用方取消查询。
 };
 
 /** @brief 判定语义；阈值未配置时不得输出有/无匹配结论。 */
@@ -238,6 +240,7 @@ struct DinoFineMatchConfig
     double              score_weight_template{0.60};         ///< 模板相似度权重。
     double              score_weight_coverage{0.25};         ///< 查询覆盖率权重。
     double              score_weight_consistency{0.15};      ///< 空间一致性权重。
+    bool                supplement_thin_templates{false};    ///< 短边不足两个 patch 时用轮廓补充稀疏候选。
 };
 
 /** @brief 判定与业务阈值配置。 */

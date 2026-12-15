@@ -3,10 +3,7 @@
  * @brief SAMImagePredictor implementation.
  */
 
-#include "priv/ModelShapeAdapter.hpp"
-
 #include <CudaDeviceScope.hpp>
-#include <NvInfer.h>
 #include <SAMStages.hpp>
 #include <cuda_runtime_api.h>
 #include <inferrt/core/Exception.hpp>
@@ -119,37 +116,49 @@ void validateOptions(const SAMImagePredictOptions &options)
     }
 }
 
+std::string shapeToCsv(const irt::Shape &shape)
+{
+    std::string result;
+    for (size_t i = 0; i < shape.rank(); ++i)
+    {
+        if (i > 0)
+            result += ',';
+        result += std::to_string(shape[i]);
+    }
+    return result;
+}
+
 /**
  * @brief 校验 SAM 图像输入张量形状。
- * @param dims 图像输入张量形状。
+ * @param shape 图像输入张量形状。
  */
-void validateImageInputShape(const nvinfer1::Dims &dims)
+void validateImageInputShape(const irt::Shape &shape)
 {
-    if (dims.nbDims != 4 || dims.d[0] != 1 || dims.d[1] != 3 || dims.d[2] <= 0 || dims.d[3] <= 0)
+    if (shape.rank() != 4 || shape[0] != 1 || shape[1] != 3 || shape[2] <= 0 || shape[3] <= 0)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "SAMImagePredictor expects image input shape 1x3xHxW, got %s",
-                             priv::tensorDimsToCsv(dims).c_str());
+                             shapeToCsv(shape).c_str());
     }
-    if (dims.d[2] != dims.d[3])
+    if (shape[2] != shape[3])
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "SAMImagePredictor expects square image input, got %s",
-                             priv::tensorDimsToCsv(dims).c_str());
+                             shapeToCsv(shape).c_str());
     }
 }
 
 /**
  * @brief 校验 SAM prompt 输入张量形状。
- * @param dims prompt 输入张量形状。
+ * @param shape prompt 输入张量形状。
  * @param name 输入张量名称。
  */
-void validatePromptInputShape(const nvinfer1::Dims &dims, const char *name)
+void validatePromptInputShape(const irt::Shape &shape, const char *name)
 {
-    if (dims.nbDims != 4 || dims.d[0] != 1 || dims.d[1] <= 0 || dims.d[2] <= 0 || dims.d[3] <= 0)
+    if (shape.rank() != 4 || shape[0] != 1 || shape[1] <= 0 || shape[2] <= 0 || shape[3] <= 0)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "SAM input %s has unsupported shape %s", name,
-                             priv::tensorDimsToCsv(dims).c_str());
+                             shapeToCsv(shape).c_str());
     }
 }
 
@@ -399,12 +408,12 @@ std::vector<float> selectIouChannels(const std::vector<float> &values, int sourc
  * @param dims 输出张量形状。
  * @param name 输出张量名称。
  */
-void validateOutputMaskShape(const nvinfer1::Dims &dims, const char *name)
+void validateOutputMaskShape(const irt::Shape &shape, const char *name)
 {
-    if (dims.nbDims != 4 || dims.d[0] != 1 || dims.d[1] <= 0 || dims.d[2] <= 0 || dims.d[3] <= 0)
+    if (shape.rank() != 4 || shape[0] != 1 || shape[1] <= 0 || shape[2] <= 0 || shape[3] <= 0)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "SAM output %s must be 1xCxHxW, got %s", name,
-                             priv::tensorDimsToCsv(dims).c_str());
+                             shapeToCsv(shape).c_str());
     }
 }
 
@@ -681,7 +690,7 @@ public:
             config->setPrecision(config_.model_precision);
             model_ = model::CreateModel("onnx", std::move(config));
             if (ext == ".onnx" && trt_)
-                model_->build(path.string());
+                model_->buildOrLoad(path.string());
             else if (!trt_ || ext == ".engine")
                 model_->load(path.string());
             else
@@ -707,21 +716,21 @@ public:
         }
         auto shape = [&](const char *name)
         {
-            return priv::toTensorRtDims(model_->tensorShape(name));
+            return model_->tensorShape(name);
         };
-        const auto image = priv::toTensorRtDims((encoder_ ? encoder_ : model_)->tensorShape("image"));
+        const auto image = (encoder_ ? encoder_ : model_)->tensorShape("image");
         validateImageInputShape(image);
-        side_ = int(image.d[2]);
+        side_ = int(image[2]);
         for (size_t i = 1; i < kSamInputNames.size(); ++i)
             validatePromptInputShape(shape(kSamInputNames[i]), kSamInputNames[i]);
         const auto coords = shape("point_coords"), labels = shape("point_labels"), mask = shape("mask_input");
         require(
-            coords.d[2] == 2 && coords.d[3] == 1 && labels.d[1] == coords.d[1] && labels.d[2] == 1 && labels.d[3] == 1,
+            coords[2] == 2 && coords[3] == 1 && labels[1] == coords[1] && labels[2] == 1 && labels[3] == 1,
             "Invalid SAM point tensor dimensions");
-        require(mask.d[1] == 1 && priv::tensorElementCount(shape("has_mask_input")) == 1,
+        require(mask[1] == 1 && shape("has_mask_input").elementCount() == 1,
                 "Invalid SAM mask input dimensions");
-        mask_elements_     = priv::tensorElementCount(mask);
-        max_points_        = int(coords.d[1]);
+        mask_elements_     = mask.elementCount();
+        max_points_        = int(coords[1]);
         const auto outputs = model_->outputs();
         auto       has     = [&](const std::string &name)
         {
@@ -731,12 +740,12 @@ public:
         mask_name_       = has("low_res_masks") ? "low_res_masks" : "masks";
         const auto masks = shape(mask_name_.c_str());
         validateOutputMaskShape(masks, mask_name_.c_str());
-        require(priv::tensorElementCount(shape("iou_predictions")) == size_t(masks.d[1]),
+        require(shape("iou_predictions").elementCount() == size_t(masks[1]),
                 "SAM mask and IoU counts differ");
-        (void)resolveMaskChannelSlice(int(masks.d[1]), SAMMaskOutputMode::Single);
-        count_  = int(masks.d[1]);
-        height_ = int(masks.d[2]);
-        width_  = int(masks.d[3]);
+        (void)resolveMaskChannelSlice(int(masks[1]), SAMMaskOutputMode::Single);
+        count_  = int(masks[1]);
+        height_ = int(masks[2]);
+        width_  = int(masks[3]);
         for (const auto &list : {inputs, outputs})
             for (const auto &info : list)
             {

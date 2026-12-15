@@ -135,6 +135,20 @@ DinoQuery dinoBuildQuery(const DinoCanonicalImage &image, const DinoRoi &roi, Di
         const auto plan = planner.makePlan(crop, image.record.width, image.record.height, false, -4);
         const auto tight = backbone.extract({dinoRenderView(image.image, plan, spec)}, &model_forwards);
         query.tight = describeTight(tight.at(0), roi);
+        if (!roi.is_polygon)
+        {
+            const cv::Rect bounds(cv::Point(cvFloor(roi_bbox.x0), cvFloor(roi_bbox.y0)),
+                                  cv::Point(cvCeil(roi_bbox.x1), cvCeil(roi_bbox.y1)));
+            // Bound the aligned verification raster as well as the working scene.
+            if (!bounds.empty() && std::max(bounds.width, bounds.height) <= 2 * planner.encoderEdge()
+                && (bounds & cv::Rect({}, image.image.size())) == bounds)
+            {
+                // Keep a single learned scale for every search with this query.
+                // A large source frame must still fit the gallery scene budget.
+                const double max_scale = 2. * planner.encoderEdge() / std::max(image.image.cols, image.image.rows);
+                query.rigid.emplace(image.image(bounds), max_scale);
+            }
+        }
     }
     return query;
 }

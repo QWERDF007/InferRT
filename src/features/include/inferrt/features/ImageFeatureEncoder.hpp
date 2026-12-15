@@ -21,6 +21,8 @@ public:
     ImageFeatureEncoder(const ImageFeatureEncoder &)            = delete;
     ImageFeatureEncoder &operator=(const ImageFeatureEncoder &) = delete;
 
+    /// Stable identity for reusable image embeddings from single-file models.
+    std::string           representation() const;
     int                   featureDim() const noexcept;
     const std::string    &modelName() const noexcept;
     const std::string    &featureName() const noexcept;

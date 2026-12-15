@@ -5,14 +5,12 @@
  * @brief 按字节预算缓存候选图像的冻结特征网格。
  */
 
+#include "DinoByteLruCache.hpp"
 #include "DinoTypes.hpp"
 
 #include <cstdint>
-#include <list>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <unordered_map>
 
 namespace irt::features::priv {
 
@@ -32,27 +30,12 @@ public:
     /** @brief 插入网格；单项超过字节预算时丢弃。 */
     void insert(const std::string &key, std::shared_ptr<const DinoFeatureGrid> grid);
 
-    size_t hits() const noexcept;
-    size_t misses() const noexcept;
+    size_t   hits() const noexcept;
+    size_t   misses() const noexcept;
     uint64_t bytes() const noexcept;
 
 private:
-    void evictLocked();
-
-    struct Entry
-    {
-        std::shared_ptr<const DinoFeatureGrid> grid{};
-        uint64_t                               bytes{0};
-        std::list<std::string>::iterator       order{};
-    };
-
-    const uint64_t                             budget_bytes_{0};
-    mutable std::mutex                         mutex_{};
-    uint64_t                                   bytes_{0};
-    size_t                                     hits_{0};
-    size_t                                     misses_{0};
-    std::list<std::string>                     order_{};
-    std::unordered_map<std::string, Entry>     entries_{};
+    DinoByteLruCache<DinoFeatureGrid> cache_;
 };
 
 /**

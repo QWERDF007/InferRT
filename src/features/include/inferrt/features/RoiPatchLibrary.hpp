@@ -6,8 +6,10 @@
 #include <inferrt/ops/HDBSCAN.hpp>
 #include <opencv2/core/mat.hpp>
 
+#include <concepts>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -91,6 +93,7 @@ public:
     /// Replace this gallery only after validating its format, engine fingerprint and payload.
     void loadIndex(const std::filesystem::path &path);
     void append(const cv::Mat &image, const std::vector<RoiFeatureItem> &items);
+    void append(const cv::Mat &image, std::span<const cv::Rect2f> boxes, std::span<const int64_t> ids);
 
     /// Owns immutable device vectors, independent of the frame, encoder and gallery.
     class Query
@@ -108,6 +111,13 @@ public:
 
     /// Query IDs are ignored. Rows keep input order. An encoder does not need an attached gallery.
     Query                                 encode(const cv::Mat &image, const std::vector<RoiFeatureItem> &queries);
+    Query                                 encodeRects(const cv::Mat &image, std::span<const cv::Rect2f> boxes);
+    template<class Boxes>
+        requires std::constructible_from<std::span<const cv::Rect2f>, const Boxes &>
+    Query encode(const cv::Mat &image, const Boxes &boxes)
+    {
+        return encodeRects(image, std::span<const cv::Rect2f>(boxes));
+    }
     /// Reuse on the same device with compatible descriptors and FP8 scales.
     std::vector<std::vector<RoiPatchHit>> search(const Query &query, int top_k = 1);
     /// K=1..50. Returns up to K finite matches per ROI, breaking ties by insertion order.

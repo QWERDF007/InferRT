@@ -15,6 +15,7 @@
 
 #include "dino/DinoContracts.hpp"
 #include "dino/DinoFeatureCache.hpp"
+#include "dino/DinoProfile.hpp"
 #include "dino/DinoIngest.hpp"
 #include "dino/DinoIndexStore.hpp"
 #include "dino/DinoDescriptors.hpp"
@@ -1921,4 +1922,88 @@ TEST(DinoRegionSearchContract, NeedsRebuildAndValidateContractOnHardParameters)
     EXPECT_THROW((void)irt::features::priv::DinoIndexReader(root), irt::Exception);
 
     std::filesystem::remove_all(root);
+}
+
+TEST(DinoRegionSearchFineMatch, RigidSupplementUsesRemainingBudgetWhenSparseIsEmptyOrSmall)
+{
+    EXPECT_EQ(irt::features::priv::dinoSelectVerificationSlots(0U, 2U, 10U, 1U), 1U);
+    EXPECT_EQ(irt::features::priv::dinoSelectVerificationSlots(1U, 5U, 10U, 6U), 5U);
+    EXPECT_EQ(irt::features::priv::dinoSelectVerificationSlots(6U, 4U, 10U, 6U), 3U);
+    EXPECT_EQ(irt::features::priv::dinoSelectVerificationSlots(1U, 2U, 10U, 1U), 0U);
+}
+
+TEST(DinoRegionSearchScan, CudaProbeRejectsInvalidDeviceWithoutTouchingActiveDevice)
+{
+    EXPECT_FALSE(irt::features::priv::dinoCudaSimilarityAvailable(999999));
+}
+
+TEST(DinoRegionSearchBuild, ViewFailureRollsBackPartialImageAndContinues)
+{
+    namespace fs = std::filesystem;
+    const auto root = fs::path(testing::TempDir()) / "inferrt_dino_p0_6_rollback";
+    fs::remove_all(root);
+    fs::create_directories(root);
+
+    const auto img1 = root / "img1.png";
+    const auto img2 = root / "img2.png";
+    const auto img3 = root / "img3.png";
+    cv::Mat    bgr(64, 64, CV_8UC3, cv::Scalar(10, 20, 30));
+    ASSERT_TRUE(cv::imwrite(img1.string(), bgr));
+    ASSERT_TRUE(cv::imwrite(img2.string(), bgr));
+    ASSERT_TRUE(cv::imwrite(img3.string(), bgr));
+
+    irt::features::DinoRegionSearchConfig config;
+    config.model.weights_file                = "dummy.wts";
+    config.model.encoder_edge                = 32;
+    config.gallery_views.gallery_tile_edges  = {32};
+    config.descriptors.coarse_dimension      = 64;
+    config.descriptors.local_representatives = 64;
+    config.descriptors.quantize_int8         = false;
+    config.runtime.model_runtime             = irt::model::ModelRuntime("cpu");
+
+    const std::vector<irt::features::DinoImageItem> items{
+        {101, img1},
+        {202, img2},
+        {303, img3},
+    };
+
+    const auto extractor = [&](const irt::features::priv::DinoCanonicalImage &canonical,
+                               const std::vector<irt::features::priv::DinoViewPlan> &plans)
+    {
+        if (canonical.record.image_id == 202)
+        {
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "simulated view extraction failure");
+        }
+        std::vector<irt::features::priv::DinoFeatureGrid> grids;
+        grids.reserve(plans.size());
+        for (const auto &plan : plans)
+        {
+            irt::features::priv::DinoFeatureGrid grid;
+            grid.plan       = plan;
+            grid.channels   = 64;
+            const size_t pc = static_cast<size_t>(plan.grid_height) * static_cast<size_t>(plan.grid_width);
+            grid.tokens.assign(pc * 64U, 0.5F);
+            grid.valid_area.assign(pc, 1.0F);
+            grids.push_back(std::move(grid));
+        }
+        return grids;
+    };
+
+    const auto report = irt::features::priv::dinoBuildItemsWithViewExtractor(
+        items, config, root / "index", "weights-sha", 16, 32, 1U, extractor);
+    EXPECT_EQ(report.image_count, 2U);
+    EXPECT_EQ(report.failed_image_count, 1U);
+    ASSERT_EQ(report.failed_files.size(), 1U);
+    ASSERT_EQ(report.images.size(), 2U);
+    EXPECT_EQ(report.images[0].image_id, 101);
+    EXPECT_EQ(report.images[1].image_id, 303);
+
+    {
+        irt::features::priv::DinoIndexReader reader(root / "index");
+        EXPECT_EQ(reader.images().size(), 2U);
+        EXPECT_EQ(reader.images()[0].image_id, 101);
+        EXPECT_EQ(reader.images()[1].image_id, 303);
+    }
+
+    fs::remove_all(root);
 }

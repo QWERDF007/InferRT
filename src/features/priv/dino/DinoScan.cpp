@@ -67,11 +67,14 @@ DinoScanOutcome dinoScan(const DinoIndexReader &reader, const DinoQuery &query,
     const auto &views           = reader.views();
     const bool  quantized_index = reader.quantized();
     DinoSimilarityBackend similarity_backend = DinoSimilarityBackend::Cpu;
+    const int             cuda_device        = config.runtime.model_runtime.isCpu()
+                                                   ? -1
+                                                   : config.runtime.model_runtime.deviceId();
     if (quantized_index)
     {
         if (config.runtime.scan_backend == DinoScanBackend::Cuda)
         {
-            if (!dinoCudaSimilarityAvailable())
+            if (!dinoCudaSimilarityAvailable(cuda_device))
             {
                 throw irt::Exception(irt::Status::ERROR_DEVICE,
                                      "CUDA similarity scan backend was requested, but CUDA device is not available");
@@ -153,10 +156,14 @@ DinoScanOutcome dinoScan(const DinoIndexReader &reader, const DinoQuery &query,
     std::unique_ptr<DinoSimilarityReducer> region_reducer;
     if (quantized_index)
     {
-        region_reducer = std::make_unique<DinoSimilarityReducer>(similarity_backend, static_cast<int>(dimension));
+        region_reducer = std::make_unique<DinoSimilarityReducer>(similarity_backend, static_cast<int>(dimension), cuda_device);
         // 显式请求不可用 CUDA 时门面会回退 CPU；诊断必须记录实际执行后端。
         outcome.similarity_backend = dinoSimilarityBackendName(region_reducer->backend());
     }
+
+    const auto &region_offsets = reader.offsets();
+    const size_t view_count    = views.size();
+    size_t block_view_cursor   = 0;
 
     for (size_t begin = 0; begin < reader.regionCount(); begin += config.runtime.region_scan_block)
     {
@@ -169,24 +176,34 @@ DinoScanOutcome dinoScan(const DinoIndexReader &reader, const DinoQuery &query,
             outcome.incomplete = true;
             break;
         }
+        while (block_view_cursor + 1U < view_count
+               && static_cast<int64_t>(begin) >= region_offsets[block_view_cursor + 1U])
+        {
+            ++block_view_cursor;
+        }
         const size_t count = std::min(config.runtime.region_scan_block, reader.regionCount() - begin);
         if (quantized_index)
         {
             const auto block = reader.readRegionCompact(begin, count, compact_scratch);
             compact_scores.resize(count * static_cast<size_t>(query_view_count));
             region_reducer->reduceRegionScores(block, roi_vectors.data(), query_view_count, compact_scores.data());
+            size_t view_cursor = block_view_cursor;
             for (size_t index = 0; index < count; ++index)
             {
-                const auto view_id = reader.viewOfRegionDescriptor(begin + index);
-                if (view_id >= 0 && static_cast<size_t>(view_id) < excluded_views.size()
-                    && excluded_views[static_cast<size_t>(view_id)] != 0U)
+                const auto global_index = begin + index;
+                while (view_cursor + 1U < view_count
+                       && static_cast<int64_t>(global_index) >= region_offsets[view_cursor + 1U])
+                {
+                    ++view_cursor;
+                }
+                if (view_cursor < excluded_views.size() && excluded_views[view_cursor] != 0U)
                 {
                     continue;
                 }
                 for (int query_view = 0; query_view < query_view_count; ++query_view)
                 {
                     region_tops[static_cast<size_t>(query_view)].push(
-                        compact_scores[index * static_cast<size_t>(query_view_count) + query_view], begin + index);
+                        compact_scores[index * static_cast<size_t>(query_view_count) + query_view], global_index);
                 }
             }
         }
@@ -200,16 +217,21 @@ DinoScanOutcome dinoScan(const DinoIndexReader &reader, const DinoQuery &query,
                 {
                     continue;
                 }
+                size_t view_cursor = block_view_cursor;
                 for (size_t index = 0; index < count; ++index)
                 {
-                    const auto view_id = reader.viewOfRegionDescriptor(begin + index);
-                    if (view_id >= 0 && static_cast<size_t>(view_id) < excluded_views.size()
-                        && excluded_views[static_cast<size_t>(view_id)] != 0U)
+                    const auto global_index = begin + index;
+                    while (view_cursor + 1U < view_count
+                           && static_cast<int64_t>(global_index) >= region_offsets[view_cursor + 1U])
+                    {
+                        ++view_cursor;
+                    }
+                    if (view_cursor < excluded_views.size() && excluded_views[view_cursor] != 0U)
                     {
                         continue;
                     }
                     const float score = dotProduct(roi_vector.data(), buffer.data() + index * dimension, dimension);
-                    region_tops[query_view].push(score, begin + index);
+                    region_tops[query_view].push(score, global_index);
                 }
             }
         }
@@ -303,7 +325,7 @@ DinoScanOutcome dinoScan(const DinoIndexReader &reader, const DinoQuery &query,
     if (token_count == 0) return outcome;
     const auto worse = [](const DinoCandidate &a, const DinoCandidate &b) {return a.score > b.score;};
     std::priority_queue<DinoCandidate, std::vector<DinoCandidate>, decltype(worse)> top(worse);
-    DinoSimilarityReducer reducer(similarity_backend, static_cast<int>(dimension));
+    DinoSimilarityReducer reducer(similarity_backend, static_cast<int>(dimension), cuda_device);
     DinoCompactScratch scratch;
     std::vector<float> decoded;
     std::vector<retrieval::Pair> pairs;

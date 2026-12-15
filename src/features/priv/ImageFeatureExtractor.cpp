@@ -1,3 +1,4 @@
+#include "FeatureImage.hpp"
 #include <inferrt/vision/CpuImagePreprocessor.hpp>
 /**
  * @file ImageFeatureExtractor.cpp
@@ -28,47 +29,6 @@ namespace irt::features::priv {
 using irt::model::checkCuda;
 #endif
 
-namespace {
-
-cv::Mat loadImageForPreprocess(const fs::path &path, const irt::PreprocessSpec &spec)
-{
-    int flags = cv::IMREAD_COLOR;
-    switch (spec.src_color)
-    {
-    case irt::ColorFormat::GRAY:
-        flags = cv::IMREAD_GRAYSCALE;
-        break;
-    case irt::ColorFormat::BGRA:
-    case irt::ColorFormat::RGBA:
-        flags = cv::IMREAD_UNCHANGED;
-        break;
-    case irt::ColorFormat::BGR:
-    case irt::ColorFormat::RGB:
-        flags = cv::IMREAD_COLOR;
-        break;
-    }
-
-    cv::Mat image = cv::imread(path.string(), flags);
-    if (image.empty())
-    {
-        return image;
-    }
-
-    // OpenCV decodes colour images as BGR/BGRA.  Convert the decoded storage
-    // to the declared source order before the shared preprocessing routine.
-    if (spec.src_color == irt::ColorFormat::RGB && image.channels() == 3)
-    {
-        cv::cvtColor(image, image, cv::COLOR_BGR2RGB);
-    }
-    else if (spec.src_color == irt::ColorFormat::RGBA && image.channels() == 4)
-    {
-        cv::cvtColor(image, image, cv::COLOR_BGRA2RGBA);
-    }
-    return image;
-}
-
-
-} // namespace
 
 ImageFeatureExtractor::ImageFeatureExtractor(FeatureExtractionConfig config, const fs::path &weights_file,
                                              bool use_preprocess_input_shape)
@@ -517,7 +477,7 @@ FeatureTensorBatch ImageFeatureExtractor::inferImages(std::span<const Source> im
         if constexpr (std::is_same_v<Source, cv::Mat>)
             return images[index];
         else
-            return loadImageForPreprocess(images[index], preprocess_spec_);
+            return irt::internal::loadImageForPreprocess(images[index], preprocess_spec_);
     };
     PreprocessedBatch batch;
     const bool        gpu_preprocess = config_.preprocess_backend == PreprocessBackend::CUDA;

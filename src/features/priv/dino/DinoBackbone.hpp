@@ -10,7 +10,6 @@
 #include "DinoViews.hpp"
 #include "DinoBackboneMetadata.hpp"
 
-#include <NvInfer.h>
 #include <inferrt/features/DinoRegionSearch.hpp>
 #include <inferrt/model/Buffers.hpp>
 #include <inferrt/model/IModel.h>
@@ -113,8 +112,8 @@ private:
     DinoExtractorSignature              signature_{};
     std::string                         input_name_{};
     std::string                         output_name_{};
-    nvinfer1::Dims                      input_shape_{};
-    nvinfer1::Dims                      output_shape_{};
+    irt::Shape                          input_shape_{};
+    irt::Shape                          output_shape_{};
     size_t                              max_batch_size_{1};
     size_t                              input_elements_per_sample_{0};
     size_t                              token_count_{0};

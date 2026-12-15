@@ -5,17 +5,15 @@
  * @brief 图像接入：解码、EXIF 方向规范化、内容身份与解码缓存。
  */
 
+#include "DinoByteLruCache.hpp"
 #include "DinoTypes.hpp"
 
 #include <opencv2/core.hpp>
 
 #include <cstdint>
 #include <filesystem>
-#include <list>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace irt::features::priv {
@@ -43,22 +41,7 @@ public:
     uint64_t bytes() const noexcept;
 
 private:
-    void evict();
-
-    struct Entry
-    {
-        std::shared_ptr<const DinoCanonicalImage> image{};
-        uint64_t                                  bytes{0};
-        std::list<std::string>::iterator          order{};
-    };
-
-    uint64_t                                     budget_bytes_{0};
-    uint64_t                                     bytes_{0};
-    size_t                                       hits_{0};
-    size_t                                       misses_{0};
-    mutable std::mutex                           mutex_{};
-    std::list<std::string>                       order_{};
-    std::unordered_map<std::string, Entry>       entries_{};
+    DinoByteLruCache<DinoCanonicalImage> cache_;
 };
 
 /** @brief 图库图像接入器。 */

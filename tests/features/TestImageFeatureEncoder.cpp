@@ -201,6 +201,7 @@ TEST(ImageFeatureEncoderTest, IndexedBatchFollowsRequestedImageOrder)
     config.model_name = "dinov3_vits16";
     config.feature_name = "x_norm_clstoken";
     config.model_batch_size = 2;
+    config.model_precision = irt::model::ModelPrecision::FP16;
     irt::features::ImageFeatureEncoder encoder(config, weights);
     const auto ordered = encoder.extractBatch(paths, 0, 2);
     const auto reverse = encoder.extractBatch(paths, std::vector<size_t>{1, 0});
@@ -224,12 +225,24 @@ TEST(ImageFeatureEncoderTest, IndexedBatchFollowsRequestedImageOrder)
     const std::vector<cv::Mat> frames{view, dog, view};
     const auto rows = encoder.extractBatch(frames);
     ASSERT_EQ(rows.size(), 3 * width);
-    for (size_t i = 0; i < rows.size(); ++i)
-        EXPECT_NEAR(rows[i], ordered[i % ordered.size()], 0.0003f);
+    const auto single = encoder.extract(view);
+    ASSERT_EQ(single.size(), width);
+    for (size_t i = 0; i < width; ++i)
+    {
+        EXPECT_NEAR(rows[i], ordered[i], 0.0003f);
+        EXPECT_NEAR(rows[width + i], ordered[width + i], 0.0003f);
+        EXPECT_NEAR(rows[2 * width + i], single[i], 0.0003f);
+    }
+
+    // A singleton tail can select a different TensorRT kernel than the full batch.
+    // Use the FP16 cross-batch bounds from test_cross_batch_embedding_accuracy.
+    const auto first = cv::Mat(ordered, false).rowRange(0, static_cast<int>(width));
+    const auto tail = cv::Mat(rows, false).rowRange(static_cast<int>(2 * width), static_cast<int>(3 * width));
+    EXPECT_LE(cv::norm(first, tail, cv::NORM_INF), 2e-3);
+    EXPECT_GE(first.dot(tail) / (cv::norm(first) * cv::norm(tail)), 0.9999);
     EXPECT_EQ(encoder.featureShape().elementCount(), width);
     EXPECT_EQ(encoder.extractTensorBatch(frames).size(), rows.size());
     EXPECT_TRUE(encoder.extractBatch(std::span<const cv::Mat>{}).empty());
     EXPECT_THROW(encoder.extract(cv::Mat{}), irt::Exception);
     EXPECT_THROW(encoder.extract(cv::Mat(5, 5, CV_32FC3)), irt::Exception);
-    EXPECT_EQ(encoder.extract(view).size(), width);
 }

@@ -5,6 +5,7 @@
  * @brief 查询表示：多视图 ROI 描述与查询局部选择。
  */
 
+#include "../RigidTemplate.hpp"
 #include "DinoBackbone.hpp"
 #include "DinoIngest.hpp"
 #include "DinoTypes.hpp"
@@ -55,6 +56,7 @@ struct DinoQuery
 {
     DinoRoi                    roi{};
     TightDescription           tight;
+    std::optional<RigidTemplate> rigid;
     std::vector<DinoQueryView> views{};
     int                        cells{4};
     int                        valid_cell_count{0};

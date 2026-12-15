@@ -12,13 +12,7 @@
 namespace irt::features {
 model::ModelRuntime defaultFeatureRuntime()
 {
-#if INFERRT_BUILD_TENSORRT
-    return {};
-#elif INFERRT_BUILD_ONNX
-    return {model::ModelRuntime::Backend::ONNXRuntime, model::ModelRuntime::Device::CPU};
-#else
-    return {model::ModelRuntime::Backend::OpenVINO, model::ModelRuntime::Device::CPU};
-#endif
+    return model::defaultImageRuntime();
 }
 
 namespace fs = std::filesystem;

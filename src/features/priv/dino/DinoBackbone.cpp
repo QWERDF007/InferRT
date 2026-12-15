@@ -7,7 +7,6 @@
 #include "CudaDeviceScope.hpp"
 #include <inferrt/util/FileManifest.hpp>
 #include "DinoProfile.hpp"
-#include "../ModelShapeAdapter.hpp"
 
 #include <NvInferVersion.h>
 #include <cuda_runtime_api.h>
@@ -26,16 +25,16 @@ namespace irt::features::priv {
 
 namespace {
 
-std::string dimsToCsv(const nvinfer1::Dims &dims)
+std::string dimsToCsv(const irt::Shape &dims)
 {
     std::string result;
-    for (int32_t index = 0; index < dims.nbDims; ++index)
+    for (size_t index = 0; index < dims.rank(); ++index)
     {
         if (index > 0)
         {
             result += ',';
         }
-        result += std::to_string(dims.d[index]);
+        result += std::to_string(dims[index]);
     }
     return result;
 }
@@ -63,9 +62,9 @@ std::string preprocessDescription(const irt::PreprocessSpec &spec)
     return result;
 }
 
-bool isPatchTokenOutput(const nvinfer1::Dims &dims)
+bool isPatchTokenOutput(const irt::Shape &dims)
 {
-    return dims.nbDims == 3 && dims.d[0] > 0 && dims.d[1] > 0 && dims.d[2] > 0;
+    return dims.rank() == 3 && dims[0] > 0 && dims[1] > 0 && dims[2] > 0;
 }
 
 int executionDevice(const DinoRegionSearchConfig &config)
@@ -152,44 +151,44 @@ DinoBackbone::DinoBackbone(const DinoRegionSearchConfig &config)
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Backbone expects float32 input and output tensors");
     }
 
-    input_shape_ = toTensorRtDims(model_->tensorShape(input_name_));
-    if (input_shape_.nbDims != 4 || input_shape_.d[1] != 3 || input_shape_.d[2] <= 0 || input_shape_.d[3] <= 0)
+    input_shape_ = model_->tensorShape(input_name_);
+    if (input_shape_.rank() != 4 || input_shape_[1] != 3 || input_shape_[2] <= 0 || input_shape_[3] <= 0)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Backbone expects NCHW input, got %s",
                              dimsToCsv(input_shape_).c_str());
     }
-    if (input_shape_.d[2] % patch_size != 0 || input_shape_.d[3] % patch_size != 0)
+    if (input_shape_[2] % patch_size != 0 || input_shape_[3] % patch_size != 0)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "Backbone input %dx%d must be divisible by patch size %d", input_shape_.d[2],
-                             input_shape_.d[3], patch_size);
+                             "Backbone input %dx%d must be divisible by patch size %d",
+                             static_cast<int>(input_shape_[2]), static_cast<int>(input_shape_[3]), patch_size);
     }
 
-    output_shape_ = toTensorRtDims(model_->tensorShape(output_name_));
+    output_shape_ = model_->tensorShape(output_name_);
     if (!isPatchTokenOutput(output_shape_))
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "Backbone patch token output must be BxNxD, got %s", dimsToCsv(output_shape_).c_str());
     }
-    if (output_shape_.d[2] != metadata.channels)
+    if (output_shape_[2] != metadata.channels)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "Backbone patch token dimension mismatch: output has %d channels, expected %d",
-                             output_shape_.d[2], metadata.channels);
+                             static_cast<int>(output_shape_[2]), metadata.channels);
     }
 
-    max_batch_size_ = static_cast<size_t>(input_shape_.d[0]);
-    const auto grid_height = static_cast<int>(input_shape_.d[2]) / patch_size;
-    const auto grid_width  = static_cast<int>(input_shape_.d[3]) / patch_size;
+    max_batch_size_ = static_cast<size_t>(input_shape_[0]);
+    const auto grid_height = static_cast<int>(input_shape_[2]) / patch_size;
+    const auto grid_width  = static_cast<int>(input_shape_[3]) / patch_size;
     token_count_           = static_cast<size_t>(grid_height) * static_cast<size_t>(grid_width);
-    input_elements_per_sample_ = static_cast<size_t>(input_shape_.d[1]) * static_cast<size_t>(input_shape_.d[2])
-                               * static_cast<size_t>(input_shape_.d[3]);
+    input_elements_per_sample_ = static_cast<size_t>(input_shape_[1]) * static_cast<size_t>(input_shape_[2])
+                               * static_cast<size_t>(input_shape_[3]);
 
-    if (static_cast<size_t>(output_shape_.d[1]) != token_count_)
+    if (static_cast<size_t>(output_shape_[1]) != token_count_)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "Backbone patch token grid mismatch: output has %d tokens, expected %zu",
-                             output_shape_.d[1], token_count_);
+                             static_cast<int>(output_shape_[1]), token_count_);
     }
 
     signature_.model_name    = config_.model.model_name;
@@ -299,11 +298,11 @@ std::vector<DinoFeatureGrid> DinoBackbone::extractChunk(const std::vector<DinoVi
         }
     }
 
-    auto input_dims  = input_shape_;
-    input_dims.d[0]  = static_cast<int32_t>(count);
-    model_->setTensorShape(input_name_, toCoreShape(input_dims));
-    const auto runtime_output_dims = toTensorRtDims(model_->tensorShape(output_name_));
-    if (runtime_output_dims.nbDims != 3 || runtime_output_dims.d[0] != static_cast<int32_t>(count))
+    auto input_dims    = input_shape_;
+    input_dims.dims[0] = static_cast<int64_t>(count);
+    model_->setTensorShape(input_name_, input_dims);
+    const auto runtime_output_dims = model_->tensorShape(output_name_);
+    if (runtime_output_dims.rank() != 3 || runtime_output_dims[0] != static_cast<int64_t>(count))
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "Backbone runtime patch token shape does not preserve batch");

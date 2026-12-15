@@ -52,7 +52,7 @@ using DinoCpuSimilarityKernel = void (*)(const float *, std::size_t, const float
 
 DinoCpuSimilarityKernel selectCpuKernel() noexcept
 {
-    if (cv::checkHardwareSupport(CV_CPU_AVX2))
+    if (cv::checkHardwareSupport(CV_CPU_AVX2) && cv::checkHardwareSupport(CV_CPU_FMA3))
     {
         return &dinoAccumulateSimilarityMaximaFast;
     }
@@ -197,29 +197,30 @@ void dinoOverrideSimilarityBackend(const bool enable, const DinoSimilarityBacken
     gBackendOverride.store(enable ? (backend == DinoSimilarityBackend::Cuda ? 1 : 0) : -1, std::memory_order_relaxed);
 }
 
-DinoSimilarityBackend dinoSelectSimilarityBackend() noexcept
+DinoSimilarityBackend dinoSelectSimilarityBackend(const int device_id) noexcept
 {
     const int override_value = gBackendOverride.load(std::memory_order_relaxed);
     if (override_value >= 0)
     {
         return override_value == 1 ? DinoSimilarityBackend::Cuda : DinoSimilarityBackend::Cpu;
     }
-    return dinoCudaSimilarityAvailable() ? DinoSimilarityBackend::Cuda : DinoSimilarityBackend::Cpu;
+    return dinoCudaSimilarityAvailable(device_id) ? DinoSimilarityBackend::Cuda : DinoSimilarityBackend::Cpu;
 }
 
-DinoSimilarityReducer::DinoSimilarityReducer(const DinoSimilarityBackend backend, const int dimension)
+DinoSimilarityReducer::DinoSimilarityReducer(const DinoSimilarityBackend backend, const int dimension,
+                                             const int device_id)
 {
     if (dimension <= 0)
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Similarity reducer requires a positive dimension");
     }
-    if (backend == DinoSimilarityBackend::Cuda && !dinoCudaSimilarityAvailable())
+    if (backend == DinoSimilarityBackend::Cuda && !dinoCudaSimilarityAvailable(device_id))
     {
         throw irt::Exception(irt::Status::ERROR_DEVICE,
                              "CUDA similarity reducer was requested, but CUDA device is not available");
     }
     backend_ = backend;
-    engine_ = backend_ == DinoSimilarityBackend::Cuda ? dinoMakeCudaSimilarityEngine(dimension)
+    engine_ = backend_ == DinoSimilarityBackend::Cuda ? dinoMakeCudaSimilarityEngine(dimension, device_id)
                                                       : dinoMakeCpuSimilarityEngine(dimension);
 }
 

@@ -39,7 +39,7 @@ enum class DinoSimilarityBackend
 INFERRT_FEATURES_API const char *dinoSimilarityBackendName(DinoSimilarityBackend backend) noexcept;
 
 /** @brief 按本机能力选择后端：有可用 GPU 用 GPU，否则 CPU。 */
-INFERRT_FEATURES_API DinoSimilarityBackend dinoSelectSimilarityBackend() noexcept;
+INFERRT_FEATURES_API DinoSimilarityBackend dinoSelectSimilarityBackend(int device_id = -1) noexcept;
 
 /** @brief 覆盖后端选择（诊断与对照用）；``enable`` 为 false 时恢复自动选择。 */
 INFERRT_FEATURES_API void dinoOverrideSimilarityBackend(bool enable, DinoSimilarityBackend backend) noexcept;
@@ -95,10 +95,10 @@ public:
 INFERRT_FEATURES_API std::unique_ptr<DinoSimilarityEngine> dinoMakeCpuSimilarityEngine(int dimension);
 
 /** @brief 构造 CUDA 后端；无可用设备时抛出异常。 */
-INFERRT_FEATURES_API std::unique_ptr<DinoSimilarityEngine> dinoMakeCudaSimilarityEngine(int dimension);
+INFERRT_FEATURES_API std::unique_ptr<DinoSimilarityEngine> dinoMakeCudaSimilarityEngine(int dimension, int device_id = -1);
 
-/** @brief 本机是否能构造 CUDA 后端。 */
-INFERRT_FEATURES_API bool dinoCudaSimilarityAvailable() noexcept;
+/** @brief 指定 CUDA 设备（默认当前/0 号设备）是否能构造 CUDA 后端。 */
+INFERRT_FEATURES_API bool dinoCudaSimilarityAvailable(int device_id = -1) noexcept;
 
 /**
  * @brief 相似度归约器：后端选择的唯一门面。
@@ -109,7 +109,7 @@ INFERRT_FEATURES_API bool dinoCudaSimilarityAvailable() noexcept;
 class INFERRT_FEATURES_API DinoSimilarityReducer
 {
 public:
-    explicit DinoSimilarityReducer(DinoSimilarityBackend backend, int dimension);
+    explicit DinoSimilarityReducer(DinoSimilarityBackend backend, int dimension, int device_id = -1);
     ~DinoSimilarityReducer();
 
     DinoSimilarityReducer(const DinoSimilarityReducer &) = delete;

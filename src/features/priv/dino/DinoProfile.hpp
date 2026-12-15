@@ -26,4 +26,8 @@ void dinoValidateConfig(const DinoRegionSearchConfig &config);
 /** @brief Resolve encoder raster edge from patch size. */
 int dinoResolveEncoderEdge(const DinoRegionSearchConfig &config, int patch_size);
 
+/** @brief 计算补全刚体模板使用的验证槽位数量。 */
+INFERRT_FEATURES_API size_t dinoSelectVerificationSlots(size_t sparse_count, size_t rigid_count, size_t max_peaks,
+                                                        size_t budget) noexcept;
+
 } // namespace irt::features::priv
