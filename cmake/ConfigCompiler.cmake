@@ -99,22 +99,6 @@ endfunction()
 #     message(FATAL_ERROR "Must use gcc>=9.4 to compile CV-CUDA, you're using ${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}")
 # endif()
 
-# 包含 CheckIPOSupported 模块
-include(CheckIPOSupported)
-# 检查当前编译器是否支持链接时间优化(LTO)
-check_ipo_supported(RESULT LTO_SUPPORTED)
-
-
-# 编译器是 GNU, 且版本大于等于 10.0, 开启 LTO
-if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo"
-   # Enable if gcc>=10. With 9.4 in some contexts we hit ICE with LTO:
-   # internal compiler error: in add_symbol_to_partition_1, at lto/lto-partition.c:153
-   AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 10.0)
-    set(LTO_ENABLED ON)
-else()
-    set(LTO_ENABLED OFF)
-endif()
-
 # 定义 ENABLE_SANITIZER 且编译器是 GCC, 开启 sanitizer 来检测代码问题
 if(${PROJECT_NAME_UPPER}_ENABLE_SANITIZER AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
 # -fsanitize=address：检测内存泄漏和越界访问。

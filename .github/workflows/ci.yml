@@ -272,6 +272,7 @@ jobs:
       INFERRT_SAM_ROOT: ${{ vars.INFERRT_SAM_ROOT }}
       INFERRT_SAM2_ROOT: ${{ vars.INFERRT_SAM2_ROOT }}
       INFERRT_EDGE_SAM_ROOT: ${{ vars.INFERRT_EDGE_SAM_ROOT }}
+      INFERRT_TEST_RESNET18_WEIGHTS: ${{ vars.INFERRT_TEST_RESNET18_WEIGHTS }}
       INFERRT_BENCHMARK_ENGINE: ${{ vars.INFERRT_BENCHMARK_ENGINE }}
       INFERRT_BENCHMARK_IMAGE: ${{ vars.INFERRT_BENCHMARK_IMAGE }}
       INFERRT_BENCHMARK_MODEL: ${{ vars.INFERRT_BENCHMARK_MODEL }}
@@ -284,7 +285,8 @@ jobs:
       - name: Validate release resources
         shell: pwsh
         run: |
-          $requiredFiles = @("INFERRT_PYTHON_EXE", "INFERRT_BENCHMARK_ENGINE", "INFERRT_BENCHMARK_IMAGE")
+          $requiredFiles = @("INFERRT_PYTHON_EXE", "INFERRT_BENCHMARK_ENGINE", "INFERRT_BENCHMARK_IMAGE",
+                             "INFERRT_TEST_RESNET18_WEIGHTS")
           $requiredDirectories = @(
             "INFERRT_MODEL_ROOT",
             "INFERRT_LINGBOT_VISION_ROOT",
@@ -315,7 +317,7 @@ jobs:
         shell: pwsh
         run: |
           $pythonRoot = Split-Path -Parent $env:INFERRT_PYTHON_EXE
-          cmake --preset full "-DPython_ROOT_DIR=$pythonRoot" "-DPython_EXECUTABLE=$env:INFERRT_PYTHON_EXE"
+          cmake --preset full -DINFERRT_BUILD_ONNX=ON -DINFERRT_BUILD_OPENVINO=ON "-DPython_ROOT_DIR=$pythonRoot" "-DPython_EXECUTABLE=$env:INFERRT_PYTHON_EXE"
 
       - name: Build full Release
         run: cmake --build --preset full-release --parallel
@@ -354,9 +356,41 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path artifacts/release-gate | Out-Null
           $env:PATH = "$env:GITHUB_WORKSPACE/artifacts/release-gate/install/bin;$env:PATH"
+          $native = "$env:GITHUB_WORKSPACE/artifacts/release-gate/native-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $native -ErrorAction Stop | Out-Null
+          $env:GTEST_OUTPUT = "xml:$native/"
+          $models = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          New-Item -ItemType Directory -Path $models -ErrorAction Stop | Out-Null
+          Copy-Item -LiteralPath "$env:INFERRT_MODEL_ROOT/dinov3/dinov3_vits16.wts" -Destination $models -ErrorAction Stop
+          $env:INFERRT_DINO_SESSION_WEIGHTS = "$models/dinov3_vits16.wts"
+          $env:ROI_DINO_WEIGHTS = $env:INFERRT_DINO_SESSION_WEIGHTS
+          $bin = "$env:GITHUB_WORKSPACE/artifacts/release-gate/install/bin"
+          $report = "$env:GITHUB_WORKSPACE/artifacts/release-gate/patch-retrieval"
+          $oldCache = $env:INFERRT_CACHE_DIR
+          $env:INFERRT_CACHE_DIR = "$models/benchmark-cache"
+          & $env:INFERRT_PYTHON_EXE -B "$bin/inferrt-benchmark" retrieval --dataset "assets/数据/标注数据" `
+            --weights "$models/dinov3_vits16.wts" --methods patch-stretch --output "$report"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $engines = @(Get-ChildItem -LiteralPath $env:INFERRT_CACHE_DIR -Recurse -Filter model.engine -File)
+          if ($engines.Count -ne 1) { throw "Expected one TensorRT engine in the isolated Stretch build" }
+          $env:INFERRT_ROI_PATCH_ENGINE = $engines[0].FullName
+          $env:INFERRT_CACHE_DIR = $oldCache
           ctest --test-dir build/full -C Release --output-on-failure `
             --no-tests=error `
             --output-junit "$env:GITHUB_WORKSPACE\artifacts\release-gate\ctest.xml"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($component in 'core','util','ops','cvcuda','model','engine','vision','features','search') {
+            $suite = "inferrt_test_$component"
+            $checks = @()
+            if ($component -eq 'core') {
+              $checks += @('--require-case', 'ExecutionContractTest.ScalarOutputCanReuseLargerBatchSlot')
+            }
+            if ($component -eq 'cvcuda') {
+              $checks += @('--allow-skip-regex', 'Skipping [*]_EXACT interpolation for float')
+            }
+            & $env:INFERRT_PYTHON_EXE tools/validate_test_report.py --report "$native/$suite.xml" @checks
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           & $env:INFERRT_PYTHON_EXE tools/validate_test_report.py `
             --report "$env:GITHUB_WORKSPACE\artifacts\release-gate\ctest.xml" `
             --min-executed 9 `
@@ -393,9 +427,8 @@ jobs:
           & $env:INFERRT_PYTHON_EXE tools/validate_test_report.py `
             --report "$env:GITHUB_WORKSPACE\artifacts\release-gate\pytest.xml" `
             --min-executed 1 `
-            --allow-skip-regex "backend (was|is) disabled" `
-            --allow-skip-regex "cross-check requires both backends" `
-            --allow-skip-regex "OpenVINO IR parity is disabled" `
+            --require-case "test_onnx_graph_backends_build_and_infer_cpu[ONNXRUNTIME]" `
+            --require-case "test_onnx_graph_backends_build_and_infer_cpu[OPENVINO]" `
             --allow-skip-regex "LingBot-Vision (large|giant) checkpoint not found" `
             --require-case "test_registered_models" `
             --require-case "test_resnet18_dynamic_batch_infer_matches_pytorch" `

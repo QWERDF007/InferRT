@@ -43,10 +43,17 @@ def percentile(values, p):
     return values[lo] + (values[hi] - values[lo]) * (at - lo)
 
 
+def _target_links(predictions, targets, threshold):
+    return [[j for j, t in enumerate(targets) if same_image(p, t) and iou(p['bbox'], t['bbox']) >= threshold]
+            for p in predictions]
+
+
 def match_targets(predictions, targets, threshold):
+    return _assign(_target_links(predictions, targets, threshold))
+
+
+def _assign(links):
     # Maximum bipartite matching prevents one large detection from counting twice.
-    links = [[j for j, t in enumerate(targets) if same_image(p, t) and iou(p['bbox'], t['bbox']) >= threshold]
-             for p in predictions]
     assigned = {}
 
     def augment(p, seen):
@@ -58,7 +65,7 @@ def match_targets(predictions, targets, threshold):
                 assigned[t] = p
                 return True
         return False
-    for p in range(len(predictions)):
+    for p in range(len(links)):
         augment(p, set())
     return assigned
 
@@ -66,6 +73,9 @@ def match_targets(predictions, targets, threshold):
 def evaluate(annotations, responses, k=20, threshold=0.5):
     if k < 1 or not 0 < threshold <= 1:
         raise ValueError('expected positive k and IoU threshold in (0,1]')
+    exhaustive = annotations.get('exhaustive_labels', False)
+    if not isinstance(exhaustive, bool):
+        raise ValueError('exhaustive_labels must be a boolean')
     indexed = {}
     for response in responses:
         qid = response['request_id']
@@ -87,12 +97,23 @@ def evaluate(annotations, responses, k=20, threshold=0.5):
             return not (own and same_image(p, own) and iou(p['bbox'], own['bbox']) >= 0.5)
         predictions = [p for p in raw[:k] if eligible(p)]
         found = match_targets(predictions, targets, threshold)
-        effective = [p for p in raw if eligible(p)][:k]
-        effective_hits = match_targets(effective, targets, threshold)
-        effective_first = next((i for i, p in enumerate(effective, 1) if match_targets([p], targets, threshold)), None)
+        # Legacy response files contain a single ranking. An explicitly empty
+        # second run is authoritative and must not inherit raw candidates.
+        ranking = [p for p in response.get('effective_results', raw) if eligible(p)]
+        effective = ranking[:k]
+        links = _target_links(ranking, targets, threshold)
+        prefix = links[:k]
+        effective_hits = _assign(prefix)
+        # Only credit extra one-to-one coverage in the observed tail. Repeated
+        # detections of a target already covered in the prefix are not gains.
+        beyond_k = len(_assign(links)) - len(effective_hits) if len(ranking) > k else 0
+        effective_first = next((i for i, matches in enumerate(prefix, 1) if matches), None)
+        # A duplicate still overlaps a known label, even when it loses the one-to-one assignment.
+        unjudged = [] if exhaustive else [i for i, matches in enumerate(prefix, 1) if not matches]
         top3 = [p for p in raw[:3] if eligible(p)]
         first_rank = next((i + 1 for i, p in enumerate(raw[:k]) if eligible(p) and match_targets([p], targets, threshold)), None)
         row = {'request_id': qid, 'tags': query.get('tags', []), 'status': response['status'],
+               'effective_beyond_k': beyond_k, 'effective_unjudged_ranks': unjudged,
                'effective_retrieved_pairs': len(effective_hits), 'effective_first_hit_rank': effective_first,
                'effective_recall_at_k': len(effective_hits) / len(targets) if targets else None,
                'positive_pairs': len(targets), 'retrieved_pairs': len(found), 'first_hit_rank': first_rank,
@@ -111,31 +132,55 @@ def evaluate(annotations, responses, k=20, threshold=0.5):
             row[stage + '_hits'] = hits
         row['best_iou_per_target'] = [max((iou(p['bbox'], t['bbox']) for p in predictions if same_image(p, t)), default=0)
                                       for t in targets]
+        # Use the same one-to-one assignment as recall. Unmatched targets
+        # contribute to recall, never a synthetic zero localization error.
+        row['effective_matches'] = []
+        for target_index, prediction_index in effective_hits.items():
+            a = targets[target_index]['bbox']
+            b = effective[prediction_index]['bbox']
+            error = math.hypot(a[0] + a[2] - b[0] - b[2], a[1] + a[3] - b[1] - b[3]) / 2
+            row['effective_matches'].append(dict(target_index=target_index, rank=prediction_index + 1,
+                                                 iou=iou(a, b), center_error_px=error))
+        row['raw_wall_ms'] = response.get('raw_timings', {}).get('wall_ms')
         row['wall_ms'] = response.get('timings', {}).get('wall_ms')
         row['peak_rss_bytes'] = response.get('diagnostics', {}).get('peak_rss_bytes')
         # Precision can only be interpreted with exhaustive labels in the evaluated search universe.
-        row['precision_at_returned_k'] = len(found) / len(predictions) if annotations.get('exhaustive_labels', False) and predictions else None
+        row['precision_at_returned_k'] = len(found) / len(predictions) if exhaustive and predictions else None
         rows.append(row)
 
     def aggregate(items):
         pairs = sum(x['positive_pairs'] for x in items)
         positives = [x for x in items if x['positive_pairs']]
         latency = [x['wall_ms'] for x in items if x['wall_ms'] is not None]
+        raw_latency = [x['raw_wall_ms'] for x in items if x['raw_wall_ms'] is not None]
+        matched = [pair for x in items for pair in x['effective_matches']]
+        errors = [pair['center_error_px'] for pair in matched]
         stages = {}
         for name in ['region_candidates', 'local_candidates', 'coarse_candidates', 'localized_candidates', 'verification_candidates']:
             values = [x[name + '_hits'] for x in items if x['positive_pairs']]
             stages[name + '_recall'] = sum(values) / pairs if pairs and all(v is not None for v in values) else None
-        negatives = [x for x in items if x['positive_pairs'] == 0]
+        negatives = [x for x in items if x['positive_pairs'] == 0] if exhaustive else []
         decidable_negatives = [x for x in negatives if x['status'] == 'completed' and x['decision'] in ('matches', 'no_match')]
         precisions = [x for x in items if x['precision_at_returned_k'] is not None]
         return {'negative_queries': len(negatives),
+                'unjudged_queries': len(items) - len(positives) - len(negatives),
+                'effective_unjudged_top1_count': sum(1 in x['effective_unjudged_ranks'] for x in positives),
                 'decidable_negative_queries': len(decidable_negatives),
-                'negative_false_match_rate': sum(x['decision'] == 'matches' for x in decidable_negatives) / len(decidable_negatives) if decidable_negatives and annotations.get('exhaustive_labels', False) else None,
+                'negative_false_match_rate': sum(x['decision'] == 'matches' for x in decidable_negatives) / len(decidable_negatives) if decidable_negatives else None,
                 'micro_precision_at_returned_k': sum(x['retrieved_pairs'] for x in precisions) / sum(x['predictions_at_k'] for x in precisions) if precisions else None,
                 'queries': len(items), 'completed': sum(x['status'] == 'completed' for x in items),
                 'positive_pairs': pairs, 'recall_at_k': sum(x['retrieved_pairs'] for x in items) / pairs if pairs else None,
                 'effective_recall_at_k': sum(x['effective_retrieved_pairs'] for x in items) / pairs if pairs else None,
+                'effective_hit_at_1': sum(x['effective_first_hit_rank'] == 1 for x in positives) / len(positives) if positives else None,
                 'effective_hit_at_k': sum(bool(x['effective_retrieved_pairs']) for x in positives) / len(positives) if positives else None,
+                'effective_matched_pairs': len(matched),
+                'effective_beyond_k': sum(x['effective_beyond_k'] for x in items),
+                'effective_mean_iou': statistics.mean(pair['iou'] for pair in matched) if matched else None,
+                'effective_center_error_p50_px': percentile(errors, .5),
+                'effective_center_error_p95_px': percentile(errors, .95),
+                'raw_wall_p50_ms': percentile(raw_latency, .5),
+                'raw_wall_p95_ms': percentile(raw_latency, .95),
+                'raw_wall_p99_ms': percentile(raw_latency, .99),
                 'query_hit_at_3': sum(x['hit_at_3'] for x in positives) / len(positives) if positives else None,
                 'mrr_at_k': statistics.mean(1 / x['first_hit_rank'] if x['first_hit_rank'] else 0 for x in positives) if positives else None,
                 'wall_p50_ms': percentile(latency, .5), 'wall_p95_ms': percentile(latency, .95),

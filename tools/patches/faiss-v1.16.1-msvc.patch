@@ -1,0 +1,180 @@
+diff --git a/faiss/gpu/impl/PQCodeDistances-inl.cuh b/faiss/gpu/impl/PQCodeDistances-inl.cuh
+index 087f390bf..a1458a21b 100644
+--- a/faiss/gpu/impl/PQCodeDistances-inl.cuh
++++ b/faiss/gpu/impl/PQCodeDistances-inl.cuh
+@@ -542,7 +542,7 @@ void runPQCodeDistancesMM(
+ 
+         // View output as (q * c)(sub q * code), and add centroid norm to
+         // each row
+-        auto outDistancesCodeViewCols = outCodeDistancesView.view<2>(
++        auto outDistancesCodeViewCols = outCodeDistancesView.template view<2>(
+                 {coarseIndices.getSize(0) * coarseIndices.getSize(1),
+                  outCodeDistances.getSize(2) * outCodeDistances.getSize(3)});
+ 
+diff --git a/faiss/gpu/impl/optimal_kmeans/GpuOptimalKMeans.cu b/faiss/gpu/impl/optimal_kmeans/GpuOptimalKMeans.cu
+index 6e7bedc99..9b7cc98ec 100644
+--- a/faiss/gpu/impl/optimal_kmeans/GpuOptimalKMeans.cu
++++ b/faiss/gpu/impl/optimal_kmeans/GpuOptimalKMeans.cu
+@@ -15,6 +15,7 @@
+ #include <faiss/gpu/GpuResources.h>
+ #include <faiss/gpu/utils/DeviceUtils.h>
+ #include <faiss/impl/FaissAssert.h>
++#include <faiss/utils/popcount.h>
+ #include <faiss/gpu/impl/optimal_kmeans/OptimalKMeansCommon.cuh>
+ #include <faiss/gpu/impl/optimal_kmeans/OptimalKMeansDense.cuh>
+ #include <faiss/gpu/impl/optimal_kmeans/OptimalKMeansPruned.cuh>
+@@ -774,7 +775,7 @@ struct Buffer {
+ void ternary_orders(int bits, std::vector<unsigned>& out, int shift) {
+     for (int k = bits; k >= 0; --k) {
+         for (unsigned m = 0; m < (1u << bits); ++m) {
+-            if (__builtin_popcount(m) == k) {
++            if (popcount32(m) == k) {
+                 out.push_back(m << shift);
+             }
+         }
+@@ -1026,7 +1027,7 @@ void GpuOptimalKMeansCombiner::combine_block(
+     int mode = params.mode;
+ 
+     const unsigned size = 1u << L;
+-    const int k = __builtin_popcountll(s_hi);
++    const int k = popcount64(s_hi);
+     const u64 rank_mask = (1ull << k) - 1;
+     const unsigned lowmask = gm ? unsigned((1ull << G) - 1) : 0xffffffffu;
+     const bool can_prune = L >= pruned::M;
+@@ -1195,7 +1196,7 @@ void GpuOptimalKMeansCombiner::combine_block(
+     const int hs = G - L; // group = l_hi >> hs (n > G)
+     const u64 gmask = gm ? (s_hi >> hs) : 0;
+     const u64 low_mask = gm ? (s_hi & ((1ull << hs) - 1)) : s_hi;
+-    const int k_low = __builtin_popcountll(low_mask);
++    const int k_low = popcount64(low_mask);
+     const u64 rank_low_mask = (1ull << k_low) - 1;
+     std::vector<u64> groups;
+     for (u64 gsub = 0;;) {
+@@ -1364,7 +1365,7 @@ void GpuOptimalKMeansCombiner::combine_block(
+             }
+             da.fmask = fmask;
+             da.fenum_mask = fenum;
+-            da.fbits = __builtin_popcountll(fenum);
++            da.fbits = popcount64(fenum);
+             da.free_ctx = unsigned((s_hi & ~fmask) << L);
+             da.drop_top_full = sym && f == 0;
+         }
+@@ -1479,7 +1480,7 @@ void GpuOptimalKMeansCombiner::block_begin(
+     s.acc_cost = acc_cost;
+     s.acc_split = reinterpret_cast<unsigned long long*>(acc_split);
+     if (s.mode == 0) { // small-block rule of combine_block
+-        const int k = __builtin_popcountll(s_hi);
++        const int k = popcount64(s_hi);
+         const double pairs =
+                 (sym && k > 0) ? std::ldexp(1.0, k - 1) : std::ldexp(1.0, k);
+         if (pairs * std::pow(3.0, L) <
+diff --git a/faiss/gpu/utils/MergeNetworkWarp.cuh b/faiss/gpu/utils/MergeNetworkWarp.cuh
+index c4a385f73..51cea8d04 100644
+--- a/faiss/gpu/utils/MergeNetworkWarp.cuh
++++ b/faiss/gpu/utils/MergeNetworkWarp.cuh
+@@ -105,19 +105,19 @@ inline __device__ void warpBitonicMergeLE16(K& k, V& v) {
+         V otherV = shfl_xor(v, 2 * L - 1);
+ 
+         // Whether we are the lesser thread in the exchange
+-        bool small = !(laneId & L);
++        bool lowerLane = !(laneId & L);
+ 
+         if (Dir) {
+             // See the comment above how performing both of these
+             // comparisons in the warp seems to win out over the
+             // alternatives in practice
+-            bool s = small ? Comp::gt(k, v, otherK, otherV)
++            bool s = lowerLane ? Comp::gt(k, v, otherK, otherV)
+                            : Comp::lt(k, v, otherK, otherV);
+             assign(s, k, otherK);
+             assign(s, v, otherV);
+ 
+         } else {
+-            bool s = small ? Comp::lt(k, v, otherK, otherV)
++            bool s = lowerLane ? Comp::lt(k, v, otherK, otherV)
+                            : Comp::gt(k, v, otherK, otherV);
+             assign(s, k, otherK);
+             assign(s, v, otherV);
+@@ -130,16 +130,16 @@ inline __device__ void warpBitonicMergeLE16(K& k, V& v) {
+         V otherV = shfl_xor(v, stride);
+ 
+         // Whether we are the lesser thread in the exchange
+-        bool small = !(laneId & stride);
++        bool lowerLane = !(laneId & stride);
+ 
+         if (Dir) {
+-            bool s = small ? Comp::gt(k, v, otherK, otherV)
++            bool s = lowerLane ? Comp::gt(k, v, otherK, otherV)
+                            : Comp::lt(k, v, otherK, otherV);
+             assign(s, k, otherK);
+             assign(s, v, otherV);
+ 
+         } else {
+-            bool s = small ? Comp::lt(k, v, otherK, otherV)
++            bool s = lowerLane ? Comp::lt(k, v, otherK, otherV)
+                            : Comp::gt(k, v, otherK, otherV);
+             assign(s, k, otherK);
+             assign(s, v, otherV);
+diff --git a/faiss/impl/Panorama.h b/faiss/impl/Panorama.h
+index 2956cf4aa..b0c917e79 100644
+--- a/faiss/impl/Panorama.h
++++ b/faiss/impl/Panorama.h
+@@ -312,7 +312,9 @@ struct Panorama {
+             std::vector<float>& exact_distances,
+             std::vector<float>& dot_buffer,
+             float threshold,
+-            PanoramaStats& local_stats) const {
++            PanoramaStats& local_stats) const
++#if !defined(__CUDACC__) || !defined(_MSC_VER) || _MSC_VER >= 1930
++    {
+         size_t batch_start = batch_no * batch_size;
+         size_t curr_batch_size = std::min(list_size - batch_start, batch_size);
+ 
+@@ -405,6 +407,9 @@ struct Panorama {
+ 
+         return num_active;
+     }
++#else
++    ;
++#endif
+ #endif // SWIG
+ 
+     void reconstruct(idx_t key, float* recons, const uint8_t* codes_base) const;
+diff --git a/faiss/impl/approx_topk/approx_topk.h b/faiss/impl/approx_topk/approx_topk.h
+index 26c0a0884..80864658d 100644
+--- a/faiss/impl/approx_topk/approx_topk.h
++++ b/faiss/impl/approx_topk/approx_topk.h
+@@ -185,6 +185,7 @@ struct HeapWithBuckets {
+             "HeapWithBuckets: unsupported comparator type");
+ };
+ 
++#if !defined(__CUDACC__) || !defined(_MSC_VER) || _MSC_VER >= 1930
+ // Partial specialization for CMax<float, int> that dispatches
+ // via with_simd_level_256bit.
+ template <uint32_t NBUCKETS, uint32_t N>
+@@ -273,4 +274,5 @@ inline void approx_topk_by_mode(
+     });
+ }
+ 
++#endif
+ } // namespace faiss
+diff --git a/faiss/impl/simd_dispatch.h b/faiss/impl/simd_dispatch.h
+index 8c7030ba0..2d78a1c7d 100644
+--- a/faiss/impl/simd_dispatch.h
++++ b/faiss/impl/simd_dispatch.h
+@@ -199,6 +199,7 @@ inline auto with_selected_simd_levels(LambdaType&& action) {
+ #endif
+ }
+ 
++#if !defined(__CUDACC__) || !defined(_MSC_VER) || _MSC_VER >= 1930
+ /** Like with_selected_simd_levels, but for factory actions that return null to
+  * decline a level (e.g. AVX-512 needing d % 16 == 0). Falls back to the next
+  * lower level, down to NONE. */
+@@ -211,6 +212,7 @@ inline auto with_simd_level_fallback(const LambdaType& action) {
+             });
+ }
+ 
++#endif
+ /**
+  * Dispatch to a lambda with SIMDLevel as a compile-time constant.
+  *

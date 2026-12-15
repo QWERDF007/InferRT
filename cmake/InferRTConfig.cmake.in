@@ -44,6 +44,12 @@ foreach(_inferrt_requested_component IN LISTS _inferrt_requested_components)
         list(APPEND _inferrt_load_components core util ops cvcuda model features)
     elseif(_inferrt_requested_component STREQUAL search)
         list(APPEND _inferrt_load_components core util ops cvcuda model features search)
+    elseif(_inferrt_requested_component STREQUAL task)
+        list(APPEND _inferrt_load_components core util ops cvcuda model engine features)
+        if(search IN_LIST _inferrt_available_components)
+            list(APPEND _inferrt_load_components search)
+        endif()
+        list(APPEND _inferrt_load_components task)
     endif()
 endforeach()
 list(REMOVE_DUPLICATES _inferrt_load_components)
@@ -58,18 +64,23 @@ foreach(_inferrt_component IN LISTS _inferrt_load_components)
         set(_inferrt_need_opencv ON)
         continue()
     elseif(_inferrt_component STREQUAL model AND NOT INFERRT_BUILD_TENSORRT)
+        if(INFERRT_ENABLE_OPENCV)
+            set(_inferrt_need_opencv ON)
+        endif()
         continue()
     endif()
     if(_inferrt_component STREQUAL cvcuda
        OR _inferrt_component STREQUAL model
        OR _inferrt_component STREQUAL engine
-       OR _inferrt_component STREQUAL features)
+       OR _inferrt_component STREQUAL features
+       OR _inferrt_component STREQUAL task)
         set(_inferrt_need_cuda ON)
     endif()
     if(_inferrt_component STREQUAL vision OR _inferrt_component STREQUAL cvcuda
        OR _inferrt_component STREQUAL model
        OR _inferrt_component STREQUAL engine
-       OR _inferrt_component STREQUAL features)
+       OR _inferrt_component STREQUAL features
+       OR _inferrt_component STREQUAL task)
         set(_inferrt_need_opencv ON)
     endif()
 endforeach()

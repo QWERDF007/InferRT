@@ -7,6 +7,8 @@
 #include <opencv2/imgcodecs.hpp>
 #ifdef INFERRT_COMPONENT_search
 #    include <inferrt/search/RoiSearch.hpp>
+#    include <inferrt/util/FileManifest.hpp>
+#    include <fstream>
 #endif
 
 #include <cmath>
@@ -159,6 +161,20 @@ void check(const char *target, const fs::path &graph, bool dynamic)
 
 #ifdef INFERRT_COMPONENT_search
     using namespace irt::search;
+    if (dynamic)
+    {
+        auto shared = std::make_shared<features::ImageFeatureEncoder>(config, graph);
+        RoiGallery gallery(shared);
+        const std::vector<cv::Rect> boxes{{0, 0, red.cols, red.rows}};
+        gallery.add(red, boxes, std::vector<int64_t>{11});
+        gallery.add(blue, boxes, std::vector<int64_t>{22});
+        const auto query = gallery.encode(red);
+        gallery.save("crops.index");
+        RoiGallery restored(shared);
+        restored.load("crops.index");
+        require(restored.search(query, 1).at(0).roi_id == 11, "Reused gallery query");
+        require(restored.searchBatch(images, 1).at(1).at(0).roi_id == 22, "Batch gallery query");
+    }
     ImageSearchConfig whole;
     static_cast<features::FeatureExtractionConfig &>(whole) = config;
     require(whole.faiss_backend == FaissBackend::CPU, "Default Faiss device");
@@ -173,6 +189,50 @@ void check(const char *target, const fs::path &graph, bool dynamic)
     reader.load(graph, "rgb-images.faiss");
     const auto hits = reader.search(query, 2);
     require(hits.size() == 2 && hits[0].image_id == 82 && hits[0].score > .999f, "Image search");
+
+    // A transient replacement between the two manifest reads must never be indexed.
+    bool rejected = false;
+    try
+    {
+        index.build(graph, items, "rgb-images.faiss", [&](const auto &event)
+        {
+            if (event.stage == ImageSearchBuildStage::ExtractingFeatures)
+                require(cv::imwrite("red.png", event.processed_count ? red : blue), "replace gallery image");
+        });
+    }
+    catch (const Exception &error)
+    {
+        rejected = error.code() == Status::ERROR_INVALID_ARGUMENT;
+    }
+    require(cv::imwrite("red.png", red), "restore gallery image");
+    require(rejected, "Transient image replacement accepted");
+    require(index.search(query, 1).at(0).image_id == 82, "Lost original image snapshot");
+
+    std::string generation;
+    std::getline(std::ifstream("rgb-images.faiss/CURRENT", std::ios::binary), generation);
+    const auto sidecar = fs::path("rgb-images.faiss") / generation / "index.manifest.json";
+    const auto original = util::loadJsonManifest(sidecar);
+    for (bool swap_ids : {false, true})
+    {
+        auto changed = original;
+        if (swap_ids)
+            std::swap(changed.at("image.0.id"), changed.at("image.1.id"));
+        else
+            changed.at("image.1.id") = "83";
+        util::writeJsonManifest(sidecar, {changed.begin(), changed.end()});
+        try
+        {
+            reader.load(graph, "rgb-images.faiss");
+            throw std::runtime_error("Changed image row mapping accepted");
+        }
+        catch (const Exception &error)
+        {
+            if (error.code() != Status::ERROR_INVALID_ARGUMENT)
+                throw;
+        }
+        util::writeJsonManifest(sidecar, {original.begin(), original.end()});
+        require(reader.search(query, 1).at(0).image_id == 82, "Failed load replaced active gallery");
+    }
 
     RoiSearchConfig region;
     region.model_runtime    = runtime;
@@ -190,6 +250,52 @@ void check(const char *target, const fs::path &graph, bool dynamic)
     auto matches = reopened.search(token, 2);
     require(matches.size() == 2 && matches[0].roi_id == 11 && matches[0].score > .999f, "ROI search");
     require(reopened.searchByRoiId(22, 1).at(0).roi_id == 22, "Offline ROI search");
+    if (dynamic)
+    {
+        // Change only the ONNX graph name during encoder construction, then restore
+        // it before extraction. Both graphs have identical ports and dimensions.
+        const fs::path transient = "transient.onnx";
+        writeRgbGraph(transient);
+        try
+        {
+            reopened.build(transient, rois, "rgb-regions.faiss", [&](const auto &event)
+            {
+                if (event.stage != ImageSearchBuildStage::LoadingModel)
+                    return;
+                if (event.processed_count)
+                    return writeRgbGraph(transient);
+                std::ifstream in(transient, std::ios::binary);
+                std::string bytes((std::istreambuf_iterator<char>(in)), {});
+                in.close();
+                bytes.at(bytes.find("rgb")) = 'x';
+                std::ofstream(transient, std::ios::binary) << bytes;
+            });
+            throw std::runtime_error("Transient model replacement accepted");
+        }
+        catch (const Exception &error)
+        {
+            if (error.code() != Status::ERROR_INVALID_ARGUMENT)
+                throw;
+        }
+        require(reopened.search(token, 1).at(0).roi_id == 11, "Failed rebuild invalidated query");
+    }
+    rejected = false;
+    try
+    {
+        reopened.build(graph, rois, "rgb-regions.faiss", [&](const auto &event)
+        {
+            if (event.stage == ImageSearchBuildStage::ExtractingFeatures && !event.processed_count)
+                require(cv::imwrite("red.png", blue), "replace ROI image");
+            if (event.stage == ImageSearchBuildStage::BuildingIndex)
+                require(cv::imwrite("red.png", red), "restore ROI image");
+        });
+    }
+    catch (const Exception &error)
+    {
+        rejected = error.code() == Status::ERROR_INVALID_ARGUMENT;
+    }
+    require(cv::imwrite("red.png", red), "restore ROI input");
+    require(rejected, "Transient ROI replacement accepted");
     const auto matrix = reopened.copyExactFeatures();
     require(matrix.ids == std::vector<int64_t>{11, 22} && matrix.dimension == encoder.featureDim(),
             "Exact feature rows");

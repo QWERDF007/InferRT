@@ -52,42 +52,19 @@ function(configure_version target LIBPREFIX incpath VERSION_FULL)
     # API 版本编码：major*100 + minor
     math(EXPR VERSION_API_CODE "${VERSION_MAJOR}*100 + ${VERSION_MINOR}")
 
-    string(REPLACE "-" "_" tmp ${VERSION_FULL})
-    # 构建版本字符串：<版本号>-<构建后缀>
-    set(VERSION_BUILD "${tmp}-${CVCUDA_BUILD_SUFFIX}")
+    string(REPLACE "-" "_" tmp "${VERSION_FULL}")
+    if(VERSION_SUFFIX)
+        set(VERSION_BUILD "${tmp}-${VERSION_SUFFIX}")
+    else()
+        set(VERSION_BUILD "${tmp}")
+    endif()
     # cmake 构建时间, 只在 cmake configure 时刷新，重新 build 不会刷新
     string(TIMESTAMP BUILD_TIME "%Y-%m-%d %H:%M:%S %z")
 
-    # set(VERSIONDEF_TEMPLATE "${config_version_script_path}/VersionDef.h.in")
-    # set(VERSIONDEF_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/include/${incpath}/VersionDef.h")
-
     # 由模板生成版本头文件（写入 build 目录），供编译与安装使用
     # - VersionDef.h：导出各版本数值/字符串常量
-    # - VersionUtils.h：版本相关的辅助工具（如有）
+    # - VersionUtils.h：版本相关的辅助工具
     configure_file(${config_version_script_path}/VersionDef.h.in include/${incpath}/VersionDef.h @ONLY ESCAPE_QUOTES)
-
-    # # 注意：为了让 BUILD_TIME 在每次 build 时都刷新，VersionDef.h 不在 configure 阶段生成。
-    # #       这里通过一个 ALL 的自定义 target，在构建阶段运行 cmake -P 脚本生成 VersionDef.h。
-    # #       该脚本内部会 string(TIMESTAMP ...) 获取当前时间，并 configure_file() 写出头文件。
-    # add_custom_target(generate_${target}_versiondef ALL
-    #     COMMAND ${CMAKE_COMMAND}
-    #         # 使用 :PATH/:STRING 显式指定类型，并避免把路径用引号包进变量值（Windows/MSBuild 下容易出错）
-    #         -DINPUT:PATH=${VERSIONDEF_TEMPLATE}
-    #         -DOUTPUT:PATH=${VERSIONDEF_OUTPUT}
-    #         -DLIBPREFIX:STRING=${LIBPREFIX}
-    #         -DVERSION_MAJOR:STRING=${VERSION_MAJOR}
-    #         -DVERSION_MINOR:STRING=${VERSION_MINOR}
-    #         -DVERSION_PATCH:STRING=${VERSION_PATCH}
-    #         -DVERSION_TWEAK:STRING=${VERSION_TWEAK}
-    #         -DVERSION_SUFFIX:STRING=${VERSION_SUFFIX}
-    #         -DVERSION_FULL:STRING=${VERSION_FULL}
-    #         -P "${config_version_script_path}/GenerateVersionDef.cmake"
-    #     # 声明副产物，便于生成器（如 Ninja）追踪该步骤会产出哪个文件
-    #     BYPRODUCTS "${VERSIONDEF_OUTPUT}"
-    #     VERBATIM
-    # )
-    # # 确保在编译/链接 ${target} 前先生成 VersionDef.h
-    # add_dependencies(${target} generate_${target}_versiondef)
 
     configure_file(${config_version_script_path}/VersionUtils.h.in include/${incpath}/detail/VersionUtils.h @ONLY ESCAPE_QUOTES)
 
@@ -113,46 +90,4 @@ function(configure_version target LIBPREFIX incpath VERSION_FULL)
     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/${incpath}/VersionDef.h
             DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/${incpath}
             COMPONENT dev)
-    # install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/${incpath}/detail/VersionUtils.h
-    #         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/${incpath}/detail
-    #         COMPONENT dev)
-endfunction()
-
-function(configure_symbol_versioning dso_target VERPREFIX input_targets)
-    # Create exports file for symbol versioning ---------------------------------
-    # 为共享库生成符号版本脚本（linker version-script），用于控制导出符号/ABI
-    set(EXPORTS_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/exports.ldscript")
-    target_link_libraries(${dso_target}
-        PRIVATE
-        -Wl,--version-script ${EXPORTS_OUTPUT}
-    )
-    set(ALL_SOURCES "")
-    foreach(tgt ${input_targets})
-        get_target_property(tgt_sources ${tgt} SOURCES)
-        get_target_property(tgt_srcdir ${tgt} SOURCE_DIR)
-
-        foreach(src ${tgt_sources})
-            if(${src} MATCHES "^/") # absolute paths?
-                # 绝对路径直接使用
-                list(APPEND ALL_SOURCES ${src})
-            else()
-                # 相对路径补全为源目录下的绝对路径
-                list(APPEND ALL_SOURCES ${tgt_srcdir}/${src})
-            endif()
-        endforeach()
-    endforeach()
-
-    set(GEN_EXPORTS_SCRIPT "${config_version_script_path}/CreateExportsFile.cmake")
-
-    # 通过 CMake 脚本扫描源文件并生成 exports.ldscript
-    add_custom_command(OUTPUT ${EXPORTS_OUTPUT}
-        COMMAND ${CMAKE_COMMAND} -DSOURCES="${ALL_SOURCES}"
-                                 -DVERPREFIX=${VERPREFIX}
-                                 -DOUTPUT=${EXPORTS_OUTPUT}
-                                 -P "${GEN_EXPORTS_SCRIPT}"
-        DEPENDS ${GEN_EXPORTS_SCRIPT} ${ALL_SOURCES})
-
-    # 确保链接共享库前先生成版本脚本
-    add_custom_target(create_${dso_target}_exports_file DEPENDS ${EXPORTS_OUTPUT})
-    add_dependencies(${dso_target} create_${dso_target}_exports_file)
 endfunction()

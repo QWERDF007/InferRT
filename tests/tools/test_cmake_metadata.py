@@ -81,7 +81,7 @@ def test_project_default_install_prefix_is_versioned(tmp_path: Path) -> None:
 
     assert cache_values["CMAKE_INSTALL_PREFIX"]
     assert Path(cache_values["CMAKE_INSTALL_PREFIX"]).resolve() == (
-        ROOT / f"InferRT-{cache_values['CMAKE_PROJECT_VERSION']}"
+        build / f"InferRT-{cache_values['CMAKE_PROJECT_VERSION']}"
     ).resolve()
 
 
@@ -133,15 +133,15 @@ def test_default_install_prefix_follows_version_across_reconfigure(tmp_path: Pat
     second_version, second_prefix = _run_install_prefix_probe(source, build)
 
     assert first_version == "1.2.3"
-    assert first_prefix.resolve() == (source / "InferRT-1.2.3").resolve()
+    assert first_prefix.resolve() == (build / "InferRT-1.2.3").resolve()
     assert second_version == "1.2.4"
-    assert second_prefix.resolve() == (source / "InferRT-1.2.4").resolve()
+    assert second_prefix.resolve() == (build / "InferRT-1.2.4").resolve()
     cache_prefix = next(
         line.split("=", 1)[1]
         for line in (build / "CMakeCache.txt").read_text(encoding="utf-8").splitlines()
         if line.startswith("CMAKE_INSTALL_PREFIX:")
     )
-    assert Path(cache_prefix).resolve() == (source / "InferRT-1.2.4").resolve()
+    assert Path(cache_prefix).resolve() == (build / "InferRT-1.2.4").resolve()
 
 
 def test_explicit_install_prefix_survives_reconfigure(tmp_path: Path) -> None:
@@ -171,6 +171,9 @@ def test_explicit_install_prefix_override_after_default_is_preserved(tmp_path: P
     _write_install_prefix_probe(source, "1.2.3")
     _run_install_prefix_probe(source, build)
     _run_install_prefix_probe(source, build, explicit_prefix)
+    # A build-system regeneration normally keeps the same project version.
+    _, regenerated = _run_install_prefix_probe(source, build)
+    assert regenerated.resolve() == explicit_prefix.resolve()
 
     _write_install_prefix_probe(source, "1.2.4")
     version, prefix = _run_install_prefix_probe(source, build)
@@ -696,7 +699,10 @@ def test_opencv_runtime_root_follows_package_bin_layout(tmp_path: Path) -> None:
     assert paths == [fake_opencv.as_posix(), (fake_opencv / "bin").as_posix()]
 
 
-def test_opencv_runtime_bin_follows_resolved_library_layout(tmp_path: Path) -> None:
+@pytest.mark.parametrize("install_path", [False, True])
+def test_opencv_runtime_bin_follows_resolved_library_layout(tmp_path: Path, install_path: bool) -> None:
+    # An enclosing project may already contain an unrelated bin directory.
+    (tmp_path / "bin").mkdir()
     fake_opencv = tmp_path / "opencv"
     package_lib = fake_opencv / "x64" / "vc16" / "lib"
     runtime_bin = fake_opencv / "x64" / "vc16" / "bin"
@@ -704,13 +710,18 @@ def test_opencv_runtime_bin_follows_resolved_library_layout(tmp_path: Path) -> N
     (fake_opencv / "include").mkdir()
     runtime_bin.mkdir()
     (runtime_bin / "opencv_world.dll").write_bytes(b"runtime")
+    (fake_opencv / "bin").mkdir()
+    (fake_opencv / "bin/opencv_videoio_ffmpeg.dll").write_bytes(b"plugin")
+    package_dir = package_lib if install_path else fake_opencv
+    layout = (f'set(OpenCV_INSTALL_PATH "{fake_opencv.as_posix()}")' if install_path else
+              f'set(OpenCV_LIB_PATH "{package_lib.as_posix()}")')
 
     fake_find_module = tmp_path / "cmake"
     fake_find_module.mkdir()
     (fake_find_module / "FindOpenCV.cmake").write_text(
         "set(OpenCV_FOUND TRUE)\n"
-        f"set(OpenCV_DIR \"{fake_opencv.as_posix()}\")\n"
-        f"set(OpenCV_LIB_PATH \"{package_lib.as_posix()}\")\n"
+        f'set(OpenCV_DIR "{package_dir.as_posix()}")\n'
+        f"{layout}\n"
         "set(OpenCV_VERSION 4.8.0)\n"
         "set(OpenCV_LIBS)\n"
         "set(OpenCV_INCLUDE_DIRS)\n",
@@ -748,13 +759,33 @@ def test_opencv_runtime_bin_follows_resolved_library_layout(tmp_path: Path) -> N
     paths = (build / "opencv-paths.txt").read_text(encoding="utf-8").splitlines()
     assert paths == [fake_opencv.as_posix(), runtime_bin.as_posix()]
 
+    replacement = tmp_path / "replacement"
+    (replacement / "include").mkdir(parents=True)
+    (replacement / "lib").mkdir()
+    (replacement / "bin").mkdir()
+    module = fake_find_module / "FindOpenCV.cmake"
+    module.write_text(module.read_text(encoding="utf-8")
+                      .replace(package_lib.as_posix(), (replacement / "lib").as_posix())
+                      .replace(fake_opencv.as_posix(), replacement.as_posix()), encoding="utf-8")
+    subprocess.run(["cmake", "-S", str(source), "-B", str(build)], check=True, capture_output=True)
+    paths = (build / "opencv-paths.txt").read_text(encoding="utf-8").splitlines()
+    assert paths == [replacement.as_posix(), (replacement / "bin").as_posix()]
+
+    subprocess.run(["cmake", "-S", str(source), "-B", str(build),
+                    f"-DOpenCV_HOME={fake_opencv.as_posix()}", f"-DOpenCV_BIN_DIR={runtime_bin.as_posix()}"],
+                   check=True, capture_output=True)
+    paths = (build / "opencv-paths.txt").read_text(encoding="utf-8").splitlines()
+    assert paths == [fake_opencv.as_posix(), runtime_bin.as_posix()]
+
 
 @pytest.mark.parametrize(('component', 'closure', 'needs_cuda', 'needs_opencv'), [
     ('core', 'core', False, False),
     ('util', 'core;util', False, False),
     ('vision', 'core;vision', False, True),
+    ('engine', 'core;util;cvcuda;model;engine', True, True),
     ('features', 'core;util;ops;cvcuda;model;features', True, True),
     ('search', 'core;util;ops;cvcuda;model;features;search', True, True),
+    ('task', 'core;util;ops;cvcuda;model;engine;features;search;task', True, True),
 ])
 def test_package_component_dependencies(tmp_path: Path, component: str, closure: str,
                                         needs_cuda: bool, needs_opencv: bool) -> None:

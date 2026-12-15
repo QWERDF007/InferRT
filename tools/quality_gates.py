@@ -27,6 +27,7 @@ PUBLIC_ROOTS = (
     Path("src/search/include"),
     Path("src/ops/include"),
     Path("src/util/include"),
+    Path("src/task/include"),
 )
 PUBLIC_SUFFIXES = {".h", ".hh", ".hpp", ".hxx"}
 CUDA_SUFFIXES = {".cu", ".cpp", ".cxx", ".cc"}

@@ -39,7 +39,7 @@
       ],
       "cmake": "cmake/ConfigTensorRT.cmake",
       "root": "TRT_ROOT",
-      "default": "D:/Software/TensorRT-11.5.0.63",
+      "default": "D:/Software/dev/TensorRT-10.16.1.11",
       "destinations": [
         "bin"
       ],
@@ -85,7 +85,7 @@
       ],
       "cmake": "cmake/ConfigFaiss.cmake",
       "root": "Faiss_HOME",
-      "default": "D:/Github/faiss/install-cu135",
+      "default": "F:/Github/faiss/install-cuda12.8",
       "destinations": [
         "bin"
       ],
@@ -106,7 +106,7 @@
       ],
       "cmake": "cmake/ConfigFaiss.cmake",
       "root": "MKL_ROOT",
-      "default": "D:/Software/mkl/mkl",
+      "default": "D:/Software/dev/mkl/mkl",
       "destinations": [
         "bin"
       ],
@@ -168,15 +168,15 @@
       "cmake": "cmake/ConfigCUDA.cmake",
       "env": "CUDA_PATH",
       "root": "INFERRT_CUDA_ROOT",
-      "default": "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.5",
+      "default": "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8",
       "destinations": [
         "bin"
       ],
       "windows": [
-        "bin/x64/cudart64_*.dll",
-        "bin/x64/cublas64_*.dll",
-        "bin/x64/cublasLt64_*.dll",
-        "bin/x64/cufft64_*.dll"
+        "bin/**/cudart64_*.dll",
+        "bin/**/cublas64_*.dll",
+        "bin/**/cublasLt64_*.dll",
+        "bin/**/cufft64_*.dll"
       ],
       "linux": [
         "lib64/libcudart.so*",
@@ -196,14 +196,15 @@
       "requires": [
         "INFERRT_ENABLE_CUDA"
       ],
+      "optional": true,
       "cmake": "cmake/ConfigCUDA.cmake",
       "env": "CUDNN_PATH",
       "root": "INFERRT_CUDNN_ROOT",
-      "default": "C:/Program Files/NVIDIA/CUDNN/v9.29/bin/13.5/x64",
       "destinations": [
         "bin"
       ],
       "windows": [
+        "bin/**/cudnn*.dll",
         "cudnn*.dll"
       ]
     },
@@ -217,7 +218,7 @@
       "cmake": "cmake/ConfigPython.cmake",
       "root": "INFERRT_PYTHON_ROOT",
       "windows_root": "Python_ROOT_DIR",
-      "default": "E:/Softwares/Anaconda3/envs/py312",
+      "default": "D:/Software/anaconda3/envs/py312",
       "destinations": [
         "bin"
       ],
@@ -233,7 +234,7 @@
       "cmake": "cmake/ConfigCutlass.cmake",
       "env": "CUTLASS_ROOT",
       "root": "INFERRT_CUTLASS_ROOT",
-      "default": "D:/Github/CUDA&TensorRT/cutlass",
+      "default": "F:/Github/cutlass",
       "destinations": [],
       "windows": [],
       "linux": [],

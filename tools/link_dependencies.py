@@ -133,15 +133,21 @@ def link_external_dependencies(
             warn(f"skip dependency {dep.get('name', '<unnamed>')}, no destinations configured")
             continue
 
+        is_optional = bool(dep.get("optional", False))
         root = resolve_dependency_root(dep, build_dir, platform=platform)
         if root is None:
-            warn(f"skip dependency {dep.get('name', '<unnamed>')}, root {dep.get('root')} was not found")
+            prefix = "skip optional dependency" if is_optional else "skip dependency"
+            warn(f"{prefix} {dep.get('name', '<unnamed>')}, root {dep.get('root')} was not found")
             continue
         if not root.exists():
-            warn(f"skip dependency {dep.get('name', '<unnamed>')}, missing root: {root}")
+            prefix = "skip optional dependency" if is_optional else "skip dependency"
+            warn(f"{prefix} {dep.get('name', '<unnamed>')}, missing root: {root}")
             continue
 
         matched = _matched_files(dep, root, platform, config)
+        if is_optional and not matched:
+            warn(f"skip optional dependency {dep.get('name', '<unnamed>')}, no files matched under {root}")
+            continue
         debug_names, release_names = build_dll_variant_sets(matched)
         for runtime in matched:
             if platform == "windows" and not dll_matches_config(runtime, config, debug_names, release_names):

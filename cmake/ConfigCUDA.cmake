@@ -46,7 +46,7 @@ set(INFERRT_CUDA_TOOLKIT_OPTIONS -Xfatbin=--compress-all --extended-lambda)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
     set(CMAKE_CUDA_ARCHITECTURES "$ENV{CUDAARCHS}")
 
-    if(ARCH_X86_64)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i[3-6]86|x86)$")
         if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "13.0")
             list(APPEND CMAKE_CUDA_ARCHITECTURES
                 70-real # Volta  - gv100/Tesla
@@ -67,7 +67,7 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
                 120-real # RTX Pro 6000, RTX 50**
             )
         endif()
-    elseif(ARCH_AARCH64)
+    elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|ARM64|arm64)$")
         list(APPEND CMAKE_CUDA_ARCHITECTURES
             80-real # Ampere - ga100/Tesla
             86-real # Jetson IGX Orin with optional Ampere RTX A6000

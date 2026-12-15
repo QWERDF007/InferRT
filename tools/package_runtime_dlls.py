@@ -169,16 +169,19 @@ def dependency_files(build_dir: Path, dependency_file: Path, config: str, strict
         if not dependency_enabled(dep, build_dir):
             continue
 
+        is_optional = bool(dep.get("optional", False))
+        effective_strict = strict and not is_optional
+
         root = resolve_dependency_root(dep, build_dir, platform=platform)
         if root is None:
             message = f"dependency {dep.get('name', '<unnamed>')} root {dep.get('root')} was not found"
-            if strict:
+            if effective_strict:
                 raise RuntimeError(message)
             warn(f"skip {message}")
             continue
         if not root.exists():
             message = f"dependency {dep.get('name', '<unnamed>')} root is missing: {root}"
-            if strict:
+            if effective_strict:
                 raise RuntimeError(message)
             warn(f"skip {message}")
             continue
@@ -188,12 +191,16 @@ def dependency_files(build_dir: Path, dependency_file: Path, config: str, strict
             matches = expand_dependency_pattern(root, pattern)
             if not matches and "*" not in pattern and "?" not in pattern:
                 message = f"dependency file was not found: {root / pattern}"
-                if strict:
+                if effective_strict:
                     raise RuntimeError(message)
                 warn(message)
-            elif not matches and strict:
+            elif not matches and effective_strict:
                 raise RuntimeError(f"dependency pattern matched no files: {root / pattern}")
             matched.extend(matches)
+
+        if is_optional and not matched:
+            warn(f"skip optional dependency {dep.get('name', '<unnamed>')}, no files matched under {root}")
+            continue
 
         debug_names, release_names = build_dll_variant_sets(matched)
         for runtime in matched:

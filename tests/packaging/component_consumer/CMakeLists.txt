@@ -27,7 +27,7 @@ else()
     find_package(InferRT CONFIG REQUIRED COMPONENTS "${_consumer_component}")
 endif()
 
-if(INFERRT_BUILD_TENSORRT AND _consumer_component MATCHES "^(engine|features|search)$" AND NOT TARGET InferRT::cvcuda)
+if(INFERRT_BUILD_TENSORRT AND _consumer_component MATCHES "^(engine|features|search|task)$" AND NOT TARGET InferRT::cvcuda)
     message(FATAL_ERROR "${_consumer_component} must bring in the cvcuda component")
 endif()
 
@@ -35,21 +35,26 @@ if(_consumer_component STREQUAL "model" AND TARGET InferRT::vision)
     message(FATAL_ERROR "A model-only consumer should not import the private vision target")
 endif()
 
-if(NOT INFERRT_BUILD_TENSORRT AND _consumer_component MATCHES "^(model|features|search)$")
+if(NOT INFERRT_BUILD_TENSORRT AND _consumer_component MATCHES "^(model|engine|features|search|task)$")
     if(TARGET InferRT::cvcuda)
         message(FATAL_ERROR "External graph consumers should not import cvcuda")
     endif()
     if(_consumer_component STREQUAL model)
         add_executable(inferrt_component_consumer graph.cpp)
+    elseif(_consumer_component MATCHES "^(engine|task)$")
+        add_executable(inferrt_component_consumer main.cpp)
     else()
         add_executable(inferrt_component_consumer cpu_search.cpp)
     endif()
     target_compile_definitions(inferrt_component_consumer PRIVATE
         INFERRT_ENABLE_CUDA=$<BOOL:${INFERRT_ENABLE_CUDA}>
         INFERRT_BUILD_ONNX=$<BOOL:${INFERRT_BUILD_ONNX}>
-        INFERRT_BUILD_OPENVINO=$<BOOL:${INFERRT_BUILD_OPENVINO}>)
+        INFERRT_BUILD_OPENVINO=$<BOOL:${INFERRT_BUILD_OPENVINO}>
+        INFERRT_BUILD_SEARCH=$<BOOL:${INFERRT_BUILD_SEARCH}>)
 else()
     add_executable(inferrt_component_consumer main.cpp)
+    target_compile_definitions(inferrt_component_consumer PRIVATE
+        INFERRT_BUILD_SEARCH=$<BOOL:${INFERRT_BUILD_SEARCH}>)
 endif()
 target_link_libraries(inferrt_component_consumer PRIVATE InferRT::${_consumer_component})
 string(MAKE_C_IDENTIFIER "${_consumer_component}" _component_id)

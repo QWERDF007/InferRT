@@ -46,6 +46,8 @@ build/
 .kiro/
 other/
 inferrt-*
+!/tools/inferrt-benchmark
+!/tools/inferrt-benchmark.cmd
 
 # model
 *.wts
@@ -58,7 +60,6 @@ inferrt-*
 __pycache__/
 .pytest_cache/
 .claude/
-.vscode/
 docs/html/
 
 results/

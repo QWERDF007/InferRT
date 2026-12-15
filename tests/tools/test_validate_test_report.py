@@ -143,3 +143,15 @@ def test_main_writes_machine_readable_summary(tmp_path: Path) -> None:
 
     assert main(["--report", str(report), "--json", str(summary_path)]) == 0
     assert '"executed": 1' in summary_path.read_text(encoding="utf-8")
+
+def test_required_case_cannot_be_masked_by_another_suite(tmp_path):
+    report = _write_report(tmp_path, """
+        <testsuites>
+          <testsuite name="GPU"><testcase classname="GPU" name="load"><skipped message="offline"/></testcase></testsuite>
+          <testsuite name="CPU"><testcase classname="CPU" name="load"/></testsuite>
+        </testsuites>""")
+    with pytest.raises(ReportGateError, match="ambiguous"):
+        validate_report(report, required_cases=["load"], allow_skip_regex=["offline"])
+    with pytest.raises(ReportGateError, match="not executed"):
+        validate_report(report, required_cases=["GPU.load"], allow_skip_regex=["offline"])
+    assert validate_report(report, required_cases=["CPU.load"], allow_skip_regex=["offline"]).passed == 1

@@ -31,12 +31,19 @@ endfunction()
 function(add_inferrt_test TEST_NAME)
     set(options "")
     set(oneValueArgs "")
-    set(multiValueArgs PRIVATE_LIBS PUBLIC_LIBS)
+    set(multiValueArgs PRIVATE_LIBS PUBLIC_LIBS SOURCES EXCLUDE_SOURCES)
     cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
 
     set(TARGET_NAME "${PROJECT_NAME_LOWER}_test_${TEST_NAME}")
 
-    file(GLOB SRCS CONFIGURE_DEPENDS *.cpp)
+    if(ARG_SOURCES)
+        set(SRCS ${ARG_SOURCES})
+    else()
+        file(GLOB SRCS CONFIGURE_DEPENDS *.cpp)
+    endif()
+    foreach(_exclude IN LISTS ARG_EXCLUDE_SOURCES)
+        list(REMOVE_ITEM SRCS "${CMAKE_CURRENT_SOURCE_DIR}/${_exclude}")
+    endforeach()
     file(GLOB HEADERS CONFIGURE_DEPENDS *.h *.hpp)
 
     add_executable(${TARGET_NAME}

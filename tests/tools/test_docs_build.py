@@ -23,11 +23,27 @@ class DocumentationToolingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             staged_dir = Path(folder) / "staged"
             staged = docs.stage_manual(ROOT, ROOT / "docs/manual", staged_dir)
-            self.assertEqual(len(staged["components"]), 10)
+            self.assertEqual(len(staged["components"]), 11)
+            self.assertIn("task", {c["id"] for c in staged["components"]})
+            closures = docs.parse_component_closure(ROOT)
+            self.assertEqual(
+                closures["task"]["closure"],
+                ["core", "util", "ops", "cvcuda", "model", "engine", "features", "search", "task"],
+            )
             self.assertGreaterEqual(staged["model_count"], 156)
-            self.assertEqual(staged["preset_count"], 4)
-            self.assertEqual(staged["sample_count"], 18)
-            self.assertIn("inferrt_sample_graph", (staged_dir / "samples/index.md").read_text(encoding="utf-8"))
+            samples = (staged_dir / "samples/index.md").read_text(encoding="utf-8")
+            targets = re.findall(r"^\|\s*`(inferrt_sample_\w+)`", samples, re.MULTILINE)
+            registered = [s["target"] for s in docs.parse_samples(ROOT)]
+            self.assertEqual(staged["sample_count"], len(targets))
+            self.assertCountEqual(targets, set(registered))
+            self.assertIn("inferrt_sample_graph", targets)
+            self.assertIn("inferrt_sample_detection_stream", targets)
+            presets = {p["name"]: p["cacheVariables"] for p in docs.parse_presets(ROOT)}
+            self.assertEqual(staged["preset_count"], len(presets))
+            self.assertTrue({"core-only", "cpu-vision", "cpu-ort", "cpu-openvino", "cpu-search",
+                             "cuda", "full"} <= presets.keys())
+            self.assertEqual(presets["cpu-search"]["INFERRT_ENABLE_OPENCV"], "ON")
+            self.assertEqual(presets["cpu-search"]["INFERRT_ENABLE_CUDA"], "OFF")
             for md in staged_dir.rglob("*.md"):
                 text = md.read_text(encoding="utf-8")
                 self.assertNotIn("<!-- AUTO_", text, f"unexpanded marker in {md}")

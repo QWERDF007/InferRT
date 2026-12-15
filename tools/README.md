@@ -90,7 +90,7 @@ CTest 运行前也要显式把同一套第三方运行库部署到构建输出�
 
 默认规则：
 
-- 未显式指定 `CMAKE_INSTALL_PREFIX` 时，CMake 使用 `InferRT-${PROJECT_VERSION}` 作为默认安装目录
+- 未显式指定 `CMAKE_INSTALL_PREFIX` 时，CMake 使用 `${CMAKE_BINARY_DIR}/InferRT-${PROJECT_VERSION}` 作为默认安装目录
 - 已显式指定的安装前缀在后续重新配置时保持不变
 - 运行库脚本读取已配置构建树中的 `CMAKE_INSTALL_PREFIX`；没有该缓存或变量时必须传入 `--install-dir`
 - 实际复制目标是安装目录下的 `bin`
@@ -151,6 +151,18 @@ CI 对可选后端和可选资源只通过明确的 `--allow-skip-regex` 规则�
 & 'D:\Software\anaconda3\envs\py312\python.exe' --version
 ```
 
+### 模板匹配评估
+
+将构建或安装目录中的 Python 包加入 `PYTHONPATH`，从仓库根目录执行
+
+```powershell
+python tools/benchmark_match.py --methods shape,ncc,opencv --dataset assets/数据/标注数据 --output build/match
+```
+
+每条查询独立运行保留自身和排除自身两次搜索。原始排名的耗时记录在 `raw_timings`，有效排名的耗时记录在 `timings`。报告用 `raw_wall_*` 和 `wall_*` 分别汇总两次搜索的耗时。有效排名使用和召回率相同的一对一匹配，按命中对统计平均 IoU 与中心距离的 P50、P95（像素）。未命中的目标只影响召回率，不给定位误差补零。命中数为零时定位统计为空。比较时保持数据、候选上限、后端与计时范围一致。
+
+运行 DINO Region 时使用 `--methods dino-region --weights <权重路径> --dino-cli <inferrt_sample_dino_region_search程序路径> --profile samples/features/dino_region_search/profiles/dinov3_vits16.json`。建库、两次检索共用临时目录内的权重与配置副本。图像内容须与解析标注时的 SHA256 一致。
+
 ## 6. 离线说明文档构建与校验
 
 离线 SDK HTML 手册（Sphinx + MyST + Furo + jieba）的生成、校验与发布契约由 [config/doc_contract.json](../config/doc_contract.json)、[tools/build_docs.py](build_docs.py)、[tools/docs_runtime.py](docs_runtime.py) 与 [tools/docs_integrity.py](docs_integrity.py) 共同维护。
@@ -171,3 +183,30 @@ CI 对可选后端和可选资源只通过明确的 `--allow-skip-regex` 规则�
 # 对已发布的离线手册执行离线完整性与安装目录契约校验
 & 'D:\Software\anaconda3\python.exe' -B tools/build_docs.py --check-only F:/tmp/InferRT/doc --install-dir F:/tmp/InferRT
 ```
+
+## 7. 统一八组性能基准 (`inferrt-benchmark`)
+
+带 Python 绑定的构建与 SDK 将统一基准入口安装在 `bin/`（源码入口位于 [`tools/inferrt-benchmark`](inferrt-benchmark)，实现分布于 [`benchmark_match.py`](benchmark_match.py)、[`benchmark_retrieval.py`](benchmark_retrieval.py) 与 [`benchmark_suites.py`](benchmark_suites.py)）。激活构建配置选定的 Python 环境（`D:\Software\anaconda3\envs\py312\python.exe`）后按组运行，各组输出独立 `.json`、`.csv` 与 `.md` 报告，不给出推荐结论或加权总分：
+
+```powershell
+& 'D:\Software\anaconda3\envs\py312\python.exe' tools/inferrt-benchmark <group> --build-dir build/full --output <OUTPUT_DIR>
+```
+
+支持的 8 个 `<group>`：
+
+- `match`：标注图库目标定位（`shape`、`ncc`、`opencv`、`region-matcher`、`dino-region`）
+- `retrieval`：已知候选框特征检索（`roi`、`patch-stretch`、`patch-letterbox`、`patch-crop`）
+- `index`：精确向量近邻一致性与延迟（`exact-numpy`、`gallery-cpu`、`gallery-gpu`）
+- `features`：DINOv2 / DINOv3 等骨干特征提取延迟与尺寸检查
+- `metrology`：量具与几何拟合（`circle-gauge`、`line-gauge`、`width-gauge`、`fit-line`、`fit-circle`）
+- `image`：CPU / OpenCV / CVCUDA 图像算子及 `cuda-ops-cpp` 稳态分配计数
+- `runtime`：同模型 `direct` / `batch` / `stream` 执行延迟与数值一致性对照
+- `ops`：聚类、样条/贝塞尔拟合、`nms-cpu` / `nms-cuda` / `nms-cuda-stateful`、`roi-align-cpu` / `roi-align-cuda`
+
+### 7.1 已知候选框检索示例 (`retrieval`)
+
+```powershell
+& 'D:\Software\anaconda3\envs\py312\python.exe' tools/inferrt-benchmark retrieval --dataset assets/数据/标注数据 --weights D:/models/dinov3_vits16.wts --methods roi,patch-stretch,patch-letterbox,patch-crop --top-k 20 --output build/retrieval
+```
+
+`roi` 使用 `RoiEncoder` 和 NumPy 精确内积，`patch` 系列使用 `PatchGallery`。`retrieval.json` 保留查询排名，CSV 和 Markdown 提供汇总。以同标签、不同查询 ID 的有向对为正例。`raw` 取前 K 项，`effective` 先按 ID 去掉自己再补足 K 项，同图其他框可命中；该实验不测全图定位或跨图泛化。实现与检查见 [`benchmark_retrieval.py`](benchmark_retrieval.py) 与 [`tests/tools/test_match_benchmark.py`](../tests/tools/test_match_benchmark.py)，其余 6 组回归检查见 [`tests/tools/test_benchmark_suites.py`](../tests/tools/test_benchmark_suites.py)。

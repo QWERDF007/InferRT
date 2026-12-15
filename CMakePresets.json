@@ -85,6 +85,37 @@
         "INFERRT_ENABLE_OPENCV": "ON",
         "INFERRT_BUILD_SEARCH": "ON"
       }
+    },
+    {
+      "name": "cpu-ort",
+      "displayName": "ONNX Runtime CPU",
+      "inherits": "cpu-vision",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "INFERRT_BUILD_PYTHON": "ON",
+        "INFERRT_BUILD_ONNX": "ON"
+      }
+    },
+    {
+      "name": "cpu-openvino",
+      "displayName": "OpenVINO CPU",
+      "inherits": "cpu-vision",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "INFERRT_BUILD_PYTHON": "ON",
+        "INFERRT_BUILD_OPENVINO": "ON"
+      }
+    },
+    {
+      "name": "cpu-search",
+      "displayName": "ONNX Runtime CPU + Faiss CPU",
+      "inherits": "cpu-vision",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "INFERRT_BUILD_PYTHON": "ON",
+        "INFERRT_BUILD_ONNX": "ON",
+        "INFERRT_BUILD_SEARCH": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -106,6 +137,21 @@
     {
       "name": "full-release",
       "configurePreset": "full",
+      "configuration": "Release"
+    },
+    {
+      "name": "cpu-ort-release",
+      "configurePreset": "cpu-ort",
+      "configuration": "Release"
+    },
+    {
+      "name": "cpu-openvino-release",
+      "configurePreset": "cpu-openvino",
+      "configuration": "Release"
+    },
+    {
+      "name": "cpu-search-release",
+      "configurePreset": "cpu-search",
       "configuration": "Release"
     }
   ]

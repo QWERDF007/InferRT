@@ -26,6 +26,12 @@
 #    include <inferrt/features/SAMImagePredictor.hpp>
 #elif defined(INFERRT_COMPONENT_search)
 #    include <inferrt/search/ImageSearch.hpp>
+#elif defined(INFERRT_COMPONENT_task)
+#    include <inferrt/task/FeatureStream.hpp>
+#    if defined(INFERRT_BUILD_SEARCH) && INFERRT_BUILD_SEARCH
+#        include <inferrt/task/Task.hpp>
+#        include <inferrt/task/TaskStream.hpp>
+#    endif
 #elif defined(INFERRT_COMPONENT_vision)
 #    include <inferrt/vision.hpp>
 #else
@@ -72,7 +78,7 @@ int main(int argc, char **argv)
     const irt::DetectionTensor outputs[]{{"labels", {1, 1, 1}, logits}, {"dets", {1, 1, 4}, boxes}};
     const cv::Size images[]{{80, 40}};
     const auto hits = irt::decodeDetections(outputs, images);
-    if (hits.size() != 1 || hits[0].size() != 1 || hits[0][0].x1 != 20.f)
+    if (hits.size() != 1 || hits[0].size() != 1 || hits[0][0].box.x != 20.f)
         return 1;
     const irt::DetectionTensor tensors[]{outputs[0], outputs[1], {"masks", {1, 1, 1, 1}, logits}};
     const auto instances = irt::decodeInstances(tensors, images);
@@ -147,6 +153,21 @@ int main(int argc, char **argv)
 #elif defined(INFERRT_COMPONENT_search)
     irt::search::ImageSearch search;
     return search.isReady() ? 1 : 0;
+#elif defined(INFERRT_COMPONENT_task)
+    const auto output_mode = irt::FeatureOutput::Vector;
+    (void)output_mode;
+#    if defined(INFERRT_BUILD_SEARCH) && INFERRT_BUILD_SEARCH
+    irt::Task empty_task;
+    try
+    {
+        (void)empty_task.detector();
+        return 1;
+    }
+    catch (const irt::Exception &)
+    {
+    }
+#    endif
+    return 0;
 #elif defined(INFERRT_COMPONENT_vision)
     namespace v = irt::vision;
     cv::Mat tile(32, 32, CV_8U, cv::Scalar(25));

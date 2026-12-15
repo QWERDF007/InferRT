@@ -367,6 +367,18 @@ def resolve_dependency_root(
         return resolve_project_path(root_spec, repo_root)
 
     cache_file = build_dir / "CMakeCache.txt"
+    # ConfigCUDA uses FindCUDAToolkit directly, outside ConfigDependencyDefaults.
+    if root_spec == "INFERRT_CUDA_ROOT":
+        # A Visual Studio CUDA toolset may override CUDA_PATH even when
+        # FindCUDAToolkit leaves the original search hint in the cache.
+        linked = read_cmake_cache_value(cache_file, "CUDA_cudart_LIBRARY")
+        if platform == "windows" and linked:
+            library = resolve_project_path(linked, repo_root)
+            if library.as_posix().lower().endswith("/lib/x64/cudart.lib"):
+                return library.parents[2]
+        toolkit = read_cmake_cache_value(cache_file, "CUDAToolkit_ROOT")
+        if toolkit:
+            return resolve_project_path(toolkit, repo_root)
     cache_value = read_cmake_cache_value(cache_file, root_spec)
     if cache_value and (platform_root or cache_value == read_cmake_cache_value(
         cache_file, f"INFERRT_DEPENDENCY_{root_spec.upper()}_LAST_VALUE"
@@ -410,7 +422,7 @@ def expand_dependency_pattern(root: Path, pattern: str) -> list[Path]:
     """
 
     expanded_pattern = os.path.expandvars(os.path.expanduser(pattern))
-    matches = [Path(match).resolve(strict=False) for match in glob.glob(str(root / expanded_pattern))]
+    matches = [Path(match).resolve(strict=False) for match in glob.glob(str(root / expanded_pattern), recursive=True)]
     matches = [path for path in matches if path.is_file()]
     if matches:
         return sorted(matches, key=lambda path: str(path).lower())

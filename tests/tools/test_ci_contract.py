@@ -24,6 +24,8 @@ def test_full_release_workflow_is_an_executable_release_gate() -> None:
     commands = _commands(job)
 
     assert {"self-hosted", "windows", "x64", "gpu"} <= labels
+    assert "GTEST_OUTPUT" in commands and "native/$suite.xml" in commands
+    assert "ExecutionContractTest.ScalarOutputCanReuseLargerBatchSlot" in commands
     assert "cmake --preset full" in commands
     assert "Python_EXECUTABLE" in commands
     assert "cmake --build --preset full-release" in commands
@@ -101,7 +103,11 @@ def test_ci_python_gate_validates_required_skips_and_real_model_cases() -> None:
 
     assert "pytest.xml" in commands
     assert "--allow-skip-regex" in commands
-    assert "backend (was|is) disabled" in commands
+    assert "backend (was|is) disabled" not in commands
+    for backend in ("ONNX", "OPENVINO"):
+        assert f"-DINFERRT_BUILD_{backend}=ON" in commands
+    for runtime in ("ONNXRUNTIME", "OPENVINO"):
+        assert f'test_onnx_graph_backends_build_and_infer_cpu[{runtime}]' in commands
     assert "--require-case \"test_model_root_checkpoints_export_and_match_pytorch\"" in commands
     assert "--require-case \"test_sam_v1_pybind_matches_official_pytorch_forward\"" in commands
 

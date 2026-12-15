@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Run one explicitly selected InferRT benchmark group."""
+import argparse
+import sys
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument(
+    "group",
+    choices=("match", "retrieval", "index", "features", "metrology", "image", "runtime", "ops"),
+)
+args = parser.parse_args(sys.argv[1:2])
+del sys.argv[1]
+if args.group == "match":
+    from benchmark_match import main
+
+    raise SystemExit(main())
+if args.group == "retrieval":
+    from benchmark_retrieval import main
+
+    raise SystemExit(main())
+from benchmark_suites import run_group
+
+raise SystemExit(run_group(args.group, sys.argv[1:]))

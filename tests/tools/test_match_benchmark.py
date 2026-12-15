@@ -1,3 +1,4 @@
+import csv
 import json
 import subprocess
 import sys
@@ -5,6 +6,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 
 def test_region_counts_attribute_each_lost_match_once(monkeypatch):
@@ -17,6 +19,106 @@ def test_region_counts_attribute_each_lost_match_once(monkeypatch):
     assert region_counts(candidates, targets, k=1, min_score=.5) == {
         'no_candidate': 1, 'suppressed': 1, 'below_score': 1, 'beyond_k': 1, 'returned': 1
     }
+
+
+def test_independent_rankings_do_not_backfill_raw_top_k(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'tools'))
+    from evaluate_region_search import evaluate
+
+    source = dict(source_path='a.png', bbox=[0, 0, 10, 10])
+    target = dict(source_path='a.png', bbox=[20, 0, 30, 10])
+    annotations = dict(queries=[dict(request_id='a', targets=[target], exclude_roi=source)])
+    response = dict(request_id='a', status='completed', results=[source], effective_results=[target])
+    row = evaluate(annotations, [response], k=1)['queries'][0]
+    assert row['recall_at_k'] == 0
+    assert row['effective_recall_at_k'] == 1
+    wrong = dict(source_path='a.png', bbox=[40, 0, 50, 10])
+    response.update(effective_results=[wrong, target])
+    metrics = evaluate(annotations, [response], k=2)['overall']
+    assert metrics['effective_hit_at_1'] == 0
+    assert metrics['effective_hit_at_k'] == 1
+    response.update(results=[source, target], effective_results=[])
+    assert evaluate(annotations, [response], k=1)['queries'][0]['effective_recall_at_k'] == 0
+
+
+def test_partial_labels_keep_unjudged_hits_and_empty_queries_out_of_negatives(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'tools'))
+    from evaluate_region_search import evaluate
+
+    known, adjacent = [dict(image_id=1, bbox=[x, 0, x + 10, 10]) for x in (0, 10)]
+    queries = [dict(request_id='part', targets=[known], tags=['a']), dict(request_id='blank', targets=[])]
+    rows = [dict(request_id='part', status='completed', effective_results=[adjacent, known, known, adjacent]),
+            dict(request_id='blank', status='completed', results=[adjacent], decision='matches')]
+    report = evaluate(dict(queries=queries), rows, k=3)
+    assert report['overall']['negative_queries'] == report['overall']['decidable_negative_queries'] == 0
+    assert report['overall']['unjudged_queries'] == 1
+    assert report['queries'][0]['effective_unjudged_ranks'] == [1]
+    assert report['by_tag']['a']['effective_unjudged_top1_count'] == 1
+    assert report['overall']['effective_hit_at_1'] == 0
+    assert report['overall']['negative_false_match_rate'] is None
+    full = evaluate(dict(queries=queries, exhaustive_labels=True), rows, k=3)
+    assert full['queries'][0]['effective_unjudged_ranks'] == []
+    assert full['overall']['negative_queries'] == full['overall']['decidable_negative_queries'] == 1
+    assert full['overall']['negative_false_match_rate'] == 1
+    assert full['overall']['unjudged_queries'] == 0
+    with pytest.raises(ValueError, match='exhaustive_labels'):
+        evaluate(dict(queries=queries, exhaustive_labels='false'), rows)
+
+
+def test_deeper_results_keep_top_k_fixed_and_count_distinct_additional_targets(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'tools'))
+    from evaluate_region_search import evaluate
+
+    own, a, b = [dict(image_id=1, bbox=[x, 0, x + 10, 10]) for x in (0, 20, 40)]
+    queries = [dict(request_id='q', targets=[a, b], exclude_roi=own, tags=['part'])]
+    row = dict(request_id='q', status='completed', results=[own, a, b], effective_results=[a, a, b])
+    report = evaluate(dict(queries=queries), [row], k=1)
+    assert report['queries'][0]['effective_beyond_k'] == 1
+    assert report['overall']['effective_recall_at_k'] == .5
+    assert report['overall']['recall_at_k'] == 0
+    assert report['by_tag']['part']['effective_beyond_k'] == 1
+    row['effective_results'] = []
+    assert evaluate(dict(queries=queries), [row], k=1)['overall']['effective_beyond_k'] == 0
+
+
+def test_effective_localization_uses_unique_pairs_and_separate_clocks(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'tools'))
+    from evaluate_region_search import evaluate
+
+    target = dict(image_id=7, bbox=[0, 0, 20, 20])
+    prediction = dict(image_id=7, bbox=[3, 4, 23, 24])
+    queries = [dict(request_id='one', targets=[target, target], tags=['part']),
+               dict(request_id='missing', targets=[target], tags=['absent'])]
+    response = dict(request_id='one', status='completed', results=[], effective_results=[prediction],
+                    raw_timings=dict(wall_ms=12), timings=dict(wall_ms=8))
+    report = evaluate(dict(queries=queries), [response])
+    overall = report['overall']
+    assert overall['effective_matched_pairs'] == 1
+    assert overall['effective_center_error_p50_px'] == 5
+    assert overall['effective_mean_iou'] == 272 / 528
+    assert overall['raw_wall_p50_ms'] == 12 and overall['wall_p50_ms'] == 8
+    assert report['by_tag']['absent']['effective_mean_iou'] is None
+    assert report['by_tag']['absent']['effective_center_error_p50_px'] is None
+    assert report['by_tag']['absent']['raw_wall_p50_ms'] is None
+
+
+def test_dino_rejects_changed_gallery_before_launch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / 'tools'))
+    from benchmark_match import dataset, dino
+
+    (tmp_path / 'images').mkdir()
+    (tmp_path / 'annotations').mkdir()
+    image = tmp_path / 'images/part.png'
+    cv2.imwrite(str(image), np.zeros((32, 32), np.uint8))
+    shape = dict(label='a', shape_type='rectangle', points=[[0, 0], [12, 12]])
+    (tmp_path / 'annotations/part.json').write_text(json.dumps(dict(imagePath=image.name, shapes=[shape])))
+    cases = list(dataset(tmp_path))
+    cv2.imwrite(str(image), np.ones((32, 32), np.uint8))
+    args = SimpleNamespace(dataset=tmp_path, weights=tmp_path / 'missing.wts')
+    with pytest.raises(ValueError, match='part.png.*changed'):
+        dino(cases, args)
 
 
 def test_repeat_targets_and_unlabeled_images(tmp_path):
@@ -41,5 +143,25 @@ def test_repeat_targets_and_unlabeled_images(tmp_path):
     assert result['overall']['positive_pairs'] == 2
     assert result['overall']['effective_recall_at_k'] == 1
     assert result['overall']['micro_precision_at_returned_k'] is None
-    assert (tmp_path / 'match.csv').is_file()
+    with (tmp_path / 'match.csv').open(encoding='utf-8-sig') as stream:
+        overall, label = csv.DictReader(stream)
+    assert float(overall['macro_recall']) == 1
+    assert label['macro_recall'] == ''
+    assert overall['effective_unjudged_top1_count'] == '0'
+    assert overall['unjudged_queries'] == '0'
+    assert float(label['effective_hit_at_1']) == 1
     assert (tmp_path / 'match.md').is_file()
+
+
+def test_retrieval_ids_do_not_credit_self_or_duplicate_matches(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
+    from benchmark_retrieval import score
+    ids = ["a", "b", "c", "d"]
+    labels = ["x", "x", "y", "x"]
+    row = score(ids, labels, 0, [0, 2, 1, 3], 2)
+    assert row["raw_hits"] == 0 and row["effective_hits"] == 1
+    assert row["first_rank"] == 2 and row["pairs"] == 2
+    assert row["raw_first_rank"] is None
+    assert row["effective_ranking"] == ["c", "b"]
+    with pytest.raises(ValueError):
+        score(ids, labels, 0, [0, 1, 1], 2)

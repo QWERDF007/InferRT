@@ -138,13 +138,22 @@ def validate_report(
             root = ET.parse(summary.report).getroot()
         except (ET.ParseError, OSError) as error:
             raise ReportGateError(f"Cannot parse JUnit report {summary.report}: {error}") from error
-        available_cases = {testcase.attrib.get("name", ""): testcase for testcase in root.iter("testcase")}
-        missing_cases = [name for name in required_case_names if name not in available_cases]
-        skipped_required_cases = [
-            name
-            for name in required_case_names
-            if name in available_cases and (_is_skipped(available_cases[name]) or _is_disabled(available_cases[name]))
-        ]
+        available_cases = {}
+        for case in root.iter("testcase"):
+            name = case.get("name", "")
+            qualified = f"{case.get('classname')}.{name}" if case.get("classname") else name
+            for key in {name, qualified}:
+                available_cases.setdefault(key, []).append(case)
+        missing_cases = []
+        skipped_required_cases = []
+        for name in required_case_names:
+            matches = available_cases.get(name, [])
+            if not matches:
+                missing_cases.append(name)
+            elif len(matches) > 1:
+                raise ReportGateError(f"ambiguous required testcase: {name}")
+            elif _is_skipped(matches[0]) or _is_disabled(matches[0]):
+                skipped_required_cases.append(name)
     else:
         missing_cases = []
         skipped_required_cases = []

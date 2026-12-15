@@ -66,12 +66,19 @@ def project_version(root: Path = ROOT) -> str:
 def parse_component_closure(root: Path = ROOT) -> dict[str, dict]:
     template = (root / "cmake/InferRTConfig.cmake.in").read_text(encoding="utf-8")
     closures: dict[str, list[str]] = {}
-    for comp, body in re.findall(
-        r"(?:else)?if\(_inferrt_requested_component STREQUAL ([a-z_]+)\)\s*"
-        r"list\(APPEND _inferrt_load_components ([^)]+)\)",
-        template,
-    ):
-        closures[comp] = body.split()
+    branch_pattern = re.compile(
+        r"(?:else)?if\(_inferrt_requested_component STREQUAL ([a-z_]+)\)\s*(.*?)"
+        r"(?=(?:\n    elseif\(_inferrt_requested_component STREQUAL )|\n    endif\(\))",
+        re.S,
+    )
+    append_pattern = re.compile(r"list\(APPEND _inferrt_load_components ([^)]+)\)")
+    for comp, body in branch_pattern.findall(template):
+        deps: list[str] = []
+        for chunk in append_pattern.findall(body):
+            for item in chunk.split():
+                if item not in deps:
+                    deps.append(item)
+        closures[comp] = deps
 
     cuda_block = re.search(r"if\(([^)]+)\)\s*set\(_inferrt_need_cuda ON\)", template, re.S)
     opencv_block = re.search(r"if\(([^)]+)\)\s*set\(_inferrt_need_opencv ON\)", template, re.S)
@@ -91,6 +98,8 @@ def parse_component_closure(root: Path = ROOT) -> dict[str, dict]:
             ext.append("TensorRT / cuBLAS (私有链接)")
         elif comp == "search":
             ext.append("Faiss / MKL (私有链接)")
+        elif comp == "task":
+            ext.append("TensorRT / Faiss (可选，按启用组件)")
         result[comp] = {"closure": deps, "external_deps": ext}
 
     result["python"] = {
@@ -148,7 +157,22 @@ def collect_component_sources(root: Path, component_id: str) -> list[dict]:
 
 def parse_presets(root: Path = ROOT) -> list[dict]:
     data = json.loads((root / "CMakePresets.json").read_text(encoding="utf-8"))
-    return list(data.get("configurePresets", []))
+    presets = {p["name"]: p for p in data["configurePresets"]}
+
+    def variables(preset, seen):
+        name = preset["name"]
+        if name in seen:
+            raise ValueError(f"Cyclic preset inheritance at {name}")
+        parents = preset.get("inherits", [])
+        if isinstance(parents, str):
+            parents = [parents]
+        result = {}
+        for parent in reversed(parents):
+            result.update(variables(presets[parent], seen | {name}))
+        result.update(preset.get("cacheVariables", {}))
+        return result
+
+    return [dict(p, cacheVariables=variables(p, set())) for p in presets.values()]
 
 
 def parse_dependencies(root: Path = ROOT) -> list[dict]:
