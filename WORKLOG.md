@@ -54,6 +54,99 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-15 — WP6 闭环与 `1.0.0` 总检：95 项逐号核销台账、全预设复测与 `0.4.0` 保持裁决
+
+1. **目标**　完成 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) **WP6（`GAP-07`）**：在 [docs/architecture-review.md](docs/architecture-review.md#ch7) 补齐 `P0-1..P2-26` 共 95 项逐号闭环核销台账与 §7.1 `1.0.0` 放行总检清单，完成 6 预设全矩阵与 8 组洁净 `inferrt-benchmark` 实测，同步更新方案与唯一账本，并给出客观的 `1.0.0` 放行/暂缓裁决（保持 `CMakeLists.txt` 为 `0.4.0`）。
+2. **当前状态**
+   - **已完成**：
+     - **95 项逐号台账与总检**（[docs/architecture-review.md](docs/architecture-review.md#ch7) §7 / §7.1、[docs/neon-分析和方案.md](docs/neon-分析和方案.md)）：完成 `P0-1..P0-28`、`P1-1..P1-41`、`P2-1..P2-26` 共 95 行不合并逐号核销，总计 **92 项 `代码修复`**（含 `P0-25` 反证关闭+实测修复、`P2-21` CMake 死开关清理）、**3 项 `延后M5(0.4.0兼容期)`**（`P2-4`、`P2-5`、`P2-25`）；其中 **M0–M4 全部 91 项 `Passed`、`Open = 0`**，放行门禁 1–4 在 Windows 单卡下全部通过。
+     - **全矩阵复验中发现并修复 2 处条件测试漂移**：
+       1. [tests/python/test_classifier.py](tests/python/test_classifier.py) L203-L206：`test_external_graph_execution_summary` 在非 TensorRT 分支硬编码预期 `"onnxruntime:cpu"`，导致纯 OpenVINO 构建 `cpu-openvino` 下失败；改为按 `tensorrt_enabled` / `onnxruntime_enabled` 选择 `"onnxruntime:cpu"` 或 `"openvino:cpu"`。
+       2. [tests/features/TestDinoRegionSearch.cpp](tests/features/TestDinoRegionSearch.cpp) L772-L794：`DinoRegionSession.OwnedQuerySurvivesEncoderAndPinsGalleryBeforeCallbacks`（需 `INFERRT_DINO_SESSION_WEIGHTS` 启用）仍保留 `c2209f2` 之前的旧断言（预期取消抛 `irt::Exception` 与超时返回 `Incomplete`），与现行 `DinoEngine.cpp` / `DinoRegionSearch.hpp` 返回 `Cancelled` / `TimedOut` + `Incomplete` 决策不符；已更新断言并重编 `build/full --target inferrt_test_features` 复测通过。
+   - **未完成（阻塞升级 `1.0.0`）**：
+     - **门禁 5（Linux CI 与多 GPU）**：本机为单卡 RTX 4060 Windows 环境，双 GPU 用例 `InferenceEngineGpuTest.UsesMultipleDevicesWhenAvailable` 因环境不满足跳过，`.github/workflows/ci.yml` 的 `core-only-linux`、`cuda-linux` 与 `tests/packaging/check_disk_full.sh` / `check_ext4_recovery.sh` 本轮未在 Linux 执行。
+     - **门禁 6（真实下游迁移与回滚演练）**：仓库外无最新同步的 `VisionTools`、`VisionRT`、`DeepLearningTool` 工作区，未完成下游脱离旧底层类（`ShapeModel`/`NccModel`/`MetrologyModel`/`RoiSearch`/`ImageSearch`/旧 `cvcuda::IOperator`）后的全应用验收与 `0.4.0` 回滚演练。
+3. **验证证据**（2026-12-15，Windows x64 + RTX 4060 + MSVC Release + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - `ctest --test-dir build/core-only -C Release` → `4/4 Passed`。
+   - `ctest --test-dir build/cpu-vision -C Release` → `5/5 Passed`。
+   - `ctest --test-dir build/cpu-ort -C Release` → `9/9 Passed`。
+   - `ctest --test-dir build/cpu-openvino -C Release` → `inferrt_package_relocation` Passed (78.51s)；修复 `test_classifier.py` 后 `inferrt_python_cpu_classifier` `1/1 Passed (1.20s)`、`ctest -E "relocation"` `10/10 Passed`（合计 11/11）；`pytest -v tests/python/test_classifier.py -k "external_graph" --inferrt-build-dir=build/cpu-search --inferrt-strict-skips` → `5 passed, 4 deselected`。
+   - `build/cpu-search`：`ctest --test-dir build/cpu-search -C Release --output-on-failure` → `13/13 Passed (88.97s)`（含 `inferrt_package_relocation` `83.60s`）；`tools/quality_gates.py --install-dir D:/tmp-inferrt-cpu-search` → `passed: true, finding_count: 0`；`tools/build_docs.py --check-sync` → 通过；`pytest tests/tools/test_docs_build.py tests/tools/test_quality_gates.py tests/docs/test_docs_sphinx.py` → `17 passed, 6 subtests passed (14.69s)`；`git diff --check` 零告警。
+   - `ctest --test-dir build/full -C Release -E "python_api"` → `12/12 Passed (515.84s)`（`UsesMultipleDevicesWhenAvailable` 跳过：`Requires at least two CUDA GPUs`）；`ctest --test-dir build/full -C Release -R "^inferrt_python_api$"` → `1/1 Passed (910.78s)`；`ROI_DINO_WEIGHTS=F:/models/dinov3/dinov3_vits16.wts` 运行 `inferrt_test_search.exe` → `53 passed, 8 skipped (ResNet18 权重未设), 0 failed`。
+   - 修复 `TestDinoRegionSearch.cpp` 并重编 `build/full --target inferrt_test_features` 后：`INFERRT_DINO_SESSION_WEIGHTS=F:/models/dinov3/dinov3_vits16.wts` 运行 `inferrt_test_features.exe --gtest_filter="DinoRegionSession.*"` → `2/2 Passed`；`ctest --test-dir build/full -C Release -R "^inferrt_test_features$"` → `1/1 Passed (6.93s)`。
+   - 工具链与独立测试：`pytest tests/tools/` → `128 passed, 1 skipped (test_copy_mode_replaces_existing_symlink WinError 1314), 6 subtests passed (42.96s)`；`pytest tests/tools/test_dll_dependency_closure.py tests/docs/test_docs_sphinx.py tests/standalone/test_evaluator.py` → `33 passed`；VS2019 x64 `cl /std:c++17 /O2 /EHsc /Isrc\features\priv\dino tests\standalone\test_retrieval_core.cpp` → `status: PASS, checks: 207`（注：`tools/run_core_tests.py` 默认 `g++` 为旧版 MinGW 缺 `<optional>` 未适用）。
+   - 无并发 8 组 `inferrt-benchmark` 全过（均 `failures == {}`）：
+     - `match`（50 查询 / 716 对，`incomplete_or_missing=0`）：`shape` `effective_recall=0.8939`、`ncc`/`opencv` `0.9106`、`region-matcher` `0.9120 (hit@1=0.9600)`、`dino-region` `0.8506 (hit@1=0.9800)`；
+     - `retrieval`（50 查询 / 716 对）：`roi`/`patch-stretch`/`patch-letterbox` `1.0`、`patch-crop` `0.9944 (712/716)`；
+     - `index`：`exact-numpy`/`gallery-cpu` (`0.0033 ms`)/`gallery-gpu` (`0.0958 ms`) `recall_at_k=1.0`；
+     - `features`（`dinov3_vits16`, `--dataset assets/pics`）：`device=cuda:0`, `requested_precision=FP16`, `compute_precision=unverified`, `workspace_bytes=1385472`, `consistency_max_abs_diff=0.0`, `retrieval_quality_verified=True`；
+     - `runtime`（`yolov8n.engine`）：`direct`/`batch`/`stream` `parity_status=passed`, `workspace_bytes=18841600`, `compute_precision=unverified`，`engine-cpp` `p50_ms=7.73` (`not_verified`)；
+     - `ops`：`nms-cuda-stateful` `0.8398 ms` (`steady_allocations=0`) vs `nms-cuda` `2.5480 ms`、`nms-cpu` `1.4164 ms`、`roi-align-cuda` `0.0550 ms`；`metrology` 与 `image`（含 `cuda-ops-cpp`）全通过。
+   - **未验证**：Linux CI（`core-only-linux`、`cuda-linux`、`check_disk_full.sh`、`check_ext4_recovery.sh`）、多 GPU 真实调度、`VisionTools`/`VisionRT`/`DeepLearningTool` 独立下游工程迁移与回滚演练。
+4. **下一步**
+   - 保持 `CMakeLists.txt` 版本号 `0.4.0` 与旧底层类兼容窗口，待用户确认后提交当前 WP4–WP6 工作树改动。
+   - 在 Linux CI 与双 GPU 环境补齐门禁 5，并在 `VisionTools`/`VisionRT`/`DeepLearningTool` 完成门禁 6 脱离旧类与 0.4.0 回滚演练后，再决定启动破坏性 **M5** 升级至 `1.0.0`。
+
+### 2026-12-15 — WP5 细节收口：移除公共头私有宏 ODR 隐患并补齐 `ImageGallery::backend()`
+
+1. **目标**　消除公共头 `IModelConfig.hpp` 中 `inline` 函数依赖 `PRIVATE` 宏 `INFERRT_BUILD_TENSORRT` 导致的下游 ODR 分歧隐患，并补齐 `ImageGallery::backend()` 与 `RoiGallery::backend()` 对称性。
+2. **当前状态**
+   - **已完成**：
+     - [IModelConfig.hpp](src/model/include/inferrt/model/IModelConfig.hpp) 与 [ModelRuntime.cpp](src/model/ModelRuntime.cpp)：将 `resolveVerifiedComputePrecision()` 从公共头 `inline` 实现改为 `INFERRT_MODEL_API` 声明，实现移入 `ModelRuntime.cpp`（由 `inferrt_model` 构建时的编译宏唯一裁决）。
+     - [ImageGallery.hpp](src/search/include/inferrt/search/ImageGallery.hpp) 与 [ImageGallery.cpp](src/search/ImageGallery.cpp)：新增 `[[nodiscard]] FaissBackend backend() const noexcept;`，与 `RoiGallery::backend()` 保持对称。
+     - [TestImageGallery.cpp](tests/search/TestImageGallery.cpp)：补充 `gallery_a.backend()` 与 `rois.backend()` 断言。
+     - [search.md](docs/manual/components/search.md)：同步 `backend()` 文档并修正一处残留的 `TaskStream::close()` 排空描述。
+   - **未完成**：当前会话无本地编译与测试执行权限，尚未重编并复跑测试。
+3. **验证证据**
+   - **未验证**（需在本机重编 `build/full` 与 `build/cpu-search` 的 `inferrt_model` / `inferrt_features` / `inferrt_search` / `inferrt_test_model` / `inferrt_test_search` / `inferrt_test_task`，并复跑对应 CTest、`tools/quality_gates.py` 与 `tools/build_docs.py --check-sync`）。
+4. **下一步**　复跑上述增量验证确认通过后，按 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) 进入 **WP6（P1，`GAP-07`）**。
+
+### 2026-12-15 — 执行 WP5（GAP-08/13）：补全 `ExecutionSummary` 任务内省、四阶段 `Task::explain()` 与基准联动
+
+1. **目标**　按照 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) WP5 修复 `GAP-08`、`GAP-13`（P2），在 `core` 定义零第三方依赖的 `ExecutionSummary` 与格式化入口，由 `ImageSession` 与 `ImageFeatureEncoder` 采集真实设备、请求/已验证精度、预处理域、输入内存、来源摘要与会话工作区字节，升级 `Task::explain()` 为四阶段结构化输出，暴露 Python 只读 `execution_summary` 与 `explain()`，并接入 `tools/benchmark_suites.py`。
+2. **当前状态**
+   - **已完成**：
+     - [ExecutionContract.hpp](src/core/include/inferrt/core/ExecutionContract.hpp) 与 [ExecutionContract.cpp](src/core/ExecutionContract.cpp)：新增 `irt::ExecutionSummary` 与共享 `formatExecutionSummary()`。
+     - [IModelConfig.hpp](src/model/include/inferrt/model/IModelConfig.hpp)、[ImageSession.hpp](src/model/priv/ImageSession.hpp)、[ImageSession.cpp](src/model/priv/ImageSession.cpp)、[Classifier.hpp](src/model/include/inferrt/model/Classifier.hpp)、[Detector.hpp](src/model/include/inferrt/model/Detector.hpp)、[InstanceSegmenter.hpp](src/model/include/inferrt/model/InstanceSegmenter.hpp)、[Classifier.cpp](src/model/Classifier.cpp)、[Detector.cpp](src/model/Detector.cpp)：抽出 `modelRuntimeDeviceString()` 与 `resolveVerifiedComputePrecision()`（仅原生 `.wts` + `TensorRT` + `FP32`/`Float32NoTF32` 严格证实时记 `"FP32"`，裸 `.engine`/外部图/`AllowFloat16` 记 `"unverified"`）；三类图像任务统一暴露 `executionSummary()` 与 `explain()`。
+     - [ImageFeatureEncoder.hpp](src/features/include/inferrt/features/ImageFeatureEncoder.hpp)、[ImageFeatureEncoder.cpp](src/features/ImageFeatureEncoder.cpp)、[RoiGallery.hpp](src/search/include/inferrt/search/RoiGallery.hpp)、[RoiSearchImpl.cpp](src/search/priv/RoiSearchImpl.cpp) 与 [Task.cpp](src/task/Task.cpp)：补充 `ImageFeatureEncoder::executionSummary()`/`explain()` 与 `RoiGallery::backend()`；`Task::explain()` 按 `[detect]`、`[crop]`、`[encode]`、`[search]` 四阶段输出真实设备、精度、传输、摘要前缀、工作区及 `index=flat_ip` / `backend` / `gallery_items` / `top_k`。
+     - [PyExecutionSummary.hpp](src/python/PyExecutionSummary.hpp)、[PyImageTasks.hpp](src/python/PyImageTasks.hpp)、[PyEncoder.cpp](src/python/PyEncoder.cpp) 与 [_image_tasks.pyi](src/python/_image_tasks.pyi)：抽出共享字典转换，为 `Classifier`/`Detector`/`InstanceSegmenter`/`Encoder` 暴露 `execution_summary` 与 `explain()` 及存根声明。
+     - [benchmark_suites.py](tools/benchmark_suites.py)：新增 `_summary_resource_overrides()` 并为 `run_runtime` 与 `run_features` 直接读取 `task_obj.execution_summary` 的 `device`、`requested_precision`、`verified_precision` 与 `workspace_bytes`。
+     - **TDD 与手册**：[TestTask.cpp](tests/task/TestTask.cpp)、[test_classifier.py](tests/python/test_classifier.py)、[test_detector.py](tests/python/test_detector.py)、[test_benchmark_suites.py](tests/tools/test_benchmark_suites.py)、[task.md](docs/manual/components/task.md)、[model.md](docs/manual/components/model.md)、[python.md](docs/manual/components/python.md) 与 [docs/neon-分析和方案.md](docs/neon-分析和方案.md)。
+   - **未完成**：WP6（`GAP-07`：95 项审计逐号核销台账与 `1.0.0` 发布总检）尚未实施；Linux / OpenVINO 预设未在本机运行（标记未验证）。
+3. **验证证据**（Windows Release、`build/cpu-search`、`D:/tmp-inferrt-cpu-search` 与 `build/full`、`D:/Software/anaconda3/envs/py312/python.exe`）
+   - **TDD 红灯复现**：修改前 `inferrt_test_task` 编译失败（缺 `executionSummary`/`explain`）；`test_classifier.py -k test_external_graph_execution_summary`（`cpu-search`）因缺 `execution_summary` 属性失败（`1 failed`）；`test_benchmark_suites.py -k test_runtime_and_features_read_execution_summary` 因未读 `execution_summary` 失败（`1 failed`）。
+   - **CPU 预设与独立安装（`build/cpu-search` 与 `D:/tmp-inferrt-cpu-search`）**：全量编译并运行 `ctest --test-dir build/cpu-search -C Release --output-on-failure` **13/13 passed**（含 `inferrt_test_task`、`inferrt_python_cpu_classifier` 与 `inferrt_package_relocation`）；重装 `D:/tmp-inferrt-cpu-search` + `package_runtime_dlls.py --strict` 部署 **23** 个文件后运行 `test_classifier.py -k external_graph --inferrt-build-dir=D:/tmp-inferrt-cpu-search --inferrt-strict-skips` **5 passed / 0 skipped**。
+   - **完整构建（`build/full`）**：编译目标通过，`ctest -R "inferrt_test_core|inferrt_test_task"` **2/2 passed**，`ctest -R "inferrt_test_model|inferrt_test_features"` **2/2 passed**；`test_classifier.py -k external_graph` **5 passed / 0 skipped**；`test_detector.py -k test_detection_gallery_task`（YOLOv8n + DINOv3）**1 passed / 0 skipped**。
+   - **真机模型与基准联动（`build/full`）**：`dinov3_vits16.wts`（`FP32` + TRT bin `PATH`）输出 `verified_precision="FP32"`、`workspace_bytes=4702720`、`explain()` 含 `precision=FP32/FP32`；`inferrt-benchmark features`（`dinov3_vits16`）读取 `workspace_bytes=1385472`、`requested_precision="FP16"`/`compute_precision="unverified"`；`inferrt-benchmark runtime`（`yolov8n.engine`）读取 `device="cuda:0"`、`workspace_bytes=18841600`。
+   - **工具单测、文档与门禁**：`test_benchmark_suites.py` **16/16 passed**（合集 `test_benchmark_suites`+`test_docs_build`+`test_quality_gates` **32 passed, 6 subtests passed**）；`tools/quality_gates.py --install-dir D:/tmp-inferrt-cpu-search` `finding_count=0`、`tools/build_docs.py --check-sync` 退出码 `0`。
+   - **未验证**：Linux 平台、`cpu-openvino` 预设、WP6（`GAP-07`）。
+4. **下一步**　按 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) 进入 **WP6（P1，`GAP-07`）**：在 [docs/architecture-review.md](docs/architecture-review.md) 建立 95 项逐号闭环核销台账并核对 `1.0.0` 发布总检条件。
+
+### 2026-12-15 — 执行 WP4（GAP-04/05/09）：修复 `benchmark_suites.py` 伪通过、崩溃与口径失真
+
+1. **目标**　按照 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) WP4 修复 `GAP-04`、`GAP-05`、`GAP-09`，消除 `tools/benchmark_suites.py` 的顺序依赖与仅查首项 Parity 伪通过、空检测与 `--warmup 0` 崩溃、`cuda-ops-cpp` 折叠与伪误差、`gallery-cpu/gpu` 自查召回、`features` 合成/数据集失真及资源/精度口径混杂问题，并修复 64 位 Windows 上 `peak_rss_mb()` 返回 `null` 的指针截断缺陷。
+2. **当前状态**
+   - **已完成**：
+     - [benchmark_suites.py](tools/benchmark_suites.py)：
+       - 修复 `peak_rss_mb()` 在 64 位 Windows 下的 `ctypes.wintypes.HANDLE` / `argtypes` / `restype` 签名，新增 `_vram_info()`、`peak_vram_mb()`、`_parse_device_id()`、`_resource_fields()` 与 `_load_dataset_images()`，所有 6 个 `run_*` 组与 `write_report()` 统一输出解耦字段 `device`、`requested_precision`、`compute_precision`、`timing_boundary`、`peak_rss_mb`、`peak_vram_mb`、`vram_scope`、`pinned_memory_mb`、`steady_allocations`。
+       - 修复 `run_runtime`：抽出 `_compare_outputs()` 在方法循环前生成顺序无关 `ref_output`；覆盖 `encoder`、`classifier` 与 `detector` 的全批量/全流样本校验（空检测统一判空返回 `(True, 0.0, None)`）；通过 `parity_status`（`passed`/`failed`/`not_verified`）、`parity_ok`、`parity_reason` 区分一致性校验结果；`engine-cpp` 传入临时 `--image`、经 `_parse_engine_cpp_metrics()` 解析延迟/吞吐，并诚实标记 `parity_status="not_verified"` / `parity_ok=None`。
+       - 修复 `run_image`：`inferrt-integral` 在预热循环前完成 `sdk.integral` 正确性校验并写入 `accuracy_verified`，使 `--warmup 0` 正常执行；`cuda-ops-cpp` 按具体 Google Benchmark 项拆分为 `cuda-ops-cpp::<name>` 条目，写入 `max_abs_error=None`、`accuracy_verified=False`、`compute_precision="unverified"`。
+       - 修复 `run_index` 与 `run_features`：`index`/`features` 新增 `--dataset` 参数；`gallery-cpu`/`gallery-gpu` 执行最多 16 条查询的多查询真检索，对比精确内积参考排序计算 `recall_at_k` 并拆分 `encode_p50_ms`/`search_p50_ms`；`features` 无 `--dataset` 时明确标记 `data_kind="synthetic_throughput_only"` 与 `retrieval_quality_verified=False`，传入 `--dataset` 时校验真实图像单条与批量一致性 `consistency_max_abs_diff`。
+     - **TDD 与方案文档**：[test_benchmark_suites.py](tests/tools/test_benchmark_suites.py) 新增 8 条先红后绿回归用例；[docs/neon-分析和方案.md](docs/neon-分析和方案.md) 同步更新 WP4、`GAP-04/05/09` 及 M2/M4 状态。
+   - **未完成**：WP5（`GAP-08/13`：`Task::explain()` 与 `execution_summary` 真精度直连）与 WP6（8 组洁净基准归档）尚未实施。
+3. **验证证据**（Windows Release、`build/full`、`D:/tmp-inferrt-cpu-search`、`D:/Software/anaconda3/envs/py312/python.exe`）
+   - **TDD 红→绿**：新增 8 条用例修改前运行 `pytest tests/tools/test_benchmark_suites.py` 为 **8 failed / 6 passed**；修复后 **14 passed / 0 failed**。
+   - **红灯基线对比**：修复前 `yolov8n.engine` 运行 `runtime --methods batch,direct` 时 `batch` 伪报 `parity_ok: true`、`direct` 因空检测报错进入 `failures`、`peak_rss_mb: null`、`compute_precision: "tensorrt:0"`；修复后退出码 `0`、`failures == {}`、`batch`/`direct` 均 `parity_status="passed"`、`compute_precision="unverified"`、`peak_rss_mb` 正常记录（`569.91`/`593.648`）。
+   - **真实模型/二进制与安装态**：
+     - `runtime --task encoder --model dinov3_vits16 --methods direct,batch,stream --batch-size 2`（`build/full`）：退出码 `0`，三路径均 `parity_status="passed"`（`max_abs_diff=0.0` / `0.001596`），`failures == {}`。
+     - `runtime --methods engine-cpp`（`build/full`、`yolov8n.engine`）：退出码 `0`，解析 `p50_ms=3.895`，`parity_status="not_verified"`、`parity_ok=null`。
+     - `image --methods inferrt-integral --warmup 0 --repeats 1`：在 `build/full` 与重装后的 `D:/tmp-inferrt-cpu-search` 上均退出码 `0`，`max_abs_error=0.0`、`accuracy_verified=true`。
+     - `image --methods cuda-ops-cpp`（`build/full`）：拆分为 `BM_InferRTResize` 与 3 组 `BM_NMS`（`steady_allocations=0`），`accuracy_verified=false`。
+     - `index --methods exact-numpy,gallery-cpu --dataset assets/pics`（`dinov3_vits16.wts`）：`gallery-cpu` 输出 `num_queries_evaluated=6`、`recall_at_k=1.0`、`encode_p50_ms` / `search_p50_ms` 分离；`features` 无 `--dataset` 输出 `synthetic_throughput_only` / `retrieval_quality_verified=false`，带 `--dataset assets/pics` 输出 `data_kind="dataset"` / `consistency_max_abs_diff=0.0`；`metrology` 与安装态 `ops` 均退出码 `0`、`failures == {}`。
+   - **全量工具测试**：`pytest tests/tools/` **126 passed, 1 skipped, 6 subtests passed**（唯一跳过：`tests/tools/test_dependency_utils.py::test_copy_mode_replaces_existing_symlink`）。
+   - **未验证**：WP5（真实 `compute_precision` / `workspace_bytes` 从 `execution_summary` 注入）与 WP6 尚未实施。
+4. **下一步**　按 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) 进入 **WP5（P2，`GAP-08/13`）**：补齐四阶段 `Task::explain()` 与模型/特征真实精度、设备、工作区内省，并将 `execution_summary` 接入 `benchmark_suites.py`。
+
 ### 2026-12-15 — 执行 WP3（GAP-10）：解除 Python 层对 `INFERRT_BUILD_TENSORRT` 的残留绑定并打通 `cpu-search` 流式接口与基准安装
 
 1. **目标**　按照 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) WP3 修复 `GAP-10`（P1），让无 CUDA/TensorRT 的 CPU 图构建（`cpu-search` / `cpu-ort` / `cpu-openvino`）在 Python 侧同样暴露 `Classifier`/`Detector`/`InstanceSegmenter`/`Encoder`/`Task` 的 `.stream()` 异步流、统一 `Encoder.load()` 签名、后端开关标志与 `inferrt-benchmark` 安装消费，并在存根中将 TRT 专有图库与通用流类分离。

@@ -769,15 +769,16 @@ TEST(DinoRegionSession, OwnedQuerySurvivesEncoderAndPinsGalleryBeforeCallbacks)
                                      {
                                          return cancel;
                                      }};
-        EXPECT_THROW(session.search(
-                         query, options,
-                         [&](const DinoSearchProgress &p)
-                         {
-                             if (p.stage == DinoSearchStage::FineMatch)
-                                 cancel = true;
-                         },
-                         control),
-                     irt::Exception);
+        const auto cancelled = session.search(
+            query, options,
+            [&](const DinoSearchProgress &p)
+            {
+                if (p.stage == DinoSearchStage::FineMatch)
+                    cancel = true;
+            },
+            control);
+        EXPECT_EQ(cancelled.status, DinoSearchStatus::Cancelled);
+        EXPECT_EQ(cancelled.decision, DinoSearchDecision::Incomplete);
         EXPECT_EQ(session.search(query, options).status, DinoSearchStatus::Completed);
         req.deadline_ms   = 10;
         bool first_poll   = true;
@@ -789,7 +790,8 @@ TEST(DinoRegionSession, OwnedQuerySurvivesEncoderAndPinsGalleryBeforeCallbacks)
             return false;
         };
         const auto timed = DinoRegionSearch::search(root / "11", req, cfg, {}, control);
-        EXPECT_EQ(timed.status, DinoSearchStatus::Incomplete);
+        EXPECT_EQ(timed.status, DinoSearchStatus::TimedOut);
+        EXPECT_EQ(timed.decision, DinoSearchDecision::Incomplete);
         EXPECT_GE(timed.timings.wall_ms, 20.0);
         EXPECT_EQ(timed.diagnostics.model_forwards, 0U);
         auto other                             = cfg;
