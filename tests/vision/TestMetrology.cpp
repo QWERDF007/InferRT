@@ -144,3 +144,42 @@ TEST(Metrology, AdaptiveCalipersMeasureFifteenDegreeBorder)
     ASSERT_EQ(line.size(), 1u);
     for (auto q : {line[0].segment.start, line[0].segment.end}) EXPECT_NEAR(q.y, 61.3 + slope * (q.x - 95), .15);
 }
+
+TEST(Metrology, CircleGaugeReportsOutOfBoundsLowContrastAndConcentricRingCounts)
+{
+    cv::Mat blank(100, 100, CV_8UC1, cv::Scalar(40));
+
+    // Circle extending outside image should report non-zero out_of_bounds_count.
+    irt::CircleGauge partial_oob({98, 50}, 20);
+    const auto       oob = partial_oob.measure(blank);
+    EXPECT_FALSE(oob.valid());
+    EXPECT_GT(oob.out_of_bounds_count, 0U);
+    EXPECT_EQ(oob.observable_count + oob.out_of_bounds_count, oob.sample_count);
+
+    // Interior circle on flat weak-contrast image reports all calipers observable & low_contrast.
+    irt::CircleGauge inside({50, 50}, 20);
+    const auto       weak = inside.measure(blank);
+    EXPECT_FALSE(weak.valid());
+    EXPECT_EQ(weak.out_of_bounds_count, 0U);
+    EXPECT_EQ(weak.observable_count, weak.sample_count);
+    EXPECT_EQ(weak.low_contrast_count, weak.sample_count);
+    EXPECT_EQ(weak.subpixel_failed_count, 0U);
+
+    // Concentric bright/dark ring with First+Positive fits inner edge with zero failure counts.
+    cv::Mat ring(120, 120, CV_8UC1, cv::Scalar(20));
+    cv::circle(ring, {60, 60}, 35, cv::Scalar(200), -1);
+    cv::circle(ring, {60, 60}, 22, cv::Scalar(20), -1);
+
+    v::MetrologyObjectParams p;
+    p.transition        = v::MetrologyTransition::Positive;
+    p.select            = v::EdgeSelect::First;
+    p.measure_threshold = 20.0;
+    p.measure_length1   = 25.0;
+    irt::CircleGauge concentric({60, 60}, 28, p);
+    const auto       hit = concentric.measure(ring);
+    ASSERT_TRUE(hit.valid());
+    EXPECT_NEAR(hit.value->circle.radius, 22.0, 0.8);
+    EXPECT_EQ(hit.out_of_bounds_count, 0U);
+    EXPECT_EQ(hit.low_contrast_count, 0U);
+    EXPECT_EQ(hit.subpixel_failed_count, 0U);
+}

@@ -29,6 +29,29 @@ TEST(NativeVision, GaugeRejectsScale)
     EXPECT_THROW(gauge.align(irt::vision::Transform2D::fromSimilarity(2., 0., 0., 0.)), irt::Exception);
 }
 
+TEST(NativeVision, LargeContourKeepsOriginalPixelCoordinates)
+{
+    cv::Mat sample = cv::Mat::zeros(141, 131, CV_8U);
+    cv::rectangle(sample, {10, 12}, {117, 128}, 160, 3);
+    cv::circle(sample, {32, 47}, 23, 255, -1);
+    cv::Mat image = cv::Mat::zeros(282, 262, CV_8U);
+    sample.copyTo(image(cv::Rect(33, 17, sample.cols, sample.rows)));
+    auto matcher = irt::ShapeMatcher::learn(sample, {}, {.angle_extent_rad = 0});
+    const irt::MatchOptions options{.min_score = .9, .top_k = 1};
+    auto direct = matcher.find(image, options);
+    auto scene = matcher.prepare(image);
+    image.setTo(0);
+    for (const auto &hits : {direct, scene.find(options)})
+    {
+        ASSERT_EQ(hits.size(), 1u);
+        EXPECT_NEAR(hits.front().center.x, 98, 1);
+        EXPECT_NEAR(hits.front().center.y, 87, 1);
+        const auto origin = hits.front().transform.apply({0, 0});
+        EXPECT_NEAR(origin.x, 33, 1);
+        EXPECT_NEAR(origin.y, 17, 1);
+    }
+}
+
 TEST(NativeVision, ExclusionPrecedesLimit)
 {
     cv::Mat image = cv::Mat::zeros(96, 200, CV_8U);

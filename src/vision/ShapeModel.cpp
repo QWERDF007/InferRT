@@ -57,6 +57,8 @@ struct Field
     {
         if (p.metric == ShapeMetric::IgnoreColorPolarity && image.channels() > 1)
         {
+            require(image.channels() == 3 || image.channels() == 4,
+                    "Color-polarity shape matching requires 1, 3 or 4 channels");
             std::vector<cv::Mat> channels;
             cv::split(image, channels);
             cv::Mat xx = cv::Mat::zeros(image.size(), CV_32F), yy = xx.clone(), xy = xx.clone();
@@ -445,6 +447,7 @@ ShapeModel ShapeModel::deserialize(std::span<const std::uint8_t> bytes)
         {
             cv::Mat xy;
             chain >> xy;
+            require(!xy.empty() && xy.type() == CV_64FC2, "Invalid shape contour");
             layer.chains.emplace_back(xy.begin<Point2d>(), xy.end<Point2d>());
         }
         v.features.push_back(std::move(layer));
@@ -471,14 +474,16 @@ std::vector<std::vector<Point2d>> ShapeModel::modelContours(int level) const
 struct ShapeModel::Scene
 {
     cv::Size size;
+    int first;
     std::vector<Field> fields;
 
-    Scene(const cv::Mat &image, const Impl &model, int levels) : size(image.size())
+    Scene(const cv::Mat &image, const Impl &model, int levels, int bottom) : size(image.size()), first(bottom)
     {
-        fields.reserve(levels);
-        for (const auto &layer : pyramid(image, levels))
+        fields.reserve(levels - first);
+        auto layers = pyramid(image, levels);
+        for (int l = first; l < levels; ++l)
         {
-            fields.emplace_back(layer, model.p);
+            fields.emplace_back(layers[l], model.p);
             fields.back().threshold(model.r.min_contrast);
         }
     }
@@ -487,7 +492,17 @@ struct ShapeModel::Scene
 std::shared_ptr<const ShapeModel::Scene> ShapeModel::prepareScene(const cv::Mat &image) const
 {
     require(bool(impl_), "Empty shape model");
-    return std::make_shared<const Scene>(image, *impl_, impl_->r.num_levels);
+    // For large objects compare contours at a scale that retains at least
+    // 32 pixels across the short side. Never exceed the trained pyramid.
+    const auto &info = impl_->r;
+    double side = std::min(info.bounding_box.width, info.bounding_box.height);
+    int first = 0;
+    while (first + 1 < info.num_levels && side >= 64)
+    {
+        ++first;
+        side *= .5;
+    }
+    return std::make_shared<const Scene>(image, *impl_, info.num_levels, first);
 }
 
 std::vector<ShapeMatchResult> ShapeModel::find(const cv::Mat &image, const ShapeModelFindParams &p,
@@ -500,7 +515,7 @@ std::vector<ShapeMatchResult> ShapeModel::find(const cv::Mat &image, const Shape
     require(n > 0 && p.min_level != 0 && p.min_level >= -n && p.min_level <= n && p.max_deformation >= 0 && p.max_deformation <= 32 && p.greediness >= 0
                 && p.greediness <= 1,
             "Invalid shape search parameters");
-    return findScene(Scene(image, m, n), p, mask);
+    return findScene(Scene(image, m, n, std::abs(p.min_level) - 1), p, mask);
 }
 
 std::vector<ShapeMatchResult> ShapeModel::findScene(const Scene &scene, const ShapeModelFindParams &p,
@@ -509,14 +524,14 @@ std::vector<ShapeMatchResult> ShapeModel::findScene(const Scene &scene, const Sh
     const auto &m = *impl_;
     const auto &r = m.r;
     const auto &fields = scene.fields;
-    const int n = static_cast<int>(fields.size());
+    const int n = scene.first + static_cast<int>(fields.size());
     Range a{std::max(r.angle_start_rad, p.angle_start_rad),
             std::min(r.angle_start_rad + r.angle_extent_rad, p.angle_start_rad + p.angle_extent_rad), r.angle_step_rad},
         s{std::max(r.scale_min, p.scale_min), std::min(r.scale_max, p.scale_max), r.scale_step};
     Search cfg{a,
                s,
                n - 1,
-               std::abs(p.min_level) - 1,
+               scene.first,
                p.num_matches,
                p.min_score,
                p.max_overlap,
@@ -528,20 +543,28 @@ std::vector<ShapeMatchResult> ShapeModel::findScene(const Scene &scene, const Sh
         m.d, cfg, scene.size, mask,
         [&](int l, double angle, double scale, cv::Rect roi)
         {
-            return scoreMap(m.features[l], fields[l], angle, scale, roi, m.p.metric, p.border_shape_models,
+            return scoreMap(m.features[l], fields[l - scene.first], angle, scale, roi, m.p.metric, p.border_shape_models,
                             p.min_score - (l ? .28 : .025), p.greediness);
         },
         [&](Pose &pose, int l)
         {
-            if (!l && p.sub_pixel == ShapeSubPixel::Interpolation)
+            const double factor = 1 << l;
+            pose.center *= 1. / factor;
+            if (p.sub_pixel == ShapeSubPixel::Interpolation)
                 quadraticPeak(pose, a, s,
                               [&](double theta, double scale, cv::Rect box)
                               {
-                                  return scoreMap(m.features[0], fields[0], theta, scale, box, m.p.metric,
+                                  return scoreMap(m.features[l], fields[l - scene.first], theta, scale, box, m.p.metric,
                                                   p.border_shape_models);
                               });
-            else if (!l)
-                refineShape(pose, m.features[0], fields[0], p, a, s, m.p.metric, r.min_contrast);
+            else
+                refineShape(pose, m.features[l], fields[l - scene.first], p, a, s, m.p.metric, r.min_contrast);
+
+            // pyrDown samples pixel centers at multiples of two. The template
+            // anchor is rounded separately at each level by matching::levels.
+            const Point2d anchor(m.d.anchor);
+            const auto delta = anchor - Point2d(cv::Point(anchor / factor)) * factor;
+            pose.center = pose.center * factor + Transform2D::fromRigid(pose.angle, 0, 0).apply(delta) * pose.scale;
         });
     std::vector<ShapeMatchResult> out;
     for (auto &q : poses)

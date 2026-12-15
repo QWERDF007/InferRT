@@ -21,7 +21,7 @@ struct Measurement
     std::vector<MetrologyLineResult>   lines;
     std::vector<MetrologyCircleResult> circles;
     std::string failure;
-    std::size_t support{}, observable{};
+    std::size_t support{}, observable{}, out_of_bounds_count{}, low_contrast_count{}, subpixel_failed_count{};
     OffsetRange offsets;
     std::vector<Point2d> *candidates{};
 };
@@ -223,16 +223,30 @@ void applyObject(Measurement &m, const cv::Mat &gray, Geometry initial, const Tr
     auto scan = [&]()
     {
         std::vector<Detected> detections;
-        m.observable = 0;
+        m.observable            = 0;
+        m.out_of_bounds_count   = 0;
+        m.low_contrast_count    = 0;
+        m.subpixel_failed_count = 0;
         if (m.candidates)
             m.candidates->clear();
         for (std::size_t i = 0; i < m.regions.size(); ++i)
         {
-            bool visible;
+            bool        visible{};
+            std::size_t subpixel_failures{};
             CaliperHandle handle(m.regions[i], gray.size(), p.sample_step);
-            for (auto &edge : scanEdges(handle, gray, filter, m.offsets, visible, m.candidates))
+            const auto found = scanEdges(handle, gray, filter, m.offsets, visible, m.candidates, &subpixel_failures);
+            for (const auto &edge : found)
                 detections.push_back({edge, i});
             m.observable += visible;
+            if (!visible)
+                ++m.out_of_bounds_count;
+            else if (found.empty())
+            {
+                if (subpixel_failures > 0)
+                    ++m.subpixel_failed_count;
+                else
+                    ++m.low_contrast_count;
+            }
         }
         return detections;
     };
@@ -424,9 +438,12 @@ CircleMeasurement CircleGauge::measure(const cv::Mat &image, const vision::Trans
     if (diagnostics)
         m.candidates = &result.candidates;
     vision::applyObject(m, vision::extractSingleChannel8U(image, options_.channel_mode), m.reference, pose);
-    result.sample_count = m.regions.size();
-    result.observable_count = m.observable;
-    result.inlier_count = m.support;
+    result.sample_count          = m.regions.size();
+    result.observable_count      = m.observable;
+    result.inlier_count          = m.support;
+    result.out_of_bounds_count   = m.out_of_bounds_count;
+    result.low_contrast_count    = m.low_contrast_count;
+    result.subpixel_failed_count = m.subpixel_failed_count;
     if (diagnostics)
         result.geometry = std::move(m.regions);
     if (m.circles.empty())
@@ -458,8 +475,11 @@ LinearMeasurement LineGauge::measure(const cv::Mat &image, const vision::Transfo
     vision::Measurement m{vision::Segment2d{start_, end_}, options_};
     vision::applyObject(m, vision::extractSingleChannel8U(image, options_.channel_mode), m.reference, pose);
     LinearMeasurement result;
-    result.sample_count = m.regions.size();
-    result.inlier_count = m.support;
+    result.sample_count          = m.regions.size();
+    result.inlier_count          = m.support;
+    result.out_of_bounds_count   = m.out_of_bounds_count;
+    result.low_contrast_count    = m.low_contrast_count;
+    result.subpixel_failed_count = m.subpixel_failed_count;
     if (m.lines.empty())
     {
         result.reason = m.observable < 2 ? "outside_image" : m.failure;
@@ -488,8 +508,11 @@ LinearMeasurement vision::MeasurementFrame::distance(const DistanceGauge &gauge,
     const auto midpoint = (a.line->segment.start + a.line->segment.end) * .5;
     LinearMeasurement result;
     result.value = std::abs(b.line->nx * midpoint.x + b.line->ny * midpoint.y - b.line->dist);
-    result.sample_count = a.sample_count + b.sample_count;
-    result.inlier_count = a.inlier_count + b.inlier_count;
+    result.sample_count          = a.sample_count + b.sample_count;
+    result.inlier_count          = a.inlier_count + b.inlier_count;
+    result.out_of_bounds_count   = a.out_of_bounds_count + b.out_of_bounds_count;
+    result.low_contrast_count    = a.low_contrast_count + b.low_contrast_count;
+    result.subpixel_failed_count = a.subpixel_failed_count + b.subpixel_failed_count;
     result.edges = std::move(a.edges);
     result.edges.insert(result.edges.end(), b.edges.begin(), b.edges.end());
     return result;

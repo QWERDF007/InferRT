@@ -144,7 +144,8 @@ double splinePeak(const std::vector<double> &g, int i, double sign)
     return invalid;
 }
 
-std::vector<Edge1D> detect(const IntensityProfile1D &p, const MeasureRectangle2 &rect, const auto &filter)
+std::vector<Edge1D> detect(const IntensityProfile1D &p, const MeasureRectangle2 &rect, const auto &filter,
+                           std::size_t *subpixel_failures = nullptr)
 {
     const auto threshold = filter.options.threshold;
     const auto mode = filter.options.subpixel_mode;
@@ -179,7 +180,11 @@ std::vector<Edge1D> detect(const IntensityProfile1D &p, const MeasureRectangle2 
         else
             delta = 0.5 * (g[i - 1] - g[i + 1]) / (g[i - 1] - 2 * h + g[i + 1]);
         if (!std::isfinite(delta))
+        {
+            if (subpixel_failures)
+                ++(*subpixel_failures);
             continue;
+        }
         const double offset = (i + delta) * p.step - p.half_length;
         out.push_back({rect.center + offset * axis, offset, h, 0});
     }
@@ -296,7 +301,8 @@ double peakMargin(const MeasurePosParams &o)
 
 std::vector<Edge1D> scanEdges(const CaliperHandle &handle, const cv::Mat &gray,
                               const EdgeFilter<MeasurePosParams> &filter, OffsetRange offsets,
-                              bool &observable, std::vector<Point2d> *candidates)
+                              bool &observable, std::vector<Point2d> *candidates,
+                              std::size_t *subpixel_failures)
 {
     const auto &o = filter.options;
     const auto profile = handle.sampleProfile(gray);
@@ -313,7 +319,7 @@ std::vector<Edge1D> scanEdges(const CaliperHandle &handle, const cv::Mat &gray,
             break;
         }
     }
-    auto out = detect(profile, handle.geometry(), filter);
+    auto out = detect(profile, handle.geometry(), filter, subpixel_failures);
     std::erase_if(out,
                   [&](auto e)
                   {

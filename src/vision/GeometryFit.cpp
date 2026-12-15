@@ -341,7 +341,7 @@ void quality(const FitSample &sample, const Model &f, double tol, Result &r)
     for (std::size_t i = 0; i < pts.size(); ++i)
     {
         double d = std::abs(f.residual(pts[i]));
-        if (d > tol)
+        if (!(d <= tol))
             continue;
         r.inlier_indices.push_back(sample.originalIndex(i));
         sum += d * d;
@@ -415,6 +415,10 @@ std::optional<LineFitResult> fitLine(Points source, const LineFitParams &p)
         return {};
     r.start = source.front() - f->residual(source.front()) * f->normal;
     r.end   = source.back() - f->residual(source.back()) * f->normal;
+    if (!std::isfinite(r.nx) || !std::isfinite(r.ny) || !std::isfinite(r.dist) || !std::isfinite(r.rms)
+        || !std::isfinite(r.max_residual) || !std::isfinite(r.start.x) || !std::isfinite(r.start.y)
+        || !std::isfinite(r.end.x) || !std::isfinite(r.end.y))
+        return {};
     return r;
 }
 
@@ -443,7 +447,12 @@ std::optional<CircleFitResult> fitCircle(Points source, const CircleFitParams &p
                 if (std::abs(d) < 1e-12)
                     return {};
                 Point2d off{(u.dot(u) * v.y - v.dot(v) * u.y) / d, (u.x * v.dot(v) - v.x * u.dot(u)) / d};
-                return Circle{s[0] + off, cv::norm(off)};
+                Point2d center = s[0] + off;
+                double  radius = cv::norm(off);
+                if (!std::isfinite(off.x) || !std::isfinite(off.y) || !std::isfinite(center.x)
+                    || !std::isfinite(center.y) || !std::isfinite(radius) || !(radius > 0))
+                    return {};
+                return Circle{center, radius};
             },
             [&](auto &in)
             {
@@ -486,7 +495,9 @@ std::optional<CircleFitResult> fitCircle(Points source, const CircleFitParams &p
     r.center = f->center;
     r.radius = f->radius;
     quality(sample, *f, p.distance_threshold, r);
-    if (r.inlier_indices.size() < 3 || r.rms > p.max_rms)
+    if (r.inlier_indices.size() < 3 || !(r.rms <= p.max_rms) || !std::isfinite(r.center.x)
+        || !std::isfinite(r.center.y) || !std::isfinite(r.radius) || !(r.radius > 0) || !std::isfinite(r.rms)
+        || !std::isfinite(r.max_residual))
         return {};
     std::vector<double> angles;
     angles.reserve(r.inlier_indices.size());

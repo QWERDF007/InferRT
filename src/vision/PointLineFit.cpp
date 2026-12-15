@@ -34,6 +34,10 @@ std::optional<PointLineFitResult> solve(std::span<const PointLineCorrespondence>
     double  total = 0;
     for (auto &c : input)
     {
+        if (!std::isfinite(c.point.x) || !std::isfinite(c.point.y) || !std::isfinite(c.line_p1.x)
+            || !std::isfinite(c.line_p1.y) || !std::isfinite(c.line_p2.x) || !std::isfinite(c.line_p2.y)
+            || !std::isfinite(c.weight))
+            return {};
         auto   v   = c.line_p2 - c.line_p1;
         double len = cv::norm(v);
         if (!(len > 0 && c.weight > 0))
@@ -161,6 +165,14 @@ std::optional<PointLineFitResult> solve(std::span<const PointLineCorrespondence>
                 }
                 b.at<double>(i) = w * r.n.dot(r.q - pivot);
             }
+            cv::Mat w_svd, u_svd, vt_svd;
+            cv::SVD::compute(A, w_svd, u_svd, vt_svd);
+            const double s_max = w_svd.at<double>(0);
+            const double s_min = w_svd.at<double>(cols - 1);
+            if (!(s_max > 0 && std::isfinite(s_max) && std::isfinite(s_min)
+                  && s_min > o.min_angle_sine * s_max))
+                return {};
+            out.condition_number = std::max(out.condition_number, s_max / s_min);
             if (!cv::solve(A, b, x, cv::DECOMP_SVD))
                 return {};
             auto  v = x.ptr<double>();
@@ -172,7 +184,17 @@ std::optional<PointLineFitResult> solve(std::span<const PointLineCorrespondence>
             auto displacement = pivot - t.apply(pivot);
             t.m[2] += displacement.x + v[2];
             t.m[5] += displacement.y + (sim ? v[3] : v[5]);
+            if (!t.isFinite())
+                return {};
+            const double det = t.determinant();
+            if (sim ? !(det > 1e-12) : !(std::abs(det) > 1e-12))
+                return {};
         }
+        if (!out.transform.isFinite())
+            return {};
+        if ((o.type == TransformFitType::Translation || o.type == TransformFitType::Rigid)
+            && !(out.transform.determinant() > 0))
+            return {};
         double sum       = 0;
         out.max_residual = 0;
         for (std::size_t i = 0; i < rows.size(); ++i)
@@ -186,6 +208,8 @@ std::optional<PointLineFitResult> solve(std::span<const PointLineCorrespondence>
         }
         out.rms_residual = std::sqrt(sum / total);
     }
+    if (!std::isfinite(out.rms_residual) || !std::isfinite(out.max_residual))
+        return {};
     if (o.max_rms_residual >= 0 && out.rms_residual > o.max_rms_residual)
         return {};
     return out;

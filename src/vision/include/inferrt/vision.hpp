@@ -63,7 +63,7 @@ public:
 
     std::vector<Match> find(const cv::Mat &image, MatchOptions options = {}, const cv::Mat &mask = {}) const
     {
-        return matches(model_.find(image, params(options), mask));
+        return prepare(image).find(options, mask);
     }
 
     class Prepared
@@ -131,6 +131,7 @@ struct CircleMeasurement
     std::optional<vision::MetrologyCircleResult> value;
     std::string reason;
     std::size_t sample_count{}, observable_count{}, inlier_count{};
+    std::size_t out_of_bounds_count{}, low_contrast_count{}, subpixel_failed_count{};
     std::vector<cv::Point2d> candidates;
     std::vector<vision::MeasureRectangle2> geometry;
 
@@ -167,6 +168,7 @@ struct LinearMeasurement
     std::optional<double> value; // Signed offset for a line, absolute distance or median width otherwise.
     std::string reason;
     std::size_t sample_count{}, inlier_count{};
+    std::size_t out_of_bounds_count{}, low_contrast_count{}, subpixel_failed_count{};
     std::vector<cv::Point2d> edges;
     std::optional<vision::MetrologyLineResult> line;
     bool valid() const noexcept { return value.has_value(); }

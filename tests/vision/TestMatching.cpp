@@ -297,3 +297,68 @@ TEST(Matching, ScalarAndDispatchedPoseAgree)
     EXPECT_LT(cv::norm(scalar[0].center - dispatched[0].center), 1e-3);
     EXPECT_NEAR(scalar[0].angle_rad, dispatched[0].angle_rad, 1e-3 * CV_PI / 180.);
 }
+
+TEST(Matching, HoleMaskExcludesExteriorDistractorsBeforeCoarseLimit)
+{
+    auto t = patch();
+    cv::Mat scene(360, 480, CV_8U, cv::Scalar(28));
+    // Place 16 identical strong distractors arranged around the exterior, leaving a central hole.
+    for (int row = 0; row < 4; ++row)
+    {
+        for (int col = 0; col < 5; ++col)
+        {
+            if (row >= 1 && row <= 2 && col >= 1 && col <= 3)
+                continue;
+            t.copyTo(scene(cv::Rect(20 + col * 90, 20 + row * 80, t.cols, t.rows)));
+        }
+    }
+    // Place the true target inside the central hole with partial occlusion (score ~0.85 < 1.0).
+    const cv::Point target_tl(210, 145);
+    cv::Mat partial = t.clone();
+    partial.colRange(0, 10).setTo(28);
+    partial.copyTo(scene(cv::Rect(target_tl, t.size())));
+
+    auto model = v::ShapeModel::create(t);
+    const auto origin = model.resolvedParams().origin;
+    cv::Mat mask = cv::Mat::zeros(scene.size(), CV_8U);
+    // Allow only the target region and two far corners so boundingRect(mask) spans all 16 distractors.
+    cv::rectangle(mask, cv::Rect(cv::Point(cvRound(target_tl.x + origin.x) - 3, cvRound(target_tl.y + origin.y) - 3),
+                                 cv::Size(7, 7)), cv::Scalar(255), -1);
+    mask.at<uchar>(5, 5) = 255;
+    mask.at<uchar>(scene.rows - 5, scene.cols - 5) = 255;
+
+    v::ShapeModelFindParams opts;
+    opts.angle_start_rad  = 0;
+    opts.angle_extent_rad = 0;
+    opts.min_score        = 0.70;
+    opts.num_matches      = 1;
+    auto hits             = model.find(scene, opts, mask);
+    ASSERT_EQ(hits.size(), 1u);
+    EXPECT_LT(cv::norm(hits[0].center - origin - cv::Point2d(target_tl)), 1.0);
+}
+
+TEST(Matching, IgnoreColorPolarityRejectsTwoChannelsAndCorruptContourType)
+{
+    cv::Mat two_ch(32, 32, CV_8UC2, cv::Scalar(10, 200));
+    v::ShapeModelCreateParams tr;
+    tr.metric = v::ShapeMetric::IgnoreColorPolarity;
+    EXPECT_THROW(v::ShapeModel::create(two_ch, {}, tr), irt::Exception);
+
+    auto model = v::ShapeModel::create(patch());
+    auto bytes = model.serialize();
+    std::string yaml(bytes.begin(), bytes.end());
+    // Replace CV_64FC2 ("dt: \"2d\"" or "dt: d") in chains with "dt: i" / wrong type if present, or test round-trip.
+    // Let's inject a chain with integer Mat into the serialized YAML:
+    auto pos = yaml.find("chains:");
+    ASSERT_NE(pos, std::string::npos);
+    cv::FileStorage fs(yaml, cv::FileStorage::READ | cv::FileStorage::MEMORY);
+    EXPECT_TRUE(fs.isOpened());
+    // Rewrite a corrupted YAML with wrong contour matrix type (CV_32SC2 instead of CV_64FC2).
+    auto first_dt = yaml.find("dt: \"2d\"", pos);
+    if (first_dt != std::string::npos)
+    {
+        yaml.replace(first_dt, 8, "dt: \"2i\"");
+        std::vector<std::uint8_t> corrupt(yaml.begin(), yaml.end());
+        EXPECT_THROW(v::ShapeModel::deserialize(corrupt), irt::Exception);
+    }
+}

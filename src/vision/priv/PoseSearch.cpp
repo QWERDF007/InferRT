@@ -272,16 +272,30 @@ std::vector<Pose> search(const Domain &d, const Search &s, cv::Size size, const 
     cv::Rect allowed = mask.empty() ? cv::Rect({}, size) : cv::boundingRect(mask);
     if (allowed.empty())
         return {};
-    auto visible = [&](const Pose &p)
+    auto visible_in = [&](const Pose &p, const cv::Mat &m)
     {
         auto ref = d.origin - Point2d(d.offset + d.anchor);
         auto c   = cv::Point(transform({}, p.center, p.angle, p.scale).apply(ref));
-        return allowed.contains(c) && (mask.empty() || mask.at<uchar>(c));
+        return allowed.contains(c) && (m.empty() || m.at<uchar>(c));
     };
+    auto visible = [&](const Pose &p) { return visible_in(p, mask); };
     int                            top = s.top, factor = 1 << top;
+    cv::Mat                        coarse_mask;
+    if (!mask.empty() && top > 0)
+    {
+        const double ref_len = cv::norm(d.origin - Point2d(d.offset + d.anchor));
+        const int    margin  = std::max(
+            1, int(std::ceil(3.0 * factor + 2.0 + ref_len * 0.5 * factor * (s.angle.step + s.scale.step))));
+        if (2 * margin + 1 < std::max(size.width, size.height))
+        {
+            const cv::Mat kernel = cv::getStructuringElement(cv::MORPH_RECT, {2 * margin + 1, 2 * margin + 1});
+            cv::dilate(mask, coarse_mask, kernel, {-1, -1}, 1, cv::BORDER_CONSTANT, cv::Scalar(0));
+        }
+    }
     auto                           angles = grid({s.angle.lo, s.angle.hi, s.angle.step * factor}, 0),
                                    scales = grid({s.scale.lo, s.scale.hi, s.scale.step * factor}, 1);
     std::vector<std::vector<Pose>> jobs(angles.size() * scales.size());
+    const cv::Mat                  collect_mask = (top > 0 && !coarse_mask.empty()) ? coarse_mask : (top == 0 ? mask : cv::Mat());
     auto                           collect = [&](const cv::Range &range)
     {
         for (int j = range.start; j < range.end && !expired(); ++j)
@@ -300,7 +314,7 @@ std::vector<Pose> search(const Domain &d, const Search &s, cv::Size size, const 
                     if (v < std::max(-1., s.threshold - (top ? .28 : .025)) || v != peaks.at<float>(y, x))
                         continue;
                     Pose p{Point2d(x + r.x, y + r.y) * factor, a, k, v};
-                    if (!top && !visible(p))
+                    if (!collect_mask.empty() && !visible_in(p, collect_mask))
                         continue;
                     jobs[j].push_back(p);
                 }

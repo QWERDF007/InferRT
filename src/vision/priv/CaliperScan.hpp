@@ -24,7 +24,8 @@ struct EdgeFilter
 double peakMargin(const MeasurePosParams &params);
 std::vector<Edge1D> scanEdges(const CaliperHandle &handle, const cv::Mat &gray,
                               const EdgeFilter<MeasurePosParams> &filter, OffsetRange offsets,
-                              bool &observable, std::vector<Point2d> *candidates);
+                              bool &observable, std::vector<Point2d> *candidates,
+                              std::size_t *subpixel_failures = nullptr);
 EdgePairMeasurement scanPairs(const CaliperHandle &handle, const cv::Mat &gray,
                               const EdgeFilter<MeasurePairsParams> &filter);
 } // namespace irt::vision

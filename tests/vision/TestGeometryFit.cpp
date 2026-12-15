@@ -162,3 +162,51 @@ TEST(GeometryFit, ExactBordersRecoverRigidPoseAndParallelBordersLeaveTangentFree
     EXPECT_NEAR(fit->transform.m[2], 0, 1e-9);
     EXPECT_NEAR(fit->transform.m[5], 3, 1e-9);
 }
+
+TEST(GeometryFit, ParallelLinesRejectUnderdeterminedSimilarityAndAffine)
+{
+    std::vector<v::PointLineCorrespondence> parallel;
+    for (int i = 0; i < 6; ++i)
+    {
+        parallel.push_back({{double(i * 10), 0.0}, {double(i * 10), 4.0}, {double(i * 10 + 20), 4.0}, 1.0});
+    }
+    for (auto type : {v::TransformFitType::Similarity, v::TransformFitType::Affine})
+    {
+        auto fit = v::pointLineToTransform2D(parallel, {.type = type});
+        EXPECT_FALSE(fit.has_value()) << "Underdetermined parallel lines must not yield singular transform";
+    }
+    // Well-constrained similarity (3 edges of a rectangle scaled 2x) succeeds with positive determinant.
+    std::vector<v::PointLineCorrespondence> ortho{
+        {{0, 0},   {10, 5},  {50, 5},  1.0},
+        {{20, 0},  {10, 5},  {50, 5},  1.0},
+        {{0, 0},   {10, 5},  {10, 45}, 1.0},
+        {{0, 20},  {10, 5},  {10, 45}, 1.0},
+        {{20, 0},  {50, 5},  {50, 45}, 1.0},
+        {{20, 20}, {50, 5},  {50, 45}, 1.0},
+    };
+    auto sim_fit = v::pointLineToTransform2D(ortho, {.type = v::TransformFitType::Similarity});
+    ASSERT_TRUE(sim_fit);
+    EXPECT_GT(sim_fit->transform.determinant(), 0.0);
+}
+
+TEST(GeometryFit, HugeCoordinatesDoNotProduceNonfiniteCircleOrInliers)
+{
+    // Coordinates ~1e160 cause u.dot(u) overflow to Inf and Inf-Inf=NaN in 3-pt circumcircle.
+    const std::vector<v::Point2d> huge{
+        {1e160, 0.0},
+        {0.0, 1e160},
+        {-1e160, 0.0},
+        {0.0, -1e160},
+        {1e160, 1.0},
+    };
+    v::CircleFitParams cp;
+    cp.algorithm = v::CircleFitAlgorithm::MsacLoRansac;
+    auto c = v::fitCircle(huge, cp);
+    if (c)
+    {
+        EXPECT_TRUE(std::isfinite(c->center.x));
+        EXPECT_TRUE(std::isfinite(c->center.y));
+        EXPECT_TRUE(std::isfinite(c->radius));
+        EXPECT_TRUE(std::isfinite(c->rms));
+    }
+}
