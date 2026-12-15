@@ -9,7 +9,18 @@
 
 #pragma once
 
-#include <cuda_runtime_api.h>
+#if defined(INFERRT_ENGINE_HAS_CUDA) && INFERRT_ENGINE_HAS_CUDA
+#    include <cuda_runtime_api.h>
+namespace irt::engine {
+using StreamHandle = cudaStream_t;
+using EventHandle  = cudaEvent_t;
+} // namespace irt::engine
+#else
+namespace irt::engine {
+using StreamHandle = void *;
+using EventHandle  = void *;
+} // namespace irt::engine
+#endif
 #include <inferrt/engine/Export.h>
 #include <opencv2/core.hpp>
 
@@ -121,7 +132,7 @@ struct INFERRT_ENGINE_API OperatorContext
     int                   device_id{0};
     int                   actual_batch{0};
     int                   request_index{0};
-    cudaStream_t          stream{nullptr};
+    StreamHandle          stream{nullptr};
     const cv::Mat        *image{nullptr};
     TensorViewMap        &tensors;
     ResultMap            &results;
@@ -369,6 +380,7 @@ public:
     [[nodiscard]] ModelOutputMode                                    modelOutputMode() const noexcept;
     [[nodiscard]] const std::vector<ModelOutputBinding>             &modelOutputs() const noexcept;
     [[nodiscard]] const std::unordered_set<std::string>             &cpuConsumedModelOutputs() const noexcept;
+    [[nodiscard]] const std::unordered_set<std::string>             &postprocessTensors() const noexcept;
     [[nodiscard]] const std::string                                 &modelInput() const noexcept;
     [[nodiscard]] const std::vector<ModelInputBinding>              &modelInputs() const noexcept;
     [[nodiscard]] std::vector<std::unique_ptr<IOperator>>            createOperators() const;
@@ -380,7 +392,8 @@ private:
     PipelinePlan(std::shared_ptr<const OperatorRegistry> registry, std::unordered_map<std::string, TensorDesc> tensors,
                  std::vector<Node> nodes, std::vector<ResultBinding> results, ModelOutputMode model_output_mode,
                  std::vector<ModelOutputBinding> model_outputs, std::unordered_set<std::string> cpu_consumed_model_outputs,
-                 std::string model_input, std::vector<ModelInputBinding> model_inputs);
+                 std::unordered_set<std::string> postprocess_tensors, std::string model_input,
+                 std::vector<ModelInputBinding> model_inputs);
 
     std::shared_ptr<const OperatorRegistry>     registry_;
     std::unordered_map<std::string, TensorDesc> tensors_;
@@ -389,6 +402,7 @@ private:
     ModelOutputMode                             model_output_mode_{ModelOutputMode::All};
     std::vector<ModelOutputBinding>             model_outputs_;
     std::unordered_set<std::string>             cpu_consumed_model_outputs_;
+    std::unordered_set<std::string>             postprocess_tensors_;
     std::string                                 model_input_;
     std::vector<ModelInputBinding>              model_inputs_;
 };

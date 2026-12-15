@@ -2,7 +2,6 @@
 
 #include "EngineExecution.hpp"
 
-#include <cuda_runtime_api.h>
 #include <inferrt/core/Exception.hpp>
 
 #include <algorithm>
@@ -231,6 +230,7 @@ void SlotExecutor::returnSlot(Slot &slot)
 
 void SlotExecutor::synchronizeSlot(Slot &slot) const noexcept
 {
+#if INFERRT_ENABLE_CUDA
     if (!slot.uses_cuda)
     {
         return;
@@ -248,6 +248,9 @@ void SlotExecutor::synchronizeSlot(Slot &slot) const noexcept
     {
         cudaStreamSynchronize(slot.d2h_stream);
     }
+#else
+    (void)slot;
+#endif
 }
 
 void SlotExecutor::dispatcherLoop()
@@ -297,11 +300,16 @@ void SlotExecutor::dispatcherLoop()
 
         try
         {
-            irt::model::setCudaDevice(slot->device_id);
+#if INFERRT_ENABLE_CUDA
+            setEngineCudaDevice(slot->device_id);
             dispatchGpuBatch(*slot, batch, pipeline_);
             std::lock_guard lock(slot->mutex);
             slot->active_batch = batch;
             slot->dispatched.notify_one();
+#else
+            throw irt::Exception(irt::Status::ERROR_NOT_IMPLEMENTED,
+                                 "Device slot dispatch is unavailable in a CPU-only build");
+#endif
         }
         catch (...)
         {
@@ -370,19 +378,24 @@ void SlotExecutor::hostWorkerLoop(Slot &slot)
         {
             if (slot.uses_cuda)
             {
-                model::setCudaDevice(slot.device_id);
+#if INFERRT_ENABLE_CUDA
+                setEngineCudaDevice(slot.device_id);
                 auto tensors = slot.device_tensors;
                 tensors.insert(batch->input_ticket->tensors.begin(), batch->input_ticket->tensors.end());
                 ResultMap ignored;
                 for (auto stage : {PipelineStage::H2D, PipelineStage::CUDA_PREPROCESS, PipelineStage::MODEL_INPUT_D2H})
                     executePipelineStage(slot, pipeline_.nodes(), stage, *batch, slot.device_id,
                                          slot.compute_stream, tensors, ignored);
-                model::checkCuda(cudaEventRecord(slot.d2h_done, slot.compute_stream), "Record prepared input download");
-                model::checkCuda(cudaEventSynchronize(slot.d2h_done), "Wait for host model input");
+                checkEngineCuda(cudaEventRecord(slot.d2h_done, slot.compute_stream), "Record prepared input download");
+                checkEngineCuda(cudaEventSynchronize(slot.d2h_done), "Wait for host model input");
                 for (const auto &node : pipeline_.nodes())
                     if (node.contract.stage == PipelineStage::MODEL_INPUT_D2H)
                         for (const auto &name : node.config.outputs)
                             batch->d2h_bytes += size_t(batch->actual_batch) * tensors.at(name).bytes_per_request;
+#else
+                throw irt::Exception(irt::Status::ERROR_NOT_IMPLEMENTED,
+                                     "CUDA staging is unavailable in a CPU-only build");
+#endif
             }
             executeHostBatch(slot, batch, pipeline_);
             ticket_pool_.releaseInput(batch->input_ticket);
@@ -425,6 +438,9 @@ void SlotExecutor::hostWorkerLoop(Slot &slot)
 void SlotExecutor::completeSlot(Slot &slot)
 {
     current_executor = this;
+#if !INFERRT_ENABLE_CUDA
+    (void)slot;
+#else
     for (;;)
     {
         BatchPtr batch;
@@ -481,6 +497,7 @@ void SlotExecutor::completeSlot(Slot &slot)
             finish_batch_(batch);
         }
     }
+#endif // INFERRT_ENABLE_CUDA
 }
 
 } // namespace irt::engine::priv

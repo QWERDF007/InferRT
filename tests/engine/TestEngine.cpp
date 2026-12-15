@@ -2727,4 +2727,152 @@ TEST(InferenceResultTest, FindTensorViewReadsBothFloatOutputsAndTypedTensors)
     EXPECT_FALSE(result.findTensorView("missing").has_value());
 }
 
+TEST(PipelinePlanTest, CpuPostprocessPassesIntermediateHostTensorBetweenNodes)
+{
+    using namespace irt::engine;
+
+    struct ProducerPostOperator final : public IOperator
+    {
+        OperatorContract contract() const override
+        {
+            return {ExecutionKind::CPU, PipelineStage::CPU_POSTPROCESS, 0, 1, false, true, 0};
+        }
+        void execute(OperatorContext &ctx) override
+        {
+            auto &out = ctx.tensors.at("mid_host");
+            auto *ptr = static_cast<float *>(out.dataForRequest(ctx.request_index));
+            ASSERT_NE(ptr, nullptr);
+            ptr[0] = 42.0F + static_cast<float>(ctx.request_index);
+        }
+    };
+
+    struct ConsumerPostOperator final : public IOperator
+    {
+        OperatorContract contract() const override
+        {
+            return {ExecutionKind::CPU, PipelineStage::CPU_POSTPROCESS, 1, 0, false, true, 0};
+        }
+        void execute(OperatorContext &ctx) override
+        {
+            const auto &in = ctx.tensors.at("mid_host");
+            const auto *ptr = static_cast<const float *>(in.dataForRequest(ctx.request_index));
+            ASSERT_NE(ptr, nullptr);
+            ctx.results["chain"] = {ptr[0] * 2.0F};
+        }
+    };
+
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+    ASSERT_TRUE(registry->registerCreator("test.post_prod", ProducerPostOperator{}.contract(),
+                                          [](const NodeConfig &) { return std::make_unique<ProducerPostOperator>(); }));
+    ASSERT_TRUE(registry->registerCreator("test.post_cons", ConsumerPostOperator{}.contract(),
+                                          [](const NodeConfig &) { return std::make_unique<ConsumerPostOperator>(); }));
+
+    const auto engine_file = irt::engine::test::buildIdentityEngine(false, 2);
+    EngineConfig config;
+    config.model_name = "post_chain";
+    config.engine_file = engine_file;
+    config.preprocess = makePreprocessSpec(2, 2, {0.0F, 0.0F, 0.0F}, {1.0F, 1.0F, 1.0F});
+    config.min_batch_size = 1;
+    config.opt_batch_size = 2;
+    config.max_batch_size = 2;
+    config.cpu_postprocess_workers = 2;
+    config.execution_slots = 1;
+
+    PipelineBuilder builder;
+    builder.addTensor("host_in", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 3})
+        .addTensor("dev_in", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 2, 2, 3})
+        .addTensor("mid_host", {TensorDataType::F32, TensorLayout::Opaque, MemoryKind::HOST, Shape{1}})
+        .addNode("cpu.image_to_tensor", {{}, {"host_in"}, CpuImageToTensorOptions{config.preprocess}})
+        .addNode("cuda.upload", {{"host_in"}, {"dev_in"}, {}})
+        .addNode("test.post_prod", {{}, {"mid_host"}, {}})
+        .addNode("test.post_cons", {{"mid_host"}, {}, {}})
+        .setModelInput("dev_in");
+
+    const auto plan = builder.build(registry);
+    auto engine = InferenceEngine::create(config, plan);
+    engine->start();
+    auto f0 = engine->submit(cv::Mat(2, 2, CV_8UC3, cv::Scalar::all(10)));
+    auto f1 = engine->submit(cv::Mat(2, 2, CV_8UC3, cv::Scalar::all(20)));
+    EXPECT_FLOAT_EQ(f0.get().outputs.at("chain").front(), 84.0F);
+    EXPECT_FLOAT_EQ(f1.get().outputs.at("chain").front(), 86.0F);
+    engine->shutdown();
+    std::error_code ec;
+    std::filesystem::remove(engine_file, ec);
+}
+
+TEST(PipelinePlanTest, RejectsCpuPostprocessReadingPreprocessHostTensor)
+{
+    using namespace irt::engine;
+
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+    ASSERT_TRUE(registry->registerCreator("test.post_read", TestPostOperator{}.contract(),
+                                          [](const NodeConfig &) { return std::make_unique<TestPostOperator>(); }));
+
+    PipelineBuilder builder;
+    builder.addTensor("host_in", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 3})
+        .addTensor("dev_in", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 2, 2, 3})
+        .addNode("cpu.image_to_tensor", {{}, {"host_in"}, CpuImageToTensorOptions{makePreprocessSpec(2, 2)}})
+        .addNode("cuda.upload", {{"host_in"}, {"dev_in"}, {}})
+        .addNode("test.post_read", {{"host_in"}, {}, {}})
+        .setModelInput("dev_in");
+
+    EXPECT_THROW((void)builder.build(registry), irt::Exception);
+}
+
+TEST(InferenceEngineTest, InferPropagatesTimeoutIntoBlockQueueAdmission)
+{
+    using namespace irt::engine;
+
+    auto registry = std::make_shared<OperatorRegistry>();
+    registerBuiltinOperators(*registry);
+    ContractProbeOperator::State gate;
+    ASSERT_TRUE(registry->registerCreator("test.gate", ContractProbeOperator{gate, true}.contract(),
+                                          [&gate](const NodeConfig &) {
+                                              return std::make_unique<ContractProbeOperator>(gate, true);
+                                          }));
+
+    const auto engine_file = irt::engine::test::buildIdentityEngine(false, 2);
+    EngineConfig config;
+    config.model_name = "infer_timeout_block";
+    config.engine_file = engine_file;
+    config.preprocess = makePreprocessSpec(2, 2, {0.0F, 0.0F, 0.0F}, {1.0F, 1.0F, 1.0F});
+    config.min_batch_size = 1;
+    config.opt_batch_size = 1;
+    config.max_batch_size = 1;
+    config.queue_capacity = 1;
+    config.queue_policy   = QueuePolicy::Block;
+    config.execution_slots = 1;
+    config.cpu_preprocess_workers = 1;
+
+    PipelineBuilder builder;
+    builder.addTensor("host_in", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, 2, 2, 3})
+        .addTensor("dev_in", {TensorDataType::F32, TensorLayout::NCHW, MemoryKind::DEVICE, 2, 2, 3})
+        .addNode("test.gate", {{}, {}, {}})
+        .addNode("cpu.image_to_tensor", {{}, {"host_in"}, CpuImageToTensorOptions{config.preprocess}})
+        .addNode("cuda.upload", {{"host_in"}, {"dev_in"}, {}})
+        .setModelInput("dev_in");
+
+    auto engine = InferenceEngine::create(config, builder.build(registry));
+    engine->start();
+
+    const cv::Mat img(2, 2, CV_8UC3, cv::Scalar::all(7));
+    auto in_flight = engine->submit(img);
+    ASSERT_TRUE(gate.waitForEntries(1));
+    auto queued = engine->submit(img);
+
+    const auto begin = std::chrono::steady_clock::now();
+    EXPECT_THROW((void)engine->infer(img, std::chrono::milliseconds(40)), irt::Exception);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin);
+    EXPECT_LT(elapsed.count(), 500);
+
+    gate.release();
+    (void)in_flight.get();
+    (void)queued.get();
+    engine->shutdown();
+    std::error_code ec;
+    std::filesystem::remove(engine_file, ec);
+}
+
 } // namespace

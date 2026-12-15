@@ -640,6 +640,7 @@ std::shared_ptr<const PipelinePlan> PipelineBuilder::build(std::shared_ptr<Opera
     sorted.reserve(sorted_indices.size());
     std::unordered_set<std::string> cpu_consumed_model_outputs;
     std::unordered_set<std::string> cpu_consumed_results;
+    std::unordered_set<std::string> postprocess_tensors;
     bool                            has_cpu_postprocess = false;
     for (const size_t index : sorted_indices)
     {
@@ -664,6 +665,22 @@ std::shared_ptr<const PipelinePlan> PipelineBuilder::build(std::shared_ptr<Opera
                 {
                     cpu_consumed_results.insert(input.substr(std::string("result.").size()));
                 }
+                else
+                {
+                    const auto prod = producer.find(input);
+                    if (prod == producer.end() || contracts[prod->second].stage != PipelineStage::CPU_POSTPROCESS)
+                    {
+                        throw irt::Exception(
+                            irt::Status::ERROR_INVALID_ARGUMENT,
+                            "CPU postprocess input '%s' must be produced by a CPU_POSTPROCESS node, model.*, or result.*",
+                            input.c_str());
+                    }
+                    postprocess_tensors.insert(input);
+                }
+            }
+            for (const auto &output : node.config.outputs)
+            {
+                postprocess_tensors.insert(output);
             }
         }
     }
@@ -693,14 +710,16 @@ std::shared_ptr<const PipelinePlan> PipelineBuilder::build(std::shared_ptr<Opera
     registry->freeze();
     return std::shared_ptr<const PipelinePlan>(new PipelinePlan(
         std::move(registry), tensors_, std::move(sorted), std::move(results), output_mode,
-        std::move(model_outputs), std::move(cpu_consumed_model_outputs), model_input_, std::move(model_inputs)));
+        std::move(model_outputs), std::move(cpu_consumed_model_outputs), std::move(postprocess_tensors),
+        model_input_, std::move(model_inputs)));
 }
 
 PipelinePlan::PipelinePlan(std::shared_ptr<const OperatorRegistry>     registry,
                            std::unordered_map<std::string, TensorDesc> tensors, std::vector<Node> nodes,
                            std::vector<ResultBinding> results, const ModelOutputMode model_output_mode,
                            std::vector<ModelOutputBinding> model_outputs,
-                           std::unordered_set<std::string> cpu_consumed_model_outputs, std::string model_input,
+                           std::unordered_set<std::string> cpu_consumed_model_outputs,
+                           std::unordered_set<std::string> postprocess_tensors, std::string model_input,
                            std::vector<ModelInputBinding> model_inputs)
     : registry_(std::move(registry))
     , tensors_(std::move(tensors))
@@ -709,6 +728,7 @@ PipelinePlan::PipelinePlan(std::shared_ptr<const OperatorRegistry>     registry,
     , model_output_mode_(model_output_mode)
     , model_outputs_(std::move(model_outputs))
     , cpu_consumed_model_outputs_(std::move(cpu_consumed_model_outputs))
+    , postprocess_tensors_(std::move(postprocess_tensors))
     , model_input_(std::move(model_input))
     , model_inputs_(std::move(model_inputs))
 {
@@ -753,6 +773,11 @@ const std::vector<PipelinePlan::ModelOutputBinding> &PipelinePlan::modelOutputs(
 const std::unordered_set<std::string> &PipelinePlan::cpuConsumedModelOutputs() const noexcept
 {
     return cpu_consumed_model_outputs_;
+}
+
+const std::unordered_set<std::string> &PipelinePlan::postprocessTensors() const noexcept
+{
+    return postprocess_tensors_;
 }
 
 const std::string &PipelinePlan::modelInput() const noexcept

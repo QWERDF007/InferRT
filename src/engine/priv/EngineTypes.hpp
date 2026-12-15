@@ -1,14 +1,13 @@
 #pragma once
 
 #include "EngineRuntimePlan.hpp"
-#include "../../internal/CudaDeviceScope.hpp"
 
-#include <cuda_runtime_api.h>
+#if INFERRT_ENABLE_CUDA
+#    include <cuda_runtime_api.h>
+#endif
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/engine/InferenceEngine.hpp>
 #include <inferrt/engine/Pipeline.hpp>
-#include <inferrt/model/Buffers.hpp>
-#include <inferrt/model/Utils.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -16,6 +15,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <future>
 #include <memory>
@@ -77,10 +77,75 @@ inline void recordLatency(StageLatencySnapshot &snapshot, const uint64_t microse
     ++snapshot.histogram[bucket];
 }
 
+#if INFERRT_ENABLE_CUDA
+inline void checkEngineCuda(const cudaError_t status, const char *operation)
+{
+    if (status != cudaSuccess)
+    {
+        throw irt::Exception(irt::Status::ERROR_INTERNAL, "%s failed: %s", operation, cudaGetErrorString(status));
+    }
+}
+
+inline void setEngineCudaDevice(const int device_id)
+{
+    checkEngineCuda(cudaSetDevice(device_id), "cudaSetDevice");
+}
+
+class EngineCudaDeviceScope final
+{
+public:
+    struct Cleanup {};
+
+    explicit EngineCudaDeviceScope(const int device)
+    {
+        checkEngineCuda(select(device), "Select CUDA device");
+    }
+
+    EngineCudaDeviceScope(const int device, Cleanup) noexcept
+    {
+        (void)select(device);
+    }
+
+    ~EngineCudaDeviceScope()
+    {
+        if (restore_ >= 0)
+        {
+            (void)cudaSetDevice(restore_);
+        }
+    }
+
+    EngineCudaDeviceScope(const EngineCudaDeviceScope &)            = delete;
+    EngineCudaDeviceScope &operator=(const EngineCudaDeviceScope &) = delete;
+
+private:
+    cudaError_t select(const int device) noexcept
+    {
+        if (device < 0)
+        {
+            return cudaSuccess;
+        }
+        int previous = -1;
+        auto status  = cudaGetDevice(&previous);
+        if (status != cudaSuccess || previous == device)
+        {
+            return status;
+        }
+        status = cudaSetDevice(device);
+        if (status == cudaSuccess)
+        {
+            restore_ = previous;
+        }
+        return status;
+    }
+
+    int restore_{-1};
+};
+
 inline bool isFatalCudaError(const cudaError_t error)
 {
     return error == cudaErrorContextIsDestroyed || error == cudaErrorIllegalAddress || error == cudaErrorLaunchFailure;
 }
+#endif // INFERRT_ENABLE_CUDA
 
 /**
  * @brief 将流水线中声明的单请求或含 batch 维度的输入形状解析为指定 batch 大小的运行时形状。
@@ -268,8 +333,9 @@ public:
         return *this;
     }
 
-    void allocate(const size_t bytes, const int device_id, cudaStream_t stream)
+    void allocate(const size_t bytes, const int device_id, StreamHandle stream)
     {
+#if INFERRT_ENABLE_CUDA
         if (bytes == 0 || device_id < 0 || stream == nullptr)
         {
             throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
@@ -278,8 +344,8 @@ public:
         reset();
 
         int previous_device = -1;
-        irt::model::checkCuda(cudaGetDevice(&previous_device), "cudaGetDevice(DeviceArena)");
-        irt::model::checkCuda(cudaSetDevice(device_id), "cudaSetDevice(DeviceArena)");
+        checkEngineCuda(cudaGetDevice(&previous_device), "cudaGetDevice(DeviceArena)");
+        checkEngineCuda(cudaSetDevice(device_id), "cudaSetDevice(DeviceArena)");
 
         void *candidate = nullptr;
         const auto allocation_status = cudaMallocAsync(&candidate, bytes, stream);
@@ -305,10 +371,17 @@ public:
         device_id_ = device_id;
         stream_    = stream;
         (void)cudaSetDevice(previous_device);
+#else
+        (void)bytes;
+        (void)device_id;
+        (void)stream;
+        throw irt::Exception(irt::Status::ERROR_NOT_IMPLEMENTED, "CUDA DeviceArena is unavailable in a CPU-only build");
+#endif
     }
 
     void reset() noexcept
     {
+#if INFERRT_ENABLE_CUDA
         if (data_ == nullptr)
         {
             return;
@@ -331,6 +404,7 @@ public:
         {
             (void)cudaSetDevice(previous_device);
         }
+#endif
         data_      = nullptr;
         bytes_     = 0;
         device_id_ = -1;
@@ -340,13 +414,13 @@ public:
     [[nodiscard]] void *data() const noexcept { return data_; }
     [[nodiscard]] size_t size() const noexcept { return bytes_; }
     [[nodiscard]] int deviceId() const noexcept { return device_id_; }
-    [[nodiscard]] cudaStream_t stream() const noexcept { return stream_; }
+    [[nodiscard]] StreamHandle stream() const noexcept { return stream_; }
 
 private:
     void          *data_{nullptr};
     size_t         bytes_{0};
     int            device_id_{-1};
-    cudaStream_t   stream_{nullptr};
+    StreamHandle   stream_{nullptr};
 };
 
 enum class FailureKind
@@ -404,34 +478,138 @@ class HostStorageBuffer final
 public:
     explicit HostStorageBuffer(const bool pinned = true,
                                const irt::TensorDataType type = irt::TensorDataType::U8) noexcept
+#if INFERRT_ENABLE_CUDA
         : pinned_(pinned)
-        , pinned_buf_(type)
-        , host_buf_(type)
+#else
+        : pinned_(false)
+#endif
+        , type_(type)
     {
+#if !INFERRT_ENABLE_CUDA
+        (void)pinned;
+#endif
+    }
+
+    ~HostStorageBuffer() noexcept { reset(); }
+
+    HostStorageBuffer(const HostStorageBuffer &)            = delete;
+    HostStorageBuffer &operator=(const HostStorageBuffer &) = delete;
+
+    HostStorageBuffer(HostStorageBuffer &&other) noexcept
+        : pinned_(other.pinned_)
+        , type_(other.type_)
+        , size_(other.size_)
+        , capacity_(other.capacity_)
+        , pinned_data_(other.pinned_data_)
+        , host_buf_(std::move(other.host_buf_))
+    {
+        other.pinned_data_ = nullptr;
+        other.size_        = 0;
+        other.capacity_    = 0;
+    }
+
+    HostStorageBuffer &operator=(HostStorageBuffer &&other) noexcept
+    {
+        if (this != &other)
+        {
+            reset();
+            pinned_            = other.pinned_;
+            type_              = other.type_;
+            size_              = other.size_;
+            capacity_          = other.capacity_;
+            pinned_data_       = other.pinned_data_;
+            host_buf_          = std::move(other.host_buf_);
+            other.pinned_data_ = nullptr;
+            other.size_        = 0;
+            other.capacity_    = 0;
+        }
+        return *this;
     }
 
     void resize(const size_t elements, const irt::TensorDataType type)
     {
+        if (elements == 0)
+        {
+            if (type != type_)
+            {
+                reset();
+            }
+            type_ = type;
+            size_ = 0;
+            return;
+        }
+        if (type == type_ && elements <= capacity_)
+        {
+            size_ = elements;
+            return;
+        }
+        const size_t bytes = irt::checkedSizeMul(elements, irt::dataTypeSize(type), "HostStorageBuffer bytes");
         if (pinned_)
         {
-            pinned_buf_.resize(elements, type);
+#if INFERRT_ENABLE_CUDA
+            void *new_data = nullptr;
+            if (cudaHostAlloc(&new_data, bytes, cudaHostAllocDefault) != cudaSuccess)
+            {
+                cudaGetLastError();
+                throw irt::Exception(irt::Status::ERROR_OUT_OF_MEMORY, "Failed to allocate %zu pinned bytes", bytes);
+            }
+            reset();
+            pinned_data_ = new_data;
+#endif
         }
         else
         {
-            host_buf_.resize(elements, type);
+            host_buf_.resize(bytes);
         }
+        size_     = elements;
+        capacity_ = elements;
+        type_     = type;
     }
 
-    [[nodiscard]] void       *data() noexcept { return pinned_ ? pinned_buf_.data() : host_buf_.data(); }
-    [[nodiscard]] const void *data() const noexcept { return pinned_ ? pinned_buf_.data() : host_buf_.data(); }
-    [[nodiscard]] size_t      size() const noexcept { return pinned_ ? pinned_buf_.size() : host_buf_.size(); }
-    [[nodiscard]] size_t      capacity() const noexcept { return pinned_ ? pinned_buf_.capacity() : host_buf_.capacity(); }
-    [[nodiscard]] bool        isPinned() const noexcept { return pinned_; }
+    void reset() noexcept
+    {
+#if INFERRT_ENABLE_CUDA
+        if (pinned_data_ != nullptr)
+        {
+            cudaFreeHost(pinned_data_);
+            pinned_data_ = nullptr;
+        }
+#endif
+        host_buf_.clear();
+        host_buf_.shrink_to_fit();
+        size_     = 0;
+        capacity_ = 0;
+    }
+
+    [[nodiscard]] void *data() noexcept
+    {
+        if (pinned_)
+        {
+            return pinned_data_;
+        }
+        return host_buf_.empty() ? nullptr : host_buf_.data();
+    }
+
+    [[nodiscard]] const void *data() const noexcept
+    {
+        if (pinned_)
+        {
+            return pinned_data_;
+        }
+        return host_buf_.empty() ? nullptr : host_buf_.data();
+    }
+
+    [[nodiscard]] size_t size() const noexcept { return size_; }
+    [[nodiscard]] size_t capacity() const noexcept { return capacity_; }
+    [[nodiscard]] bool   isPinned() const noexcept { return pinned_; }
 
 private:
-    bool                         pinned_{true};
-    irt::model::PinnedHostBuffer pinned_buf_;
-    irt::model::HostBuffer       host_buf_;
+    bool                   pinned_{false};
+    irt::TensorDataType    type_{irt::TensorDataType::U8};
+    size_t                 size_{0};
+    size_t                 capacity_{0};
+    void                  *pinned_data_{nullptr};
+    std::vector<std::byte> host_buf_{};
 };
 
 struct InputTicket
@@ -444,6 +622,7 @@ struct OutputTicket
 {
     std::vector<HostStorageBuffer>                     model_outputs;
     std::unordered_map<std::string, HostStorageBuffer> result_outputs;
+    std::unordered_map<std::string, HostStorageBuffer> postprocess_tensors;
 };
 
 struct ModelOutputPlan
@@ -501,7 +680,8 @@ struct Slot
             context.reset();
             return;
         }
-        irt::model::internal::CudaDeviceScope scope(device_id, irt::model::internal::CudaDeviceScope::Cleanup{});
+#if INFERRT_ENABLE_CUDA
+        EngineCudaDeviceScope scope(device_id, EngineCudaDeviceScope::Cleanup{});
         context.reset();
         device_arena.reset();
         if (h2d_done != nullptr)
@@ -528,6 +708,9 @@ struct Slot
         {
             cudaStreamDestroy(d2h_stream);
         }
+#else
+        context.reset();
+#endif
     }
 
     int                                              device_id;
@@ -543,12 +726,12 @@ struct Slot
     };
     std::vector<InputBinding> model_inputs;
     std::vector<irt::TensorInfo>                      output_infos;
-    cudaStream_t                                     h2d_stream{nullptr};
-    cudaStream_t                                     compute_stream{nullptr};
-    cudaStream_t                                     d2h_stream{nullptr};
-    cudaEvent_t                                      h2d_done{nullptr};
-    cudaEvent_t                                      compute_done{nullptr};
-    cudaEvent_t                                      d2h_done{nullptr};
+    StreamHandle                                     h2d_stream{nullptr};
+    StreamHandle                                     compute_stream{nullptr};
+    StreamHandle                                     d2h_stream{nullptr};
+    EventHandle                                      h2d_done{nullptr};
+    EventHandle                                      compute_done{nullptr};
+    EventHandle                                      d2h_done{nullptr};
     DeviceArena                                      device_arena;
     size_t                                           device_arena_bytes{0};
     int                                              capacity_batch{0};

@@ -597,7 +597,15 @@ InferenceEngine::Impl::SubmittedRequest InferenceEngine::Impl::submit(cv::Mat &&
 
 InferenceResult InferenceEngine::Impl::infer(const cv::Mat &image, const std::chrono::milliseconds timeout)
 {
-    auto submitted = submit(image, {}, {});
+    if (timeout < std::chrono::milliseconds::zero())
+    {
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "Request timeout must not be negative");
+    }
+    RequestOptions options;
+    options.deadline = timeout > std::chrono::milliseconds::zero()
+                         ? std::chrono::duration_cast<std::chrono::microseconds>(timeout)
+                         : std::chrono::microseconds{1};
+    auto submitted = submit(image, {}, std::move(options));
     auto future    = std::move(submitted.future);
     if (future.wait_for(timeout) != std::future_status::ready)
     {

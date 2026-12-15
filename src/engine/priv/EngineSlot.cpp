@@ -1,9 +1,6 @@
 #include "EngineSlot.hpp"
 
-#include <CudaDeviceScope.hpp>
-#include <cuda_runtime_api.h>
 #include <inferrt/core/Exception.hpp>
-#include <inferrt/model/Utils.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -12,8 +9,6 @@
 #include <utility>
 
 namespace irt::engine::priv {
-
-using irt::model::internal::CudaDeviceScope;
 
 void initializeEngineSlot(Slot &slot, const EngineConfig &config,
                           const std::shared_ptr<const PipelinePlan> &pipeline,
@@ -66,6 +61,10 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
     slot.uses_cuda            = !host_domain || input_download;
     if (!host_domain && input_download)
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "Input download requires a host model");
+#if !INFERRT_ENABLE_CUDA
+    if (slot.uses_cuda)
+        throw Exception(Status::ERROR_NOT_IMPLEMENTED, "CUDA execution is unavailable in a CPU-only build");
+#endif
     if (host_domain)
     {
         for (const auto &node : pipeline->nodes())
@@ -84,26 +83,28 @@ void initializeEngineSlot(Slot &slot, const EngineConfig &config,
                                  "Host execution plan does not support CUDA device result bindings");
         }
     }
-    CudaDeviceScope scope(slot.uses_cuda ? slot.device_id : -1);
+#if INFERRT_ENABLE_CUDA
+    EngineCudaDeviceScope scope(slot.uses_cuda ? slot.device_id : -1);
     if (slot.uses_cuda)
     {
-        irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.compute_stream, cudaStreamNonBlocking),
-                              "cudaStreamCreate(compute)");
+        checkEngineCuda(cudaStreamCreateWithFlags(&slot.compute_stream, cudaStreamNonBlocking),
+                        "cudaStreamCreate(compute)");
         if (!host_domain)
         {
-            irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.h2d_stream, cudaStreamNonBlocking),
-                                  "cudaStreamCreate(h2d)");
-            irt::model::checkCuda(cudaStreamCreateWithFlags(&slot.d2h_stream, cudaStreamNonBlocking),
-                                  "cudaStreamCreate(d2h)");
-            irt::model::checkCuda(
+            checkEngineCuda(cudaStreamCreateWithFlags(&slot.h2d_stream, cudaStreamNonBlocking),
+                            "cudaStreamCreate(h2d)");
+            checkEngineCuda(cudaStreamCreateWithFlags(&slot.d2h_stream, cudaStreamNonBlocking),
+                            "cudaStreamCreate(d2h)");
+            checkEngineCuda(
                 cudaEventCreateWithFlags(&slot.h2d_done, cudaEventDisableTiming | cudaEventBlockingSync),
                 "cudaEventCreate(h2d)");
-            irt::model::checkCuda(cudaEventCreateWithFlags(&slot.compute_done, cudaEventDisableTiming),
-                                  "cudaEventCreate(compute)");
+            checkEngineCuda(cudaEventCreateWithFlags(&slot.compute_done, cudaEventDisableTiming),
+                            "cudaEventCreate(compute)");
         }
-        irt::model::checkCuda(cudaEventCreateWithFlags(&slot.d2h_done, cudaEventDisableTiming | cudaEventBlockingSync),
-                              "cudaEventCreate(d2h)");
+        checkEngineCuda(cudaEventCreateWithFlags(&slot.d2h_done, cudaEventDisableTiming | cudaEventBlockingSync),
+                        "cudaEventCreate(d2h)");
     }
+#endif
 
     slot.context        = slot.runtime_plan->createSession();
     slot.capacity_batch = fixed_batch_size > 0 ? fixed_batch_size : config.max_batch_size;

@@ -1,12 +1,14 @@
 #include <inferrt/vision/CpuImagePreprocessor.hpp>
 #include <inferrt/core/Exception.hpp>
-#include <inferrt/cvcuda/ImagePreprocess.hpp>
-#include <inferrt/cvcuda/OpCvtColor.h>
-#include <inferrt/cvcuda/OpLetterBox.h>
-#include <inferrt/cvcuda/OpNormalize.h>
-#include <inferrt/cvcuda/OpResize.h>
+#if INFERRT_ENABLE_CUDA
+#    include <cuda_runtime_api.h>
+#    include <inferrt/cvcuda/ImagePreprocess.hpp>
+#    include <inferrt/cvcuda/OpCvtColor.h>
+#    include <inferrt/cvcuda/OpLetterBox.h>
+#    include <inferrt/cvcuda/OpNormalize.h>
+#    include <inferrt/cvcuda/OpResize.h>
+#endif
 #include <inferrt/engine/BuiltinOperators.hpp>
-#include <inferrt/model/Utils.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include <algorithm>
@@ -40,6 +42,15 @@ TensorView &output(OperatorContext &context, const std::string &name)
     return found->second;
 }
 
+#if INFERRT_ENABLE_CUDA
+void checkCudaOp(const cudaError_t status, const char *operation)
+{
+    if (status != cudaSuccess)
+    {
+        throw irt::Exception(irt::Status::ERROR_INTERNAL, "%s failed: %s", operation, cudaGetErrorString(status));
+    }
+}
+
 void requireStatus(const IRTStatus status, const char *name)
 {
     if (status != IRT_SUCCESS)
@@ -50,6 +61,7 @@ void requireStatus(const IRTStatus status, const char *name)
 
 using vision::preprocessInterpolation;
 using vision::preprocessColorConversion;
+#endif
 
 template<typename T>
 const T &parameters(const NodeConfig &config, const char *operator_type)
@@ -322,6 +334,7 @@ private:
     vision::CpuImagePreprocessor writer_;
 };
 
+#if INFERRT_ENABLE_CUDA
 class UploadOperator final : public IOperator
 {
 public:
@@ -359,10 +372,10 @@ public:
                                  "cuda.upload runtime tensor size (%zu) exceeds capacity (%zu)", copy_bytes,
                                  source.bytes_per_request);
         }
-        irt::model::checkCuda(cudaMemcpyAsync(destination.dataForRequest(context.request_index),
-                                              source.dataForRequest(context.request_index), copy_bytes,
-                                              cudaMemcpyHostToDevice, context.stream),
-                              "cudaMemcpyAsync(pipeline H2D)");
+        checkCudaOp(cudaMemcpyAsync(destination.dataForRequest(context.request_index),
+                                    source.dataForRequest(context.request_index), copy_bytes,
+                                    cudaMemcpyHostToDevice, context.stream),
+                    "cudaMemcpyAsync(pipeline H2D)");
         if (src_desc.shape != destination.desc.shape)
         {
             context.setRuntimeShape(output_, src_desc.shape);
@@ -468,11 +481,11 @@ public:
         const auto source_offset = irt::checkedSizeAdd(
             irt::checkedSizeMul(top, source_row_bytes, "center crop source row offset"),
             irt::checkedSizeMul(left, channels, "center crop source column offset"), "center crop source offset");
-        irt::model::checkCuda(cudaMemcpy2DAsync(destination_data, destination_row_bytes, source_data + source_offset,
-                                                source_row_bytes, destination_row_bytes,
-                                                static_cast<size_t>(destination.desc.height()),
-                                                cudaMemcpyDeviceToDevice, context.stream),
-                              "cudaMemcpy2DAsync(center crop)");
+        checkCudaOp(cudaMemcpy2DAsync(destination_data, destination_row_bytes, source_data + source_offset,
+                                      source_row_bytes, destination_row_bytes,
+                                      static_cast<size_t>(destination.desc.height()),
+                                      cudaMemcpyDeviceToDevice, context.stream),
+                    "cudaMemcpy2DAsync(center crop)");
     }
 
 private:
@@ -769,7 +782,7 @@ public:
             || src.bytes_per_request != dst.bytes_per_request || src.capacity_batch < ctx.actual_batch
             || dst.capacity_batch < ctx.actual_batch)
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "Incompatible download bindings");
-        model::checkCuda(
+        checkCudaOp(
             cudaMemcpyAsync(dst.data, src.data,
                             checkedSizeMul(src.bytes_per_request, size_t(ctx.actual_batch), "Prepared input bytes"),
                             cudaMemcpyDeviceToHost, ctx.stream),
@@ -841,6 +854,7 @@ private:
     std::string output_;
     LetterBoxOptions options_{};
 };
+#endif // INFERRT_ENABLE_CUDA
 
 void registerOrThrow(OperatorRegistry &registry, const char *type, OperatorContract contract,
                      OperatorCreator creator, OperatorValidator validator = nullptr)
@@ -923,6 +937,7 @@ void registerBuiltinOperators(OperatorRegistry &registry)
             }
         });
 
+#if INFERRT_ENABLE_CUDA
     registerOrThrow(registry, "cvcuda.image_preprocess", {ExecutionKind::CUDA, PipelineStage::CUDA_PREPROCESS, 1, 1},
         [](const NodeConfig &cfg) { return std::make_unique<ImagePreprocessOperator>(cfg); },
         [](const NodeConfig &cfg) { parameters<PreprocessSpec>(cfg, "cvcuda.image_preprocess").validate(); });
@@ -1024,6 +1039,7 @@ void registerBuiltinOperators(OperatorRegistry &registry)
              const auto &options = parameters<LetterBoxOptions>(config, "cvcuda.letterbox");
              options.preprocess.validate();
          });
+#endif // INFERRT_ENABLE_CUDA
 }
 
 } // namespace irt::engine

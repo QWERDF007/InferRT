@@ -3,7 +3,6 @@
 #include "EngineTypes.hpp"
 #include "EngineRuntimePlan.hpp"
 
-#include <cuda_runtime_api.h>
 #include <inferrt/engine/BuiltinOperators.hpp>
 #include <inferrt/engine/InferenceEngine.hpp>
 
@@ -19,7 +18,7 @@ namespace irt::engine::priv {
 void executePipelineStage(const Slot &slot,
                           const std::vector<PipelinePlan::Node>         &nodes,
                           PipelineStage stage, BatchState &batch, int device_id,
-                          cudaStream_t stream, TensorViewMap &tensors, ResultMap &results);
+                          StreamHandle stream, TensorViewMap &tensors, ResultMap &results);
 
 void executeCpuPreprocessRequest(const std::vector<std::unique_ptr<IOperator>> &operators,
                                  const std::vector<PipelinePlan::Node>         &nodes,

@@ -41,6 +41,22 @@ const Json *first(std::initializer_list<const Json *> values)
     return nullptr;
 }
 
+void rejectUnknownKeys(const Json &object, std::string_view section_name,
+                       std::initializer_list<std::string_view> allowed)
+{
+    for (auto it = object.MemberBegin(); it != object.MemberEnd(); ++it)
+    {
+        const std::string_view key(it->name.GetString(), it->name.GetStringLength());
+        if (std::find(allowed.begin(), allowed.end(), key) == allowed.end())
+        {
+            throw Exception(Status::ERROR_INVALID_ARGUMENT,
+                            "Unknown engine configuration key '%.*s' in section '%.*s'",
+                            static_cast<int>(key.size()), key.data(),
+                            static_cast<int>(section_name.size()), section_name.data());
+        }
+    }
+}
+
 template<class T>
 T scalar(const Json &value)
 {
@@ -93,8 +109,20 @@ void read(const Json *value, E &target, std::initializer_list<std::pair<std::str
 
 void readPreprocess(const Json &input, const Json &p, PreprocessSpec &spec)
 {
+    rejectUnknownKeys(input, "input",
+                      {"width", "height", "channels", "source_channels", "src_color", "source_color", "dst_color",
+                       "destination_color", "mean", "stddev", "std", "source_width", "source_height",
+                       "max_source_width", "max_source_height", "pad_value", "scale", "output_layout", "output_dtype"});
+    rejectUnknownKeys(p, "preprocess",
+                      {"input_channels", "channels", "source_channels", "src_color", "source_color", "dst_color",
+                       "destination_color", "mean", "stddev", "std", "backend", "interpolation", "padding_mode",
+                       "padding", "letterbox", "padding_alignment", "alignment", "source_width", "source_height",
+                       "max_source_width", "max_source_height", "pad_value", "pad_after_normalize",
+                       "padding_after_normalize", "scale", "output_layout", "output_dtype", "normalize", "output"});
     const auto &normalize = section(p, "normalize");
     const auto &output = section(p, "output");
+    rejectUnknownKeys(normalize, "preprocess.normalize", {"mean", "stddev", "std", "scale"});
+    rejectUnknownKeys(output, "preprocess.output", {"layout", "dtype"});
     read(field(input, "width"), spec.input_width);
     read(field(input, "height"), spec.input_height);
     read(first({field(p, "input_channels"), field(p, "channels"), field(input, "channels")}), spec.input_channels);
@@ -162,7 +190,9 @@ EngineConfig EngineConfig::load(const std::filesystem::path &path)
 {
     const auto root = internal::json::parseJsonFile(path);
     if (!root.IsObject()) throw Exception(Status::ERROR_INVALID_ARGUMENT, "Engine configuration must be an object");
+    rejectUnknownKeys(root, "root", {"model", "input", "preprocess", "batch", "runtime"});
     const auto &model = section(root, "model");
+    rejectUnknownKeys(model, "model", {"name", "engine", "output_tensors", "feature_tensors", "feature_only", "runtime"});
     EngineConfig config;
     read(field(model, "name"), config.model_name);
     std::string engine;
@@ -182,6 +212,7 @@ EngineConfig EngineConfig::load(const std::filesystem::path &path)
     readPreprocess(section(root, "input"), section(root, "preprocess"), config.preprocess);
     if (!field(root, "batch")) throw Exception(Status::ERROR_INVALID_ARGUMENT, "Missing batch configuration");
     const auto &batch = section(root, "batch");
+    rejectUnknownKeys(batch, "batch", {"min", "opt", "max", "max_wait_us"});
     read(field(batch, "min"), config.min_batch_size);
     config.opt_batch_size = config.min_batch_size;
     read(field(batch, "opt"), config.opt_batch_size);
@@ -190,6 +221,11 @@ EngineConfig EngineConfig::load(const std::filesystem::path &path)
     if (const auto *wait = field(batch, "max_wait_us")) config.max_wait = std::chrono::microseconds(scalar<int64_t>(*wait));
 
     const auto &r = section(root, "runtime");
+    rejectUnknownKeys(r, "runtime",
+                      {"execution_slots", "queue_capacity", "queue_policy", "cpu_preprocess_workers",
+                       "cpu_postprocess_workers", "pinned_input_tickets", "pinned_output_tickets",
+                       "pinned_memory_limit_bytes", "device_memory_limit_bytes", "fault_history_capacity",
+                       "device_ids", "preferred_batch_sizes", "static_batch_policy"});
     read(field(r, "execution_slots"), config.execution_slots);
     read(field(r, "queue_capacity"), config.queue_capacity);
     read(field(r, "queue_policy"), config.queue_policy, {{"reject", QueuePolicy::Reject}, {"block", QueuePolicy::Block},
@@ -223,6 +259,18 @@ void EngineConfig::validate(const bool require_engine_file) const
     const auto &preprocess_spec = preprocessSpec();
     preprocess_spec.validate();
     runtime.validate();
+#if !INFERRT_ENABLE_CUDA
+    if (!runtime.isCpu())
+    {
+        throw irt::Exception(irt::Status::ERROR_NOT_IMPLEMENTED,
+                             "GPU runtime execution is unavailable in a CPU-only build");
+    }
+    if (preprocess_spec.backend == PreprocessBackend::CUDA)
+    {
+        throw irt::Exception(irt::Status::ERROR_NOT_IMPLEMENTED,
+                             "CUDA preprocessing is unavailable in a CPU-only build");
+    }
+#endif
 
     if (model_name.empty())
     {

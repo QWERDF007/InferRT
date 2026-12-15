@@ -1,6 +1,8 @@
 
 #include <inferrt/core/Exception.hpp>
-#include <inferrt/cvcuda/ImagePreprocess.hpp>
+#if INFERRT_ENABLE_CUDA
+#    include <inferrt/cvcuda/ImagePreprocess.hpp>
+#endif
 #include <inferrt/engine/BuiltinOperators.hpp>
 
 #include <algorithm>
@@ -29,14 +31,20 @@ std::shared_ptr<const PipelinePlan> makeImagePipeline(const irt::PreprocessSpec 
             builder.addNode("cpu.image_to_tensor", {{}, {"model_input"}, CpuImageToTensorOptions{preprocess}});
             return builder.build(std::move(registry));
         }
+#if INFERRT_ENABLE_CUDA
         builder.addTensor("host_input",
                           TensorDesc(TensorDataType::F32, TensorLayout::NCHW, MemoryKind::HOST, preprocess.input_width,
                                      preprocess.input_height, preprocess.input_channels));
         builder.addNode("cpu.image_to_tensor", {{}, {"host_input"}, CpuImageToTensorOptions{preprocess}});
         builder.addNode("cuda.upload", {{"host_input"}, {"model_input"}, {}});
         return builder.build(std::move(registry));
+#else
+        throw irt::Exception(irt::Status::ERROR_NOT_IMPLEMENTED,
+                             "Device model input is unavailable in a CPU-only build");
+#endif
     }
 
+#if INFERRT_ENABLE_CUDA
     const bool dynamic_source = (preprocess.source_width == 0 && preprocess.source_height == 0);
     const int  buf_width      = dynamic_source ? preprocess.max_source_width : preprocess.source_width;
     const int  buf_height     = dynamic_source ? preprocess.max_source_height : preprocess.source_height;
@@ -68,6 +76,10 @@ std::shared_ptr<const PipelinePlan> makeImagePipeline(const irt::PreprocessSpec 
     if (download)
         builder.addNode("cuda.download_input", {{target}, {"model_input"}, {}});
     return builder.build(std::move(registry));
+#else
+    throw irt::Exception(irt::Status::ERROR_NOT_IMPLEMENTED,
+                         "CUDA preprocessing is unavailable in a CPU-only build");
+#endif
 }
 
 } // namespace irt::engine

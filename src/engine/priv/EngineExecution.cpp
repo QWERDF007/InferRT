@@ -1,8 +1,6 @@
 #include "EngineExecution.hpp"
 
-#include <cuda_runtime_api.h>
 #include <inferrt/core/Exception.hpp>
-#include <inferrt/model/Utils.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -11,7 +9,7 @@
 namespace irt::engine::priv {
 
 void executePipelineStage(const Slot &slot, const std::vector<PipelinePlan::Node> &nodes, const PipelineStage stage,
-                          BatchState &batch, const int device_id, const cudaStream_t stream, TensorViewMap &tensors,
+                          BatchState &batch, const int device_id, const StreamHandle stream, TensorViewMap &tensors,
                           ResultMap &results)
 {
     for (size_t node_index = 0; node_index < nodes.size(); ++node_index)
@@ -86,6 +84,12 @@ void executeCpuPreprocessRequest(const std::vector<std::unique_ptr<IOperator>> &
 
 void dispatchGpuBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pipeline)
 {
+#if !INFERRT_ENABLE_CUDA
+    (void)slot;
+    (void)batch;
+    (void)pipeline;
+    throw irt::Exception(irt::Status::ERROR_NOT_IMPLEMENTED, "GPU batch execution is unavailable in a CPU-only build");
+#else
     if (batch->actual_batch > 0 && batch->request_tensor_shapes.size() < static_cast<size_t>(batch->actual_batch))
     {
         batch->request_tensor_shapes.resize(static_cast<size_t>(batch->actual_batch));
@@ -96,7 +100,7 @@ void dispatchGpuBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pip
         tensors.emplace(name, view);
     }
     ResultMap ignored;
-    irt::model::setCudaDevice(slot.device_id);
+    setEngineCudaDevice(slot.device_id);
     executePipelineStage(slot, pipeline.nodes(), PipelineStage::H2D, *batch, slot.device_id, slot.h2d_stream,
                          tensors, ignored);
 
@@ -112,7 +116,7 @@ void dispatchGpuBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pip
             const bool early_copy = all_external && input.view.desc.memory_kind == MemoryKind::PINNED_HOST;
             if (early_copy != early) continue;
             if (input.ready)
-                irt::model::checkCuda(cudaStreamWaitEvent(stream, input.ready, 0), "wait external input");
+                checkEngineCuda(cudaStreamWaitEvent(stream, input.ready, 0), "wait external input");
             const auto &view = input.view;
             if (batch->execution_batch == 1 && view.desc.memory_kind == MemoryKind::DEVICE &&
                 reinterpret_cast<std::uintptr_t>(view.data) % kDeviceAlignment == 0)
@@ -124,7 +128,7 @@ void dispatchGpuBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pip
                 const auto kind = view.desc.memory_kind == MemoryKind::DEVICE ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice;
                 auto *dst = destination.dataForRequest(i);
                 if (!dst) throw irt::Exception(irt::Status::ERROR_INTERNAL, "External input exceeds slot capacity: %s", pipeline_name.c_str());
-                irt::model::checkCuda(cudaMemcpyAsync(dst, view.data,
+                checkEngineCuda(cudaMemcpyAsync(dst, view.data,
                     view.bytes_per_request, kind, stream), "gather external model input");
             }
         }
@@ -132,8 +136,8 @@ void dispatchGpuBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pip
     if (all_external)
         for (const auto &binding : slot.model_inputs)
             gather(binding.tensor_name, tensors.at(binding.tensor_name), slot.h2d_stream, true);
-    irt::model::checkCuda(cudaEventRecord(slot.h2d_done, slot.h2d_stream), "cudaEventRecord(H2D)");
-    irt::model::checkCuda(cudaStreamWaitEvent(slot.compute_stream, slot.h2d_done, 0), "cudaStreamWaitEvent(H2D)");
+    checkEngineCuda(cudaEventRecord(slot.h2d_done, slot.h2d_stream), "cudaEventRecord(H2D)");
+    checkEngineCuda(cudaStreamWaitEvent(slot.compute_stream, slot.h2d_done, 0), "cudaStreamWaitEvent(H2D)");
     executePipelineStage(slot, pipeline.nodes(), PipelineStage::CUDA_PREPROCESS, *batch, slot.device_id,
                          slot.compute_stream, tensors, ignored);
 
@@ -159,8 +163,8 @@ void dispatchGpuBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pip
                 throw irt::Exception(irt::Status::ERROR_INTERNAL,
                                      "Model input padding exceeds device tensor capacity: %s", pipeline_name.c_str());
             }
-            irt::model::checkCuda(cudaMemsetAsync(tail, 0, bytes, slot.compute_stream),
-                                  "cudaMemsetAsync(static batch padding)");
+            checkEngineCuda(cudaMemsetAsync(tail, 0, bytes, slot.compute_stream),
+                            "cudaMemsetAsync(static batch padding)");
         }
         auto runtime_input = model_input->second;
         runtime_input.tensor_name = runtime_name;
@@ -210,8 +214,8 @@ void dispatchGpuBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pip
     }
     executePipelineStage(slot, pipeline.nodes(), PipelineStage::CUDA_POSTPROCESS, *batch, slot.device_id,
                          slot.compute_stream, tensors, ignored);
-    irt::model::checkCuda(cudaEventRecord(slot.compute_done, slot.compute_stream), "cudaEventRecord(compute)");
-    irt::model::checkCuda(cudaStreamWaitEvent(slot.d2h_stream, slot.compute_done, 0), "cudaStreamWaitEvent(compute)");
+    checkEngineCuda(cudaEventRecord(slot.compute_done, slot.compute_stream), "cudaEventRecord(compute)");
+    checkEngineCuda(cudaStreamWaitEvent(slot.d2h_stream, slot.compute_done, 0), "cudaStreamWaitEvent(compute)");
 
     if (!slot.output_plans || slot.output_plans->size() != slot.output_infos.size())
     {
@@ -235,9 +239,9 @@ void dispatchGpuBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pip
                                  slot.output_infos[index].name.c_str());
         }
         destination.resize(bytes, irt::TensorDataType::U8);
-        irt::model::checkCuda(cudaMemcpyAsync(destination.data(), slot.device_outputs[index].data, bytes,
-                                              cudaMemcpyDeviceToHost, slot.d2h_stream),
-                              "cudaMemcpyAsync(model D2H)");
+        checkEngineCuda(cudaMemcpyAsync(destination.data(), slot.device_outputs[index].data, bytes,
+                                        cudaMemcpyDeviceToHost, slot.d2h_stream),
+                        "cudaMemcpyAsync(model D2H)");
         batch->d2h_bytes += bytes;
     }
     for (const auto &binding : pipeline.results())
@@ -252,16 +256,17 @@ void dispatchGpuBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pip
                                  binding.result_name.c_str());
         }
         destination.resize(bytes, irt::TensorDataType::U8);
-        irt::model::checkCuda(
+        checkEngineCuda(
             cudaMemcpyAsync(destination.data(), source.data, bytes, cudaMemcpyDeviceToHost, slot.d2h_stream),
             "cudaMemcpyAsync(pipeline result D2H)");
         batch->d2h_bytes += bytes;
     }
-    irt::model::checkCuda(cudaEventRecord(slot.d2h_done, slot.d2h_stream), "cudaEventRecord(D2H)");
+    checkEngineCuda(cudaEventRecord(slot.d2h_done, slot.d2h_stream), "cudaEventRecord(D2H)");
 
     batch->gpu_submitted = std::chrono::steady_clock::now();
     batch->device_id     = slot.device_id;
     batch->output_plans  = slot.output_plans;
+#endif // INFERRT_ENABLE_CUDA
 }
 
 void executeHostBatch(Slot &slot, const BatchPtr &batch, const PipelinePlan &pipeline)
@@ -388,6 +393,13 @@ TensorViewMap buildPostprocessTensorViews(const BatchPtr &batch, const PipelineP
                         TensorView{batch->output_ticket->result_outputs.at(binding.result_name).data(), desc,
                                    desc.bytesPerRequest(), batch->actual_batch,
                                    batch->output_ticket->result_outputs.at(binding.result_name).capacity()});
+    }
+    for (const auto &name : pipeline.postprocessTensors())
+    {
+        const auto &desc   = pipeline.tensors().at(name);
+        auto       &buffer = batch->output_ticket->postprocess_tensors.at(name);
+        tensors.emplace(name, TensorView{buffer.data(), desc, desc.bytesPerRequest(), batch->actual_batch,
+                                         buffer.capacity()});
     }
     return tensors;
 }

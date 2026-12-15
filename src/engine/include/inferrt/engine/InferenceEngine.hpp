@@ -71,7 +71,7 @@ struct ExternalTensorInput
 {
     irt::BufferView             view;
     std::shared_ptr<const void> owner;
-    cudaEvent_t                 ready{nullptr}; ///< 已记录的事件；空表示数据现在可读。
+    EventHandle                 ready{nullptr}; ///< 已记录的事件；空表示数据现在可读。
     int                         device_id{-1};  ///< DEVICE 指针所属的 CUDA 设备。
 };
 using ExternalInputs = std::unordered_map<std::string, ExternalTensorInput>;

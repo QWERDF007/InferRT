@@ -4,7 +4,9 @@
 #include <inferrt/engine/Pipeline.hpp>
 #include <inferrt/model/BackendRuntime.hpp>
 #include <inferrt/model/IModelConfig.hpp>
-#include <inferrt/model/IModel.h>
+#if INFERRT_BUILD_TENSORRT
+#    include <inferrt/model/IModel.h>
+#endif
 #include <inferrt/model/ModelRuntime.hpp>
 
 #include <algorithm>
@@ -130,7 +132,9 @@ void validateRuntimePlanContract(const irt::IExecutionPlan &plan, const EngineCo
     validateSupportedDataTypes(outputs, "output");
 
     const int fixed_batch = plan.capabilities().fixed_batch_size;
-    if (source == PlanSource::Loaded && fixed_batch > 0 && (config.min_batch_size != fixed_batch || config.max_batch_size != fixed_batch))
+    if (source == PlanSource::Loaded && fixed_batch > 0
+        && (config.max_batch_size != fixed_batch
+            || (config.static_batch_policy == StaticBatchPolicy::Reject && config.min_batch_size != fixed_batch)))
     {
         throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
                              "Configured batch range [%d, %d] does not match static %s engine batch %d",
@@ -161,6 +165,7 @@ std::shared_ptr<irt::IExecutionPlan> CreateEngineRuntimePlan(const EngineConfig 
         return plan;
     }
     std::shared_ptr<irt::IExecutionPlan> plan;
+#if INFERRT_BUILD_TENSORRT
     if (irt::model::isModelWeightsFile(config.engine_file))
     {
         auto model = irt::model::CreateModel(config.model_name,
@@ -170,6 +175,7 @@ std::shared_ptr<irt::IExecutionPlan> CreateEngineRuntimePlan(const EngineConfig 
         plan = std::move(model);
     }
     else
+#endif
     {
         plan = std::make_shared<ModelRuntimePlan>(config, device_id, pipeline);
     }

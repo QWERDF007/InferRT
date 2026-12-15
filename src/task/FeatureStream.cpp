@@ -1,16 +1,10 @@
-#pragma once
+#include <inferrt/task/FeatureStream.hpp>
 
-#include <inferrt/core/HostTensor.hpp>
-#include <inferrt/engine/ImageStream.hpp>
-#include <inferrt/features/ImageFeatureEncoder.hpp>
+namespace irt {
 
-namespace irt::engine {
-
-enum class FeatureOutput { Vector, Raw };
-
-/// Include this adapter and link both engine and features. CUDA needs a bound in source pixels.
-inline ImageStream<HostTensor> openStream(const features::ImageFeatureEncoder &encoder, ImageStreamOptions options = {},
-                                          FeatureOutput output = FeatureOutput::Vector, cv::Size max_source_size = {})
+engine::ImageStream<HostTensor> openStream(const features::ImageFeatureEncoder &encoder,
+                                           engine::ImageStreamOptions options, FeatureOutput output,
+                                           cv::Size max_source_size)
 {
     auto  src  = encoder.execution();
     auto &spec = src.preprocess;
@@ -20,8 +14,9 @@ inline ImageStream<HostTensor> openStream(const features::ImageFeatureEncoder &e
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "Stream batch_size exceeds the encoder batch range");
     if (max_source_size != cv::Size{})
     {
-        const bool exceeds = spec.max_source_width && (max_source_size.width > spec.max_source_width
-                                                      || max_source_size.height > spec.max_source_height);
+        const bool exceeds = spec.max_source_width
+                          && (max_source_size.width > spec.max_source_width
+                              || max_source_size.height > spec.max_source_height);
         if (max_source_size.empty() || exceeds)
             throw Exception(Status::ERROR_INVALID_ARGUMENT, "Invalid max_source_size for feature stream");
         spec.max_source_width  = max_source_size.width;
@@ -33,9 +28,9 @@ inline ImageStream<HostTensor> openStream(const features::ImageFeatureEncoder &e
     const auto shape        = encoder.featureShape();
     const auto result_shape = output == FeatureOutput::Raw ? shape : Shape{encoder.featureDim()};
     const auto norm         = output == FeatureOutput::Raw ? features::FeatureNorm::None : src.norm;
-    return detail::ImageStreamFactory::start<HostTensor>(
+    return engine::detail::ImageStreamFactory::start<HostTensor>(
         std::move(src), options,
-        [name = encoder.featureName(), shape, result_shape, norm](const InferenceResult &raw, cv::Size)
+        [name = encoder.featureName(), shape, result_shape, norm](const engine::InferenceResult &raw, cv::Size)
         {
             const auto data = raw.outputs.find(name);
             const auto desc = raw.float_descriptors.find(name);
@@ -48,4 +43,4 @@ inline ImageStream<HostTensor> openStream(const features::ImageFeatureEncoder &e
         });
 }
 
-} // namespace irt::engine
+} // namespace irt

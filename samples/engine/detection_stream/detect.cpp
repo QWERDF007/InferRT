@@ -33,7 +33,7 @@ int main(int argc, char **argv) try
             std::cout << "frame " << frame << ' ' << hits.size() << '\n';
             for (const auto &hit : hits)
                 std::cout << "hit " << frame << ' ' << hit.class_id << ' ' << hit.score << ' '
-                          << hit.x1 << ' ' << hit.y1 << ' ' << hit.x2 << ' ' << hit.y2 << '\n';
+                          << hit.box.x << ' ' << hit.box.y << ' ' << hit.box.width << ' ' << hit.box.height << '\n';
             ++frame;
         }
     }

@@ -42,7 +42,7 @@ void TicketPool::initialize(const EngineConfig &config, const std::shared_ptr<co
     size_t input_ticket_bytes = 0;
     for (const auto &[name, desc] : pipeline->tensors())
     {
-        if (desc.memory_kind != MemoryKind::HOST)
+        if (desc.memory_kind != MemoryKind::HOST || pipeline->postprocessTensors().contains(name))
         {
             continue;
         }
@@ -86,7 +86,7 @@ void TicketPool::initialize(const EngineConfig &config, const std::shared_ptr<co
         auto ticket = std::make_unique<InputTicket>();
         for (const auto &[name, desc] : pipeline->tensors())
         {
-            if (desc.memory_kind != MemoryKind::HOST)
+            if (desc.memory_kind != MemoryKind::HOST || pipeline->postprocessTensors().contains(name))
             {
                 continue;
             }
@@ -122,6 +122,14 @@ void TicketPool::initialize(const EngineConfig &config, const std::shared_ptr<co
                                                                   irt::TensorDataType::U8);
             buffer->second.resize(irt::checkedSizeMul(static_cast<size_t>(config.max_batch_size),
                                                       desc.bytesPerRequest(), "Pinned result ticket bytes"),
+                                  irt::TensorDataType::U8);
+        }
+        for (const auto &name : pipeline->postprocessTensors())
+        {
+            const auto &desc = pipeline->tensors().at(name);
+            auto [buffer, _] = ticket->postprocess_tensors.try_emplace(name, false, irt::TensorDataType::U8);
+            buffer->second.resize(irt::checkedSizeMul(static_cast<size_t>(config.max_batch_size),
+                                                      desc.bytesPerRequest(), "Postprocess tensor bytes"),
                                   irt::TensorDataType::U8);
         }
         free_output_tickets_.push_back(ticket.get());

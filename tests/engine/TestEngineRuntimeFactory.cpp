@@ -489,6 +489,20 @@ TEST(ModelRuntimePlanShapeTest, LeavesDynamicEngineWithoutFixedBatch)
     g_runtime_shape_fixture = nullptr;
 }
 
+TEST(ModelRuntimePlanShapeTest, LoadedStaticBatchAllowsSmallerAdmissionMinBatch)
+{
+    RuntimeShapeFixture fixture;
+    fixture.fixed_batch       = 2;
+    fixture.dynamic_batch     = false;
+    g_runtime_shape_fixture   = &fixture;
+    RuntimeBackendFactoryGuard guard(&shapeContractBackendFactory);
+
+    const auto plan = irt::engine::priv::CreateEngineRuntimePlan(makeRuntimePlanConfig(1, 2, 2), 0, nullptr);
+    EXPECT_EQ(plan->capabilities().fixed_batch_size, 2);
+
+    g_runtime_shape_fixture = nullptr;
+}
+
 class HostContractBackend final : public irt::model::IBackendRuntime
 {
 public:
