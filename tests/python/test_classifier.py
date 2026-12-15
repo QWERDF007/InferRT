@@ -26,6 +26,62 @@ def test_classifier_rejects_conflicting_class_contract(sdk, tmp_path):
 
 
 @pytest.mark.integration
+def test_external_graph_roi_tokens(sdk, tmp_path):
+    onnx = pytest.importorskip("onnx")
+    h = onnx.helper
+    graph = h.make_graph([
+        h.make_node("AveragePool", ["image"], ["grid"], kernel_shape=[16, 16], strides=[16, 16]),
+        h.make_node("Transpose", ["grid"], ["hwc"], perm=[0, 2, 3, 1]),
+        h.make_node("Reshape", ["hwc", "dims"], ["x_norm_patchtokens"]),
+    ], "tokens", [h.make_tensor_value_info("image", onnx.TensorProto.FLOAT, [1, 3, 32, 32])],
+        [h.make_tensor_value_info("x_norm_patchtokens", onnx.TensorProto.FLOAT, [1, 4, 3])],
+        [onnx.numpy_helper.from_array(np.array([1, 4, 3], np.int64), "dims")])
+    path = tmp_path / "tokens.onnx"
+    onnx.save(h.make_model(graph, opset_imports=[h.make_opsetid("", 17)], ir_version=8), path)
+    encoder = sdk.RoiEncoder.load(path, patch_size=16, max_batch=1)
+    frame = np.zeros((48, 64, 3), np.uint8)
+    frame[:, :32, 2] = 255
+    frame[:, 32:, 0] = 255
+    rows = encoder(frame, [(2, 2, 27, 41), (34, 2, 27, 41)])
+    assert rows.shape == (2, 3)
+    np.testing.assert_allclose(np.linalg.norm(rows, axis=1), 1., atol=1e-5)
+    assert rows[0] @ rows[1] < .9
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("segment", [False, True])
+def test_external_graph_object_tasks(sdk, tmp_path, segment):
+    onnx = pytest.importorskip("onnx")
+    h = onnx.helper
+    outputs = {"output0" if segment else "output": [16, 12, 10, 8, .9] + ([1] if segment else [])}
+    if segment:
+        outputs["output1"] = np.ones((1, 1, 6, 8), dtype=np.float32)
+    nodes = [h.make_node("ReduceMean", ["pixels"], ["mean"], keepdims=0),
+             h.make_node("Mul", ["mean", "zero"], ["bias"])]
+    constants = [onnx.numpy_helper.from_array(np.array(0, np.float32), "zero")]
+    ports = []
+    for name, data in outputs.items():
+        array = np.asarray(data, dtype=np.float32)
+        if array.ndim == 1:
+            array = array.reshape(1, -1, 1)
+        constants.append(onnx.numpy_helper.from_array(array, name + "_values"))
+        nodes.append(h.make_node("Add", [name + "_values", "bias"], [name]))
+        ports.append(h.make_tensor_value_info(name, onnx.TensorProto.FLOAT, array.shape))
+    graph = h.make_graph(nodes, "objects", [
+        h.make_tensor_value_info("pixels", onnx.TensorProto.FLOAT, [1, 3, 24, 32])], ports, constants)
+    path = tmp_path / "objects.onnx"
+    onnx.save(h.make_model(graph, opset_imports=[h.make_opsetid("", 17)], ir_version=8), path)
+    task = (sdk.InstanceSegmenter if segment else sdk.Detector).load(str(path), labels=["part"], classes=1)
+    frame = np.zeros((24, 40, 3), dtype=np.uint8)[:, 4:36]
+    hit, = task(frame, copy=False)
+    assert hit.label == "part" and hit.score == pytest.approx(.9)
+    assert hit.box == (11, 8, 10, 8)
+    assert task.batch([frame])[0][0].box == hit.box
+    if segment:
+        assert np.count_nonzero(hit.mask) == 80
+
+
+@pytest.mark.integration
 def test_external_graph_resolves_rectangular_input_and_rgb_logits(sdk, tmp_path):
     onnx = pytest.importorskip("onnx")
     h = onnx.helper
@@ -38,6 +94,23 @@ def test_external_graph_resolves_rectangular_input_and_rgb_logits(sdk, tmp_path)
     )
     path = tmp_path / "rgb.onnx"
     onnx.save(h.make_model(graph, opset_imports=[h.make_opsetid("", 17)], ir_version=8), path)
+    if not hasattr(sdk.Detector, "stream"):
+        encoder = sdk.Encoder.load(path, model="rgb", feature="channel_means")
+        sample = np.zeros((24, 36, 3), dtype=np.uint8)[:, :32]
+        sample[:, :, 2] = 255
+        assert encoder.feature_dim == 3
+        np.testing.assert_allclose(encoder.batch([sample], copy=False)[0], encoder(sample))
+        assert np.linalg.norm(encoder(sample)) == pytest.approx(1.)
+        if hasattr(sdk, "RoiGallery"):
+            gallery = sdk.RoiGallery(encoder)
+            blue = sample[:, :, ::-1].copy()
+            gallery.add(np.hstack([sample, blue]), [(0, 0, 32, 24), (32, 0, 32, 24)], [81, 73])
+            gallery.save(tmp_path / "crops")
+            opened = sdk.RoiGallery.open(encoder, tmp_path / "crops")
+            assert opened.search(blue)[0].roi_id == 73
+            assert opened.search(sample)[0].roi_id == 81
+            with pytest.raises(sdk.GalleryError):
+                sdk.RoiGallery(encoder, sdk.FlatIndex("gpu"))
     labels = ["red", "green", "blue"]
     classifier = sdk.Classifier.load(str(path), labels=labels)
     assert classifier.input_size == (32, 24)
@@ -104,7 +177,7 @@ def test_resnet_classifier_matches_torchvision(sdk, model_root, repo_root):
 
 @pytest.mark.integration
 @pytest.mark.slow
-def test_sample_and_saved_engine_use_same_top_k(sdk, build_dir, model_root, repo_root, tmp_path):
+def test_sample_and_saved_engine_use_same_top_k(model_cache, sdk, build_dir, model_root, repo_root, tmp_path):
     assets = repo_root / "assets"
     weights = tmp_path / "resnet18.pth"
     shutil.copyfile(require_file(model_root / "resnet/resnet18-f37072fd.pth", "ResNet18 checkpoint"), weights)
@@ -116,7 +189,7 @@ def test_sample_and_saved_engine_use_same_top_k(sdk, build_dir, model_root, repo
     ], cwd=tmp_path)
     rows = re.findall(r"score: ([^,]+), logit: ([^,]+), label\[(\d+)\]: (.+)", run.stdout)
     assert len(rows) == 6
-    engine = str(weights.with_suffix(".engine"))
+    engine = str(model_cache().with_name("model.engine"))
     with pytest.raises(sdk.InferRTError, match="classification output"):
         sdk.Classifier.load(engine, classes=2)
     classifier = sdk.Classifier.load(engine, labels=sdk.read_imagenet_labels(str(label_path)))

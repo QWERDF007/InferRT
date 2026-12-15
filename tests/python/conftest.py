@@ -559,3 +559,16 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
+
+
+@pytest.fixture
+def model_cache(tmp_path, monkeypatch):
+    """Isolate automatic model builds and require one published engine per request."""
+    root = tmp_path / "cache"
+    monkeypatch.setenv("INFERRT_CACHE_DIR", str(root))
+
+    def manifest():
+        current, = root.rglob("CURRENT")
+        return current.parent / current.read_text().strip() / "model.manifest.json"
+
+    return manifest

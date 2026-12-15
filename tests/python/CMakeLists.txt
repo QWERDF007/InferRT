@@ -3,6 +3,12 @@ find_package(Python COMPONENTS Interpreter REQUIRED)
 set(INFERRT_PYTHON_TEST_DIR "${CMAKE_SOURCE_DIR}/tests/python")
 
 if(NOT TARGET inferrt_model_py)
+    if(TARGET inferrt_image_py)
+        add_test(NAME inferrt_python_cpu_classifier
+            COMMAND ${Python_EXECUTABLE} -m pytest "${INFERRT_PYTHON_TEST_DIR}/test_classifier.py"
+                --inferrt-build-dir=${CMAKE_BINARY_DIR} -k external_graph --inferrt-strict-skips -q)
+        inferrt_apply_test_environment(inferrt_python_cpu_classifier)
+    endif()
     if(TARGET inferrt_vision_py)
         add_test(NAME inferrt_python_vision
             COMMAND ${Python_EXECUTABLE} -m pytest "${INFERRT_PYTHON_TEST_DIR}/test_native_vision.py" -q)

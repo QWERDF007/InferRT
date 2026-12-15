@@ -29,7 +29,7 @@ SAMImagePrompt makePrompt(const Points &points, const Points &negative, const Bo
     for (auto p : points) prompt.points.push_back({p[0], p[1], 1});
     for (auto p : negative) prompt.points.push_back({p[0], p[1], 0});
     if (box)
-        prompt.box = SAMPromptBox{(*box)[0], (*box)[1], (*box)[2], (*box)[3]};
+        prompt.box = SAMPromptBox{(*box)[0], (*box)[1], (*box)[0] + (*box)[2], (*box)[1] + (*box)[3]};
     return prompt;
 }
 

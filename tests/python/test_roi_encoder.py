@@ -47,8 +47,8 @@ def frames(repo_root):
 @pytest.mark.integration
 def test_trace_binds_forward_lanes_to_original_regions(encoder, frames):
     bus, dog = frames
-    box = (15, 20, 145, 160)
-    invalid = (-100, 0, -10, 60)
+    box = (15, 20, 130, 140)
+    invalid = (-100, 0, 90, 60)
     inputs = [(bus, [box, invalid, box]), (dog, []), (dog, [box] * 3)]
     before = encoder.stats()
     trace = encoder.trace(inputs)
@@ -71,7 +71,7 @@ def test_trace_binds_forward_lanes_to_original_regions(encoder, frames):
 @pytest.mark.integration
 def test_shared_encoder_keeps_traces_separate(encoder, frames):
     bus, dog = frames
-    box = (15, 20, 145, 160)
+    box = (15, 20, 130, 140)
     with ThreadPoolExecutor(max_workers=2) as pool:
         a, b = pool.map(encoder.trace, [[(bus, [box])], [(dog, [box] * 5)]])
     assert [len(batch) for batch in a.batches] == [1]
@@ -84,8 +84,8 @@ def test_shared_encoder_keeps_traces_separate(encoder, frames):
 def test_three_frames_one_forward_with_an_empty_middle_frame(encoder, frames):
     bus, dog = frames
     assert not bus.flags.c_contiguous
-    head = (15, 20, 145, 160)
-    body = (40, 235, 745, 660)
+    head = (15, 20, 130, 140)
+    body = (40, 235, 705, 425)
     before = encoder.stats()
     first, empty, last = encoder.batch([(bus, [body, head]), (dog, []), (dog, [head])])
     after = encoder.stats()
@@ -105,9 +105,9 @@ def test_three_frames_one_forward_with_an_empty_middle_frame(encoder, frames):
 @pytest.mark.integration
 def test_rejected_regions_keep_original_indices_and_do_not_occupy_lanes(encoder, frames):
     bus, dog = frames
-    box = (15, 20, 145, 160)
+    box = (15, 20, 130, 140)
     polygon = [(15, 20), (145, 20), (145, 160), (15, 160)]
-    outside = (-100, 0, -10, 60)
+    outside = (-100, 0, 90, 60)
     bad = (0, 0, np.nan, 90)
     inputs = [(dog, [outside]), (bus, [box, bad, polygon]), (dog, [box] * 3)]
     before = encoder.stats()
@@ -131,7 +131,7 @@ def test_rejected_regions_keep_original_indices_and_do_not_occupy_lanes(encoder,
 @pytest.mark.integration
 def test_stride_reused_storage_and_shared_encoder(encoder, frames):
     bus, dog = frames
-    box = (10, 15, 320, 200)
+    box = (10, 15, 310, 185)
     with pytest.raises(ValueError, match="stride"):
         encoder(bus[:, ::-1], [box], copy=False)
     with pytest.raises(ValueError, match="BGR"):
@@ -152,7 +152,7 @@ def test_stride_reused_storage_and_shared_encoder(encoder, frames):
 def test_detail_views_across_forwards_preserve_one_row_per_region(sdk, weights, frames):
     encoder = sdk.RoiEncoder.load(weights, max_batch=4, max_detail_views=2)
     bus, dog = frames
-    narrow = (20, 30, 570, 48)
+    narrow = (20, 30, 550, 18)
     trace = encoder.trace([(bus, [narrow]), (dog, [narrow])])
     assert [[(v.frame, v.region, v.view) for v in batch] for batch in trace.batches] == [
         [(0, 0, 0), (0, 0, 1), (0, 0, 2), (1, 0, 0)], [(1, 0, 1), (1, 0, 2)]]

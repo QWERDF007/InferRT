@@ -59,11 +59,13 @@ def yolo_engine(repo_root, build_dir, request, tmp_path_factory):
         weights, _ = request.getfixturevalue("yolo_files")
         local = tmp_path / "yolov8n.wts"
         shutil.copyfile(weights, local)
-        run_process_capture([str(require_sample(build_dir, "detection")), "-m", "yolov8n",
-                             "-w", str(local), "-i", str(repo_root / "assets/pics/bus.jpg"),
-                             "--batch-size", "2", "--batch-max", "2", "--repeat", "1"],
-                            cwd=tmp_path)
-        engine = str(local.with_suffix(".engine"))
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv("INFERRT_CACHE_DIR", str(tmp_path / "cache"))
+            run_process_capture([str(require_sample(build_dir, "detection")), "-m", "yolov8n",
+                                 "-w", str(local), "-i", str(repo_root / "assets/pics/bus.jpg"),
+                                 "--batch-size", "2", "--batch-max", "2", "--repeat", "1"],
+                                cwd=tmp_path)
+        engine, = (tmp_path / "cache").rglob("model.engine")
     return str(Path(engine).resolve())
 
 
@@ -120,7 +122,7 @@ def test_yolo_engine_on_two_distinct_images(sdk, yolo_engine):
     first, second = detector.batch([blank, roi], copy=False)
     assert not first
     assert any(d.label == "bus" for d in second)
-    assert all(0 <= d.box[0] < d.box[2] < image.shape[1] for d in second)
+    assert all(0 <= d.box[0] < d.box[0] + d.box[2] <= roi.shape[1] + 1e-4 for d in second)
     assert detector(roi, min_score=1.) == []
     assert single[0].score > .7
     with pytest.raises(ValueError):
@@ -186,7 +188,7 @@ def test_native_yolo_matches_exported_graph(sdk, yolo_files):
 
 @pytest.mark.integration
 @pytest.mark.slow
-def test_rf_detr_labels_and_boxes_across_engine_paths(sdk, repo_root, build_dir, model_root, tmp_path):
+def test_rf_detr_labels_and_boxes_across_engine_paths(model_cache, sdk, repo_root, build_dir, model_root, tmp_path):
     assets = repo_root / "assets"
     image = str(assets / "pics/bus.jpg")
     names = assets / "coco80.names"
@@ -197,7 +199,7 @@ def test_rf_detr_labels_and_boxes_across_engine_paths(sdk, repo_root, build_dir,
         str(require_sample(build_dir, "detection")), "-m", "rfdetr_nano", "-w", str(weights),
         "-i", image, "-l", str(names), *thresholds,
     ], cwd=tmp_path)
-    engine = str(weights.with_suffix(".engine"))
+    engine = str(model_cache().with_name("model.engine"))
     labels = names.read_text(encoding="utf-8").splitlines()
     detector = sdk.Detector.load(engine, labels=labels, min_score=.5)
     hits = detector(cv2.imread(image))
@@ -218,3 +220,34 @@ def test_rf_detr_labels_and_boxes_across_engine_paths(sdk, repo_root, build_dir,
             assert (int(cls), label) == (hit.class_id, hit.label)
             assert float(score) == pytest.approx(hit.score, abs=.001)
             np.testing.assert_allclose(list(map(float, box.split(","))), hit.box, atol=.01)
+
+
+@pytest.mark.integration
+def test_detection_gallery_task(sdk, yolo_files, repo_root, model_root):
+    if not hasattr(sdk, "RoiGallery"):
+        pytest.skip("search component disabled")
+    weights = require_file(model_root / "dinov3/dinov3_vits16.wts", "DINOv3 S16")
+    image = cv2.imread(str(repo_root / "assets/pics/bus.jpg"))
+    detector = sdk.Detector.load(str(yolo_files[0]),
+                                 model="yolov8n", max_batch=2)
+    encoder = sdk.Encoder.load(weights, model="dinov3_vits16", max_batch=2)
+    gallery = sdk.RoiGallery(encoder)
+    gallery.add(image, [(0, 0, 320, 300), (60, 400, 450, 300)], [1, 2])
+    task = sdk.Task().detect(detector).crop().encode(encoder).search(gallery, top_k=2)
+    expected = detector(image)
+    assert expected and "dinov3" in task.explain().lower()
+    direct = task.run(image)
+    assert [r.detection.box for r in direct] == [d.box for d in expected]
+    assert all(len(r.hits) == 2 for r in direct)
+    batch = task.run_batch([np.zeros_like(image), image])
+    assert not batch[0]
+    assert [r.detection.class_id for r in batch[1]] == [d.class_id for d in expected]
+    with task.stream(max_inflight=2) as stream:
+        request = stream.submit(image)
+        image.fill(0)
+    async def read():
+        return await request
+    assert [[h.roi_id for h in r.hits] for r in asyncio.run(read())] == [[h.roi_id for h in r.hits] for r in direct]
+    assert request.done()
+    with pytest.raises(sdk.GalleryError):
+        stream.submit(image)

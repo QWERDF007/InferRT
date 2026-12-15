@@ -528,6 +528,14 @@ def test_clustering_rejects_cosine_for_tree_algorithms(ops_module, algorithm_nam
         ops_module.hdbscan(samples, hdbscan_config)
 
 
+def test_hdbscan_min_cluster_size_keyword(ops_module):
+    samples = np.array([[0], [0.1], [10], [10.1]], dtype=np.float32)
+    config = ops_module.HDBSCANConfig()
+    config.min_cluster_size = 2
+    np.testing.assert_array_equal(ops_module.hdbscan(samples, min_cluster_size=2).labels,
+                                  ops_module.hdbscan(samples, config).labels)
+
+
 def test_clustering_rejects_invalid_sample_shape(ops_module) -> None:
     with pytest.raises(ops_module.InferRTOpsError):
         ops_module.dbscan(np.zeros((2, 3, 1), dtype=np.float32), ops_module.DBSCANConfig())

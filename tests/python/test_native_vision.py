@@ -15,6 +15,37 @@ def irt(pytestconfig):
     return inferrt
 
 
+def test_shape_matcher_localizes_another_annotated_resistor(irt, repo_root):
+    import json
+
+    image = cv2.imread(str(repo_root / "assets/pics/shape2.jpg"))
+    labels = repo_root / "assets/数据/标注数据/annotations/shape2.json"
+    annotations = json.loads(labels.read_text(encoding="utf-8-sig"))["shapes"]
+    roi = (949, 75, 460, 163)
+    matcher = irt.ShapeMatcher.learn(image, roi=roi)
+    hits = matcher.find(image, min_score=0.8, exclude=roi, top_k=3)
+    assert hits and all(hit.score >= 0.8 for hit in hits)
+    restored = irt.ShapeMatcher.deserialize(matcher.serialize())
+    prepared = restored.prepare(image).find(min_score=0.8, exclude=roi, top_k=3)
+    np.testing.assert_allclose([h.center for h in prepared], [h.center for h in hits])
+    for hit in hits:
+        x, y = hit.center
+        assert not (949 <= x < 1409 and 75 <= y < 238)
+        assert any(a < x < c and b < y < d for (a, b), (c, d) in
+                   (item["points"] for item in annotations[1:] if item["label"] == annotations[0]["label"]))
+
+
+def test_grayscale_ops_accept_strided_roi(irt):
+    image = np.arange(21 * 37, dtype=np.uint8).reshape(21, 37)[:, 3:29]
+    expected = cv2.adaptiveThreshold(image, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, 0)
+    np.testing.assert_array_equal(irt.adaptive_threshold(image, block_size=15, copy=False), expected)
+    np.testing.assert_array_equal(irt.integral(image, copy=False), cv2.integral(image, sdepth=cv2.CV_64F))
+    with pytest.raises(ValueError):
+        irt.adaptive_threshold(image, block_size=2)
+    with pytest.raises(ValueError):
+        irt.integral(image[:, ::-1], copy=False)
+
+
 def test_circle_gauge_returns_independent_measurements(irt):
     gauge = irt.CircleGauge(center=(85, 70), radius=23, edge="first_positive")
     image = np.full((141, 171), 190, dtype=np.uint8)
@@ -358,6 +389,24 @@ def test_manual_comparison_includes_shared_errors_and_unknowns(irt, tmp_path):
         task.compare(changed, [samples[0], samples[0]])
 
 
+@pytest.mark.parametrize("removed", ["baseline", "candidate"])
+def test_compare_counts_absent_reference_even_with_other_valid_measurements(irt, removed):
+    image = np.full((120, 160), 20, np.uint8)
+    image[35:55, :] = 180
+    gauge = irt.WidthGauge((20, 45), (140, 45), half_length=20)
+    tasks = {k: irt.Inspection().add("width", gauge, value_px=(19, 21))
+             for k in ("baseline", "candidate")}
+    other = "baseline" if removed == "candidate" else "candidate"
+    tasks[other].add("second", gauge, value_px=(19, 21))
+    sample = irt.InspectionSample("x", image, "Accept", {"second": (20, 1)}, "line")
+    report = tasks["baseline"].compare(tasks["candidate"], [sample], images=False)
+    assert report.rows[0]["first_difference"] == "second:missing"
+    for stats in (report.summary(), report.groups["line"]):
+        assert stats[removed]["missing"] == 1
+        assert stats[other]["missing"] == 0
+        assert stats[removed]["measurement_errors"] == 0
+
+
 def test_review_is_neither_a_shared_false_accept_nor_a_correction(irt):
     task = bore_inspection(irt)
     no_reading = task.with_changes(bore={"threshold": 300})
@@ -383,3 +432,23 @@ def test_inspection_batch_and_deadline(irt):
     assert late.decision == irt.Decision.Review
     assert "timeout" in late.reasons
     assert many.run(bore_image(25)).decision == irt.Decision.Accept
+
+
+def test_circle_gauge_per_caliper_failure_counts(irt):
+    blank = np.full((100, 100), 40, np.uint8)
+    oob = irt.CircleGauge((98, 50), 20).measure(blank)
+    assert not oob.valid
+    assert oob.out_of_bounds_count > 0
+    assert oob.observable_count + oob.out_of_bounds_count == oob.sample_count
+
+    weak = irt.CircleGauge((50, 50), 20).measure(blank)
+    assert not weak.valid
+    assert weak.out_of_bounds_count == 0
+    assert weak.low_contrast_count == weak.sample_count
+    assert weak.subpixel_failed_count == 0
+
+    valid = irt.CircleGauge((85, 70), 23, edge="first_positive").measure(bore_image(25))
+    assert valid.valid
+    assert valid.out_of_bounds_count == 0
+    assert valid.low_contrast_count == 0
+    assert valid.subpixel_failed_count == 0

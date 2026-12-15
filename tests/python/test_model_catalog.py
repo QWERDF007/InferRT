@@ -6,7 +6,7 @@ import shutil
 import numpy as np
 import pytest
 
-from helpers.model_integration import require_file
+from helpers.model_integration import require_file, resolve_model_file
 from helpers.vision import ensure_module_path
 
 
@@ -99,6 +99,11 @@ def test_native_contract_yolo_catalog(sdk):
         assert preview.output_names == ["p3", "cls"]
 
 
+def test_model_error_after_importing_ops(irt_module, ops_module):
+    with pytest.raises(irt_module.InferRTError):
+        irt_module.create_model("unknown", irt_module.ModelConfig())
+
+
 def test_native_contract_vit_rejects_unused_input(sdk):
     config = sdk.ModelConfig()
     config.input_tensor_names = ["image", "aux"]
@@ -148,14 +153,14 @@ def test_build_preview_resolves_native_ports_without_mutating_request(sdk):
 
 
 @pytest.mark.integration
-def test_engine_manifest_distinguishes_policy_and_actual_ports(sdk, model_root, tmp_path):
+def test_engine_manifest_distinguishes_policy_and_actual_ports(model_cache, sdk, model_root, tmp_path):
     source = require_file(model_root / "resnet/resnet18-f37072fd.pth", "ResNet-18")
     weights = shutil.copyfile(source, tmp_path / source.name)
     config = sdk.ModelConfig()
     config.precision = sdk.ModelPrecision.FP16
     model = sdk.create_model("resnet18", config)
     model.build_or_load(str(weights))
-    path = weights.with_suffix(".manifest.json")
+    path = model_cache()
     manifest = json.loads(path.read_text(encoding="utf8"))
     assert manifest["requested_precision"] == "FP16"
     preview = sdk.preview_model_build("resnet18", config)
@@ -284,7 +289,8 @@ def test_catalog_contains_only_features_accepted_by_the_variant(sdk):
     ("dinov3_vits16", "dinov3/dinov3_vits16.wts", 224, "x_storage_tokens"),
 ])
 def test_declared_dino_features_are_real_graph_outputs(sdk, model_root, tmp_path, key, source, edge, extras):
-    weights = require_file(model_root / source, key)
+    name = source.split("/")[-1]
+    weights = resolve_model_file(model_root, (source, f"dinov2/{name[:-4]}_pretrain/{name}"), key)
     features = sdk.describe_model(key).features
     config = sdk.ModelConfig()
     config.feature_only = True
@@ -307,3 +313,9 @@ def test_declared_dino_features_are_real_graph_outputs(sdk, model_root, tmp_path
         np.testing.assert_array_equal(tensors["extra_tokens"], tensors[extras])
     else:
         assert "extra_tokens" not in tensors
+
+@pytest.mark.parametrize("task", ["Classifier", "Detector", "InstanceSegmenter"])
+def test_image_tasks_refuse_unverified_engine_precision(sdk, task, tmp_path):
+    with pytest.raises(sdk.InferRTError, match="precision"):
+        getattr(sdk, task).load(str(tmp_path / "missing.engine"), runtime="tensorrt:0",
+                                precision=sdk.ModelPrecision.FP16, strict_precision=True)

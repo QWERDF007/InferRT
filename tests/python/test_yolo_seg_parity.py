@@ -347,6 +347,7 @@ def _assert_yolo_seg_outputs_close(
 
 
 def test_yolov8_seg_tensorrt_matches_ultralytics_forward(
+    model_cache,
     repo_root: Path,
     build_dir: Path,
     model_root: Path,
@@ -396,7 +397,7 @@ def test_yolov8_seg_tensorrt_matches_ultralytics_forward(
     )
     inferrt_outputs = _run_inferrt_yolo_seg(irt_module, weights_path=weights_path, input_tensor=input_tensor)
 
-    manifest_path = weights_path.with_suffix(".manifest.json")
+    manifest_path = model_cache()
     assert manifest_path.is_file(), f"YOLOv8-Seg engine manifest missing: {manifest_path}"
     manifest_version = json.loads(manifest_path.read_text(encoding="utf-8"))["version"]
     assert manifest_version == YOLO_CACHE_VERSION, (

@@ -8,7 +8,11 @@ import pytest
 from helpers.model_integration import require_file
 
 
-def test_same_path_replacement_with_unchanged_timestamp(irt_module, tmp_path):
+def test_same_path_replacement_with_unchanged_timestamp(irt_module, tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("INFERRT_CACHE_DIR", str(cache))
+    foreign = tmp_path / "graph.engine"
+    foreign.write_bytes(b"unrelated")
     onnx = pytest.importorskip("onnx")
     helper = onnx.helper
     port = lambda name: helper.make_tensor_value_info(name, onnx.TensorProto.FLOAT, [1, 1, 2, 2])
@@ -32,7 +36,20 @@ def test_same_path_replacement_with_unchanged_timestamp(irt_module, tmp_path):
 
     path = tmp_path / "graph.onnx"
     assert [run(path, 1), run(path, 8), run(tmp_path / "new.onnx", 8)] == [2, 9, 9]
-    manifest = json.loads(path.with_suffix(".manifest.json").read_text(encoding="utf8"))
+    assert foreign.read_bytes() == b"unrelated"
+    assert not (tmp_path / "graph.manifest.json").exists()
+    manifests = list(cache.rglob("*.manifest.json"))
+    assert len(manifests) == 2
+    # A valid engine from another graph must not be accepted with the original manifest.
+    engines = [p.with_name("model.engine") for p in manifests]
+    left, right = [p.read_bytes() for p in engines]
+    assert left != right
+    engines[0].write_bytes(right)
+    engines[1].write_bytes(left)
+    assert [run(path, 1), run(path, 8)] == [2, 9]
+    manifests = list(cache.rglob("*.manifest.json"))
+    assert foreign.read_bytes() == b"unrelated"
+    manifest = json.loads(manifests[0].read_text(encoding="utf8"))
     assert manifest["precision_policy"] == "GRAPH_TYPES"
     assert manifest["resolved_inputs"] == "x" and manifest["resolved_outputs"] == "y"
     assert manifest["input_dtypes"] == manifest["output_dtypes"] == "float32"
@@ -69,7 +86,7 @@ def test_cache_does_not_alias_external_tensor_data(irt_module, tmp_path, monkeyp
 
 
 @pytest.mark.integration
-def test_external_graph_records_resolved_port_names_and_different_types(irt_module, tmp_path):
+def test_external_graph_records_resolved_port_names_and_different_types(irt_module, tmp_path, model_cache):
     onnx = pytest.importorskip("onnx")
     h, t = onnx.helper, onnx.TensorProto
     path = tmp_path / "cast.onnx"
@@ -84,7 +101,7 @@ def test_external_graph_records_resolved_port_names_and_different_types(irt_modu
     for _ in range(2):
         model = irt_module.create_model("onnx", config)
         model.build_or_load(str(path))
-        manifest = json.loads(path.with_suffix(".manifest.json").read_text(encoding="utf8"))
+        manifest = json.loads(model_cache().read_text(encoding="utf8"))
         assert manifest["requested_precision"] == "FP16"
         assert manifest["resolved_inputs"] == "pixels" and manifest["resolved_outputs"] == "ids"
         assert manifest["input_dtypes"] == model.tensor_dtype("pixels") == "float32"
@@ -93,19 +110,19 @@ def test_external_graph_records_resolved_port_names_and_different_types(irt_modu
 
 
 @pytest.mark.integration
-def test_strict_build_checks_cached_engine_identity(irt_module, model_root, tmp_path):
+def test_strict_build_checks_cached_engine_identity(irt_module, model_root, tmp_path, model_cache):
     source = require_file(model_root / "resnet/resnet18-f37072fd.pth", "ResNet-18")
     weights = shutil.copyfile(source, tmp_path / source.name)
-    path = weights.with_suffix(".manifest.json")
     config = irt_module.ModelConfig()
     config.strict_precision = True
 
     def build():
         model = irt_module.create_model("resnet18", config)
         model.build_or_load(str(weights))
-        return json.loads(path.read_text(encoding="utf8"))
+        return json.loads(model_cache().read_text(encoding="utf8"))
 
     manifest = build()
+    path = model_cache()
     assert manifest["precision_policy"] == "FLOAT32_NO_TF32"
     assert manifest["engine_fnv1a64"]
     stamp = path.stat().st_mtime_ns

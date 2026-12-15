@@ -6,6 +6,11 @@ from typing import Any, Final, Generic, TypeVar
 
 import numpy as np
 from numpy.typing import NDArray
+from . import _image_tasks
+from ._image_tasks import (ModelPrecision as ModelPrecision, Classification as Classification, Detection as Detection,
+                           Instance as Instance, InferRTError as InferRTError, RoiEncoder as RoiEncoder,
+                           RoiFrameFeatures as RoiFrameFeatures, RoiFeatureWorkStats as RoiFeatureWorkStats,
+                           RoiViewTrace as RoiViewTrace, RoiEncodingTrace as RoiEncodingTrace)
 
 _Image = NDArray[np.uint8]
 _Features = NDArray[np.float32]
@@ -16,8 +21,6 @@ _S = TypeVar("_S")
 # Other extension exports remain dynamically typed until their contracts are added.
 def __getattr__(name: str) -> Any: ...
 
-class InferRTError(Exception): ...
-
 class EngineMetrics:
     accepted_requests: Final[int]
     completed_requests: Final[int]
@@ -27,22 +30,6 @@ class EngineMetrics:
     timed_out_requests: Final[int]
     queued_requests: Final[int]
     inflight_batches: Final[int]
-
-class Classification:
-    class_id: Final[int]
-    label: Final[str]
-    logit: Final[float]
-    score: Final[float]
-
-class Detection:
-    class_id: Final[int]
-    label: Final[str]
-    score: Final[float]
-    box: Final[tuple[float, float, float, float]]
-
-class Instance(Detection):
-    @property
-    def mask(self) -> _Image: ...
 
 class _Request(Generic[_T]):
     @property
@@ -74,47 +61,63 @@ class DetectionStream(_Stream[DetectionRequest]): ...
 class InstanceStream(_Stream[InstanceRequest]): ...
 class FeatureStream(_Stream[FeatureRequest]): ...
 
-class _ImageTask:
-    @property
-    def input_size(self) -> _Size: ...
-
-class Classifier(_ImageTask):
-    @staticmethod
-    def load(path: str, *, runtime: str = ..., model: str = ..., labels: Sequence[str] = ...,
-             input_size: _Size | None = ..., classes: int = ..., max_batch: int = ...) -> Classifier: ...
+class Classifier(_image_tasks.Classifier):
     def stream(self, *, max_inflight: int = ..., batch_size: int = ..., batch_wait_ms: int = ...,
                top_k: int = ...) -> ClassificationStream: ...
-    def __call__(self, image: _Image, *, top_k: int = ..., copy: bool = ...) -> list[Classification]: ...
-    def batch(self, images: Sequence[_Image], *, top_k: int = ..., copy: bool = ...) -> list[list[Classification]]: ...
 
-class _DetectionTask(_ImageTask, Generic[_T]):
-    def __call__(self, image: _Image, *, min_score: float | None = ..., copy: bool = ...) -> list[_T]: ...
-    def batch(self, images: Sequence[_Image], *, min_score: float | None = ..., copy: bool = ...) -> list[list[_T]]: ...
-
-class Detector(_DetectionTask[Detection]):
-    @staticmethod
-    def load(path: str, *, runtime: str = ..., model: str = ..., labels: Sequence[str] = ...,
-             min_score: float = ..., nms_threshold: float = ..., max_detections: int = ...,
-             input_size: _Size | None = ..., classes: int = ..., max_batch: int = ...) -> Detector: ...
+class Detector(_image_tasks.Detector):
     def stream(self, *, max_inflight: int = ..., batch_size: int = ..., batch_wait_ms: int = ...) -> DetectionStream: ...
 
-class InstanceSegmenter(_DetectionTask[Instance]):
-    @staticmethod
-    def load(path: str, *, runtime: str = ..., model: str = ..., labels: Sequence[str] = ...,
-             min_score: float = ..., nms_threshold: float = ..., max_instances: int = ...,
-             input_size: _Size | None = ..., classes: int = ..., max_batch: int = ...,
-             mask_threshold: float = ...) -> InstanceSegmenter: ...
+class InstanceSegmenter(_image_tasks.InstanceSegmenter):
     def stream(self, *, max_inflight: int = ..., batch_size: int = ..., batch_wait_ms: int = ...) -> InstanceStream: ...
 
-class Encoder(_ImageTask):
-    feature: Final[str]
-    feature_dim: Final[int]
-    feature_shape: Final[tuple[int, ...]]
-    max_batch: Final[int]
+class Encoder(_image_tasks._Encoder):
     @staticmethod
     def load(weights: PathLike[str] | str | bytes, *, model: str, feature: str = ..., runtime: str = ...,
-             max_batch: int = ..., preprocess: str = ...) -> Encoder: ...
+             max_batch: int = ..., preprocess: str = ..., precision: ModelPrecision = ...) -> Encoder: ...
     def stream(self, *, max_inflight: int = ..., batch_size: int = ..., batch_wait_ms: int = ...,
                raw: bool = ..., max_source_size: _Size | None = ...) -> FeatureStream: ...
-    def __call__(self, image: _Image, *, raw: bool = ..., copy: bool = ...) -> _Features: ...
-    def batch(self, images: Sequence[_Image], *, raw: bool = ..., copy: bool = ...) -> _Features: ...
+
+
+class RegionStatus:
+    Completed: Final[RegionStatus]
+    Incomplete: Final[RegionStatus]
+    TimedOut: Final[RegionStatus]
+    Cancelled: Final[RegionStatus]
+    Failed: Final[RegionStatus]
+
+class RegionHit:
+    image_id: Final[int]
+    bbox: Final[tuple[float, float, float, float]]
+    score: Final[float]
+
+class RegionQuery: ...
+
+class RegionResponse:
+    status: Final[RegionStatus]
+    message: Final[str]
+    results: Final[list[RegionHit]]
+    def to_json(self) -> str: ...
+
+_Path = PathLike[str] | str
+class RegionGallery:
+    @staticmethod
+    def build(weights: _Path, profile: str, images: dict[int, _Path], index: _Path) -> RegionGallery: ...
+    @staticmethod
+    def open(weights: _Path, profile: str, images: dict[int, _Path], index: _Path) -> RegionGallery: ...
+    def __len__(self) -> int: ...
+    def encode(self, image: _Image, *, roi: tuple[float, float, float, float], copy: bool = ...) -> RegionQuery: ...
+    def find(self, query: RegionQuery, *, top_k: int = ..., source_id: int = ..., exclude: str = ...,
+             deadline_ms: int = ...) -> RegionResponse: ...
+
+class PatchHit:
+    roi_id: Final[int]
+    score: Final[float]
+class PatchQuery: ...
+class PatchGallery:
+    def __init__(self, weights: _Path, method: str) -> None: ...
+    def add(self, image: _Image, boxes: Sequence[tuple[float, float, float, float]], ids: Sequence[int]) -> None: ...
+    def encode(self, image: _Image, boxes: Sequence[tuple[float, float, float, float]]) -> PatchQuery: ...
+    def search(self, query: PatchQuery, top_k: int = ...) -> list[list[PatchHit]]: ...
+    def save(self, path: _Path) -> None: ...
+    def load(self, path: _Path) -> None: ...

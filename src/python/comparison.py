@@ -106,8 +106,9 @@ def _summarize(rows):
             stats["false_accept"] += int(decision == "Accept" and expected == "Reject")
             stats["false_reject"] += int(decision == "Reject" and expected == "Accept")
             stats["review"] += int(decision == "Review")
-            stats["missing"] += int(not side["measurements"] or
-                                    any(m["value_px"] is None for m in side["measurements"].values()))
+            readings = side["measurements"]
+            stats["missing"] += int(not readings or not row["expected_px"].keys() <= readings.keys() or
+                                    any(m["value_px"] is None for m in readings.values()))
             stats["measurement_errors"] += sum(m["within_tolerance"] is False for m in side["measurements"].values())
         times = sorted(row[key]["elapsed_ns"] for row in rows)
         stats["p50_ns"] = times[(len(times) - 1) // 2]

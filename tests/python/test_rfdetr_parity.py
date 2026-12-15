@@ -173,6 +173,7 @@ def _run_inferrt_rfdetr(
 
 @pytest.mark.parametrize(("model_name", "checkpoint_name", "resolution"), RFDETR_CASES)
 def test_rfdetr_native_tensorrt_matches_pytorch_export(
+    model_cache,
     repo_root: Path,
     build_dir: Path,
     model_root: Path,
@@ -215,7 +216,7 @@ def test_rfdetr_native_tensorrt_matches_pytorch_export(
         resolution=resolution,
     )
 
-    manifest_path = weights_path.with_suffix(".manifest.json")
+    manifest_path = model_cache()
     assert manifest_path.is_file(), f"RF-DETR engine manifest missing: {manifest_path}"
     manifest_version = json.loads(manifest_path.read_text(encoding="utf-8"))["version"]
     assert manifest_version == RFDETR_CACHE_VERSION, (

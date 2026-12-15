@@ -12,11 +12,10 @@ inline py::object inWorker(py::object method)
     return py::module_::import("asyncio").attr("to_thread")(std::move(method));
 }
 
-template<class Result, class Convert = std::identity>
+template<class Result, class Request = engine::ImageRequest<Result>, class Stream = engine::ImageStream<Result>,
+         class Convert = std::identity>
 void bindImageStream(py::module_ &m, const char *stream_name, const char *request_name, Convert convert = {})
 {
-    using Request = engine::ImageRequest<Result>;
-    using Stream  = engine::ImageStream<Result>;
     using Release = py::call_guard<py::gil_scoped_release>;
     py::class_<Request>(m, request_name)
         .def_property_readonly("id", &Request::id)

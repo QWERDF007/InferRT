@@ -1,7 +1,11 @@
+#include "PyImageView.hpp"
+#include <inferrt/features/ImageFeatureEncoder.hpp>
+#if INFERRT_BUILD_TENSORRT
 #include "PyImageStream.hpp"
 
-#include <inferrt/engine/FeatureStream.hpp>
 #include <inferrt/features/RegionMatcher.hpp>
+#include <inferrt/task/FeatureStream.hpp>
+#endif
 #include <pybind11/stl.h>
 #include <pybind11/stl/filesystem.h>
 
@@ -13,6 +17,7 @@ namespace py = pybind11;
 namespace {
 using irt::features::ImageFeatureEncoder;
 
+#if INFERRT_BUILD_TENSORRT
 using Exclusion = std::optional<std::array<int, 4>>;
 
 std::optional<cv::Rect> rectangle(const Exclusion &exclude)
@@ -23,12 +28,16 @@ std::optional<cv::Rect> rectangle(const Exclusion &exclude)
     return cv::Rect(x, y, w, h);
 }
 
+#endif
+
 std::shared_ptr<ImageFeatureEncoder> loadEncoder(const std::filesystem::path &weights, const std::string &model,
                                                  const std::string &feature, const std::string &runtime,
-                                                 size_t max_batch, const std::string &preprocess)
+                                                 size_t max_batch, const std::string &preprocess,
+                                                 irt::model::ModelPrecision precision)
 {
     auto config               = ImageFeatureEncoder::configFor(model, feature);
     config.model_runtime      = irt::model::ModelRuntime::parse(runtime);
+    config.model_precision    = precision;
     config.model_batch_size   = max_batch;
     config.preprocess_backend = irt::parsePreprocessBackend(preprocess);
     return std::make_shared<ImageFeatureEncoder>(config, weights);
@@ -66,6 +75,7 @@ py::array_t<float> encode(ImageFeatureEncoder &encoder, std::vector<py::array> i
 
 void bindEncoder(py::module_ &m)
 {
+#if INFERRT_BUILD_TENSORRT
     irt::python::bindImageStream<irt::HostTensor>(m, "FeatureStream", "FeatureRequest", [](irt::HostTensor tensor)
     {
         auto        storage = std::make_unique<irt::HostTensor>(std::move(tensor));
@@ -75,7 +85,9 @@ void bindEncoder(py::module_ &m)
         storage.release();
         return py::array_t<float>(dims, data, owner);
     });
+#endif
     py::class_<ImageFeatureEncoder, std::shared_ptr<ImageFeatureEncoder>>(m, "Encoder")
+#if INFERRT_BUILD_TENSORRT
         .def("stream", [](const ImageFeatureEncoder &encoder, size_t limit, int batch, int wait, bool raw,
                           std::optional<std::pair<int, int>> size)
         {
@@ -91,7 +103,17 @@ void bindEncoder(py::module_ &m)
            "Open a bounded BGR stream. CUDA preprocessing requires max_source_size=(width, height).")
         .def_static("load", &loadEncoder, py::arg("weights"), py::kw_only(), py::arg("model"), py::arg("feature") = "",
                     py::arg("runtime") = "tensorrt:0", py::arg("max_batch") = 1, py::arg("preprocess") = "cpu",
+                    py::arg("precision") = irt::model::ModelPrecision::FP16,
                     py::call_guard<py::gil_scoped_release>())
+#else
+        .def_static("load", [](const std::filesystem::path &weights, const std::string &model,
+                               const std::string &feature, const std::string &runtime, size_t max_batch)
+        {
+            return loadEncoder(weights, model, feature, runtime, max_batch, "cpu", irt::model::ModelPrecision::FP32);
+        }, py::arg("weights"), py::kw_only(), py::arg("model"), py::arg("feature"),
+           py::arg("runtime") = irt::features::defaultFeatureRuntime().toString(), py::arg("max_batch") = 1,
+           py::call_guard<py::gil_scoped_release>())
+#endif
         .def_property_readonly("feature", &ImageFeatureEncoder::featureName)
         .def_property_readonly("feature_dim", &ImageFeatureEncoder::featureDim)
         .def_property_readonly("feature_shape",
@@ -110,6 +132,7 @@ void bindEncoder(py::module_ &m)
             py::arg("raw") = false, py::arg("copy") = true,
             "Encode in input order. The leading axis always equals the number of images.");
 
+#if INFERRT_BUILD_TENSORRT
     using namespace irt::features;
     py::class_<RegionMatch>(m, "RegionMatch")
         .def_readonly("score", &RegionMatch::score)
@@ -156,4 +179,5 @@ void bindEncoder(py::module_ &m)
             return matcher.find(view, crop, {min_score, top_k, rectangle(exclude)});
         }, py::arg("image").noconvert(), py::arg("sample").noconvert(), py::kw_only(), py::arg("min_score") = 0.f,
            py::arg("top_k") = 20, py::arg("exclude") = py::none(), py::arg("copy") = true);
+#endif
 }

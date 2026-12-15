@@ -1,12 +1,11 @@
 #ifdef INFERRT_ENABLE_CUDA
 #include <cuda_runtime_api.h>
-#endif
-#include <dlpack/dlpack.h>
-#include <inferrt/core/Exception.hpp>
-#ifdef INFERRT_ENABLE_CUDA
 #include <inferrt/cvcuda/OpNMS.h>
+#include <inferrt/cvcuda/OpNMS.hpp>
 #include <inferrt/cvcuda/OpRoIAlign.h>
 #endif
+#include "PyDLPack.hpp"
+#include <inferrt/core/Exception.hpp>
 #include <inferrt/ops/BezierFit.hpp>
 #include <inferrt/ops/BSplineInterp.hpp>
 #include <inferrt/ops/DBSCAN.hpp>
@@ -22,6 +21,8 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -31,6 +32,15 @@
 namespace py = pybind11;
 
 namespace {
+
+using irt::python::dlpack::callDLPack;
+using irt::python::dlpack::currentCudaDevice;
+using irt::python::dlpack::dlDeviceIsCuda;
+using irt::python::dlpack::dlDeviceIsHost;
+using irt::python::dlpack::dlpackCapsulePointer;
+using irt::python::dlpack::dlShapeToVector;
+using irt::python::dlpack::hasDLPackProtocol;
+using irt::python::dlpack::isCompactRowMajor;
 
 struct TensorView
 {
@@ -46,126 +56,9 @@ struct TensorView
     }
 };
 
-bool hasDLPackProtocol(const py::handle &object)
-{
-    return PyObject_HasAttrString(object.ptr(), "__dlpack__") == 1;
-}
-
-py::object callDLPack(const py::handle &object, uintptr_t stream_ptr)
-{
-    py::object method = py::reinterpret_steal<py::object>(PyObject_GetAttrString(object.ptr(), "__dlpack__"));
-    if (!method)
-    {
-        throw py::error_already_set();
-    }
-
-    py::tuple args(0);
-    py::dict  kwargs;
-    if (stream_ptr != 0)
-    {
-        kwargs[py::str("stream")] = py::int_(stream_ptr);
-    }
-
-    PyObject *result = PyObject_Call(method.ptr(), args.ptr(), kwargs.ptr());
-    if (result == nullptr)
-    {
-        throw py::error_already_set();
-    }
-    return py::reinterpret_steal<py::object>(result);
-}
-
-DLManagedTensor *dlpackCapsulePointer(const py::handle &capsule)
-{
-    if (!PyCapsule_CheckExact(capsule.ptr()))
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "DLPack provider must return a PyCapsule from __dlpack__()");
-    }
-
-    auto *managed_tensor = static_cast<DLManagedTensor *>(PyCapsule_GetPointer(capsule.ptr(), "dltensor"));
-    if (managed_tensor == nullptr)
-    {
-        throw py::error_already_set();
-    }
-    return managed_tensor;
-}
-
-std::vector<int64_t> dlShapeToVector(const DLTensor &tensor)
-{
-    if (tensor.ndim < 0)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "DLPack tensor rank is invalid");
-    }
-    if (tensor.ndim > 0 && tensor.shape == nullptr)
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "DLPack tensor shape pointer is null");
-    }
-
-    std::vector<int64_t> shape;
-    shape.reserve(static_cast<size_t>(tensor.ndim));
-    for (int32_t i = 0; i < tensor.ndim; ++i)
-    {
-        if (tensor.shape[i] < 0)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "DLPack tensor has negative dimension at %d", i);
-        }
-        shape.push_back(tensor.shape[i]);
-    }
-    return shape;
-}
-
-bool isCompactRowMajor(const DLTensor &tensor)
-{
-    if (tensor.strides == nullptr || tensor.ndim <= 1)
-    {
-        return true;
-    }
-
-    int64_t expected_stride = 1;
-    for (int32_t i = tensor.ndim - 1; i >= 0; --i)
-    {
-        if (tensor.shape[i] == 0)
-        {
-            return true;
-        }
-        if (tensor.shape[i] != 1 && tensor.strides[i] != expected_stride)
-        {
-            return false;
-        }
-        expected_stride *= tensor.shape[i];
-    }
-    return true;
-}
-
 bool isFloat32(const DLDataType &dtype)
 {
     return dtype.code == kDLFloat && dtype.bits == 32 && dtype.lanes == 1;
-}
-
-bool dlDeviceIsHost(const DLDevice &device)
-{
-    return device.device_type == kDLCPU || device.device_type == kDLCUDAHost;
-}
-
-bool dlDeviceIsCuda(const DLDevice &device)
-{
-    return device.device_type == kDLCUDA || device.device_type == kDLCUDAManaged;
-}
-
-int currentCudaDevice()
-{
-#ifdef INFERRT_ENABLE_CUDA
-    int               device = 0;
-    const cudaError_t err    = cudaGetDevice(&device);
-    if (err != cudaSuccess)
-    {
-        throw irt::Exception(irt::Status::ERROR_DEVICE, "Failed to query current CUDA device: %s",
-                             cudaGetErrorString(err));
-    }
-    return device;
-#else
-    throw irt::Exception(irt::Status::ERROR_DEVICE, "CUDA support is disabled");
-#endif
 }
 
 TensorView makeTensorView(const py::handle &object, uintptr_t stream_ptr, const char *name)
@@ -585,12 +478,8 @@ py::array_t<float> runEvaluateBSpline(const py::handle &knots_object, const py::
     return output;
 }
 
-py::object runNMSV2(const py::handle &boxes_object, const py::handle &scores_object, float iou_threshold,
-                    uintptr_t stream_ptr)
+void validateNmsViews(const TensorView &boxes, const TensorView &scores)
 {
-    auto boxes  = makeTensorView(boxes_object, stream_ptr, "boxes");
-    auto scores = makeTensorView(scores_object, stream_ptr, "scores");
-
     validateFloat32(boxes, "boxes");
     validateFloat32(scores, "scores");
     validateRank(boxes, 2, "boxes");
@@ -605,6 +494,161 @@ py::object runNMSV2(const py::handle &boxes_object, const py::handle &scores_obj
                              "boxes and scores must contain the same number of elements");
     }
     ensureSameDevice(boxes, scores, "boxes", "scores");
+}
+
+py::object runCpuNms(const TensorView &boxes, const TensorView &scores, int num_boxes, float iou_threshold,
+                     py::object output, int64_t *out_ptr)
+{
+    int64_t keep_size = 0;
+    {
+        py::gil_scoped_release release;
+        const auto keep = irt::ops::nms(static_cast<const float *>(boxes.data), static_cast<const float *>(scores.data),
+                                        num_boxes, iou_threshold);
+        std::copy(keep.begin(), keep.end(), out_ptr);
+        keep_size = static_cast<int64_t>(keep.size());
+    }
+    return output.attr("narrow")(0, 0, keep_size);
+}
+
+#ifdef INFERRT_ENABLE_CUDA
+struct DeviceIntDeleter
+{
+    int device_id{-1};
+
+    void operator()(int *ptr) const noexcept
+    {
+        if (ptr == nullptr)
+        {
+            return;
+        }
+        int        prev      = -1;
+        const bool have_prev = (cudaGetDevice(&prev) == cudaSuccess);
+        if (device_id >= 0 && (!have_prev || prev != device_id))
+        {
+            (void)cudaSetDevice(device_id);
+        }
+        (void)cudaFree(ptr);
+        if (have_prev && device_id >= 0 && prev != device_id)
+        {
+            (void)cudaSetDevice(prev);
+        }
+    }
+};
+
+class DeviceIntBuffer final
+{
+public:
+    int *acquire(int device_id)
+    {
+        if (ptr_ != nullptr && ptr_.get_deleter().device_id == device_id)
+        {
+            return ptr_.get();
+        }
+        ptr_.reset();
+        int prev = -1;
+        checkCuda(cudaGetDevice(&prev), "Failed to query CUDA device");
+        if (prev != device_id)
+        {
+            checkCuda(cudaSetDevice(device_id), "Failed to set CUDA device");
+        }
+        int              *raw       = nullptr;
+        const cudaError_t alloc_err = cudaMalloc(reinterpret_cast<void **>(&raw), sizeof(int));
+        if (prev != device_id)
+        {
+            (void)cudaSetDevice(prev);
+        }
+        checkCuda(alloc_err, "Failed to allocate NMS keep count device scalar");
+        ptr_ = std::unique_ptr<int, DeviceIntDeleter>(raw, DeviceIntDeleter{device_id});
+        return ptr_.get();
+    }
+
+private:
+    std::unique_ptr<int, DeviceIntDeleter> ptr_{nullptr, DeviceIntDeleter{}};
+};
+#endif
+
+class PyNMS final
+{
+public:
+    py::object run(const py::handle &boxes_object, const py::handle &scores_object, float iou_threshold,
+                   uintptr_t stream_ptr = 0)
+    {
+        auto boxes  = makeTensorView(boxes_object, stream_ptr, "boxes");
+        auto scores = makeTensorView(scores_object, stream_ptr, "scores");
+        validateNmsViews(boxes, scores);
+
+        const int  num_boxes = checkedDimToInt(boxes.shape[0], "num_boxes");
+        py::object output    = torchEmpty({boxes.shape[0]}, "int64", boxes.tensor().device);
+        if (num_boxes == 0)
+        {
+            return output;
+        }
+
+        auto *out_ptr = static_cast<int64_t *>(torchDataPtr(output, "output"));
+#ifdef INFERRT_ENABLE_CUDA
+        if (dlDeviceIsCuda(boxes.tensor().device))
+        {
+            const auto stream     = reinterpret_cast<cudaStream_t>(stream_ptr);
+            const int  device_id  = boxes.tensor().device.device_id;
+            int        keep_count = 0;
+            {
+                py::gil_scoped_release        release;
+                std::lock_guard<std::mutex>   lock(mutex_);
+                int                          *count_ptr = keep_count_buf_.acquire(device_id);
+                const auto                    status
+                    = nms_op_(static_cast<const float *>(boxes.data), static_cast<const float *>(scores.data), out_ptr,
+                              count_ptr, num_boxes, iou_threshold, stream);
+                throwIfStatus(status, "cvcuda.NMS");
+                ++cuda_calls_;
+                checkCuda(cudaMemcpyAsync(&keep_count, count_ptr, sizeof(int), cudaMemcpyDeviceToHost, stream),
+                          "Failed to copy NMS keep count to host");
+                checkCuda(cudaStreamSynchronize(stream), "Failed to synchronize NMS stream");
+            }
+            return output.attr("narrow")(0, 0, keep_count);
+        }
+#endif
+        return runCpuNms(boxes, scores, num_boxes, iou_threshold, std::move(output), out_ptr);
+    }
+
+    py::dict workspaceStats() const
+    {
+        py::dict stats_dict;
+#ifdef INFERRT_ENABLE_CUDA
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto stats = nms_op_.workspaceStats();
+        const size_t reuses = cuda_calls_ >= stats.allocation_count ? cuda_calls_ - stats.allocation_count : 0;
+        stats_dict["allocations"]     = stats.allocation_count;
+        stats_dict["releases"]        = stats.release_count;
+        stats_dict["reuses"]          = reuses;
+        stats_dict["workspace_bytes"] = stats.workspace_bytes;
+        stats_dict["device_id"]       = stats.device_id;
+        stats_dict["stream"]          = stats.stream;
+#else
+        stats_dict["allocations"]     = size_t{0};
+        stats_dict["releases"]        = size_t{0};
+        stats_dict["reuses"]          = size_t{0};
+        stats_dict["workspace_bytes"] = size_t{0};
+        stats_dict["device_id"]       = -1;
+        stats_dict["stream"]          = uintptr_t{0};
+#endif
+        return stats_dict;
+    }
+
+private:
+#ifdef INFERRT_ENABLE_CUDA
+    mutable std::mutex mutex_{};
+    irt::cvcuda::NMS   nms_op_{};
+    DeviceIntBuffer    keep_count_buf_{};
+    size_t             cuda_calls_{0};
+#endif
+};
+
+py::object runNMSV2(const py::handle &boxes_object, const py::handle &scores_object, float iou_threshold,
+                    uintptr_t stream_ptr)
+{
+    auto boxes  = makeTensorView(boxes_object, stream_ptr, "boxes");
+    auto scores = makeTensorView(scores_object, stream_ptr, "scores");
+    validateNmsViews(boxes, scores);
 
     const int  num_boxes = checkedDimToInt(boxes.shape[0], "num_boxes");
     py::object output    = torchEmpty({boxes.shape[0]}, "int64", boxes.tensor().device);
@@ -636,15 +680,7 @@ py::object runNMSV2(const py::handle &boxes_object, const py::handle &scores_obj
     }
 #endif
 
-    int64_t keep_size = 0;
-    {
-        py::gil_scoped_release release;
-        const auto keep = irt::ops::nms(static_cast<const float *>(boxes.data), static_cast<const float *>(scores.data),
-                                        num_boxes, iou_threshold);
-        std::copy(keep.begin(), keep.end(), out_ptr);
-        keep_size = static_cast<int64_t>(keep.size());
-    }
-    return output.attr("narrow")(0, 0, keep_size);
+    return runCpuNms(boxes, scores, num_boxes, iou_threshold, std::move(output), out_ptr);
 }
 
 py::object runRoIAlignV2(const py::handle &input_object, const py::handle &rois_object, const py::object &output_size,
@@ -724,7 +760,7 @@ PYBIND11_MODULE(inferrt_ops_py, m)
 {
     m.doc() = "InferRT ops Python bindings";
 
-    py::register_exception<irt::Exception>(m, "InferRTOpsError");
+    py::register_local_exception<irt::Exception>(m, "InferRTOpsError");
 
     py::enum_<irt::ops::ClusteringAlgorithm>(m, "ClusteringAlgorithm")
         .value("Brute", irt::ops::ClusteringAlgorithm::Brute)
@@ -829,6 +865,12 @@ PYBIND11_MODULE(inferrt_ops_py, m)
     m.def("dbscan", &runDBSCAN, py::arg("samples"), py::arg("config"),
           "Performs DBSCAN clustering on a float32 sample matrix using DBSCANConfig.");
 
+    m.def("hdbscan", [](const py::handle &samples, int min_cluster_size)
+    {
+        irt::ops::HDBSCANConfig config;
+        config.min_cluster_size = min_cluster_size;
+        return runHDBSCAN(samples, config);
+    }, py::arg("samples"), py::kw_only(), py::arg("min_cluster_size"));
     m.def("hdbscan", &runHDBSCAN, py::arg("samples"), py::arg("config"),
           "Performs HDBSCAN clustering on a float32 sample matrix using HDBSCANConfig.");
 
@@ -848,6 +890,13 @@ PYBIND11_MODULE(inferrt_ops_py, m)
 
     m.def("evaluate_b_spline", &runEvaluateBSpline, py::arg("knots"), py::arg("coefficients"), py::arg("degree"),
           py::arg("x_eval"), "Evaluates a B-spline returned by make_interp_spline.");
+
+    py::class_<PyNMS>(m, "NMS",
+                      "Stateful NMS operator that reuses CUDA device workspace across calls.")
+        .def(py::init<>())
+        .def("__call__", &PyNMS::run, py::arg("boxes"), py::arg("scores"), py::arg("iou_threshold"),
+             py::arg("stream_ptr") = uintptr_t{0})
+        .def("workspace_stats", &PyNMS::workspaceStats);
 
     m.def("nms_v2", &runNMSV2, py::arg("boxes"), py::arg("scores"), py::arg("iou_threshold"),
           py::arg("stream_ptr") = uintptr_t{0},

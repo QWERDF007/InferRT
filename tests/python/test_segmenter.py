@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 import pytest
 
-from helpers.model_integration import require_file
+from helpers.model_integration import resolve_model_file
 from helpers.vision import ensure_module_path
 
 
@@ -21,7 +21,7 @@ def sdk(build_dir):
 
 @pytest.fixture(scope="module")
 def edge_weights(model_root):
-    return require_file(model_root / "sam/edge_sam.wts", "EdgeSAM weights")
+    return resolve_model_file(model_root, ("sam/edge_sam.wts", "edgesam/edge_sam.wts"), "EdgeSAM weights")
 
 
 def build_reference(sdk, name, weights, directory, variable):
@@ -51,14 +51,36 @@ def test_whole_graph_preserves_prediction_after_failed_reload(sdk, full_graph, f
     assert not model.can_encode
     with pytest.raises(sdk.InferRTError):
         model.encode(frame)
-    prompt = dict(box=(45, 230, 760, 720))
+    prompt = dict(box=(45, 230, 715, 490))
     expected = model.predict(frame, **prompt)
+    assert model.predict(frame, box=(300, 350, 100, 120)).shape == frame.shape[:2]
     assert expected.shape == frame.shape[:2] and expected.dtype == np.uint8
     assert set(np.unique(expected)) == {0, 255}
     for _ in range(2):
         with pytest.raises(sdk.InferRTError):
             model.reload(str(tmp_path / "missing.engine"))
         np.testing.assert_array_equal(model.predict(frame, **prompt), expected)
+
+
+@pytest.mark.integration
+@pytest.mark.slow
+def test_edge_sam_fp16_preserves_foreground(sdk, edge_weights, frame, tmp_path, full_graph):
+    config = sdk.ModelConfig()
+    config.precision = sdk.ModelPrecision.FP16
+    builder = sdk.create_model("edge_sam", config=config)
+    builder.build(str(edge_weights))
+    engine = tmp_path / "edge_sam_fp16.engine"
+    builder.save(str(engine))
+    half = sdk.Segmenter.load(str(engine), model="edge_sam")
+    reference = sdk.Segmenter.load(str(full_graph), model="edge_sam")
+    for prompt in (dict(box=(45, 230, 715, 490)), dict(points=[(175, 490)])):
+        expected = reference.predict(frame, **prompt)
+        actual = half.predict(frame, **prompt, return_details=True)
+        assert np.isfinite(actual.low_res_logits).all() and np.isfinite(actual.score)
+        assert cv2.countNonZero(expected) > 0
+        intersection = cv2.countNonZero(expected & actual.mask)
+        union = cv2.countNonZero(expected | actual.mask)
+        assert intersection / union >= 0.95, (prompt, intersection, union)
 
 
 @pytest.mark.integration
@@ -101,7 +123,7 @@ def test_reuse_and_reload_keep_each_image_bound_to_its_decoder(sdk, full_graph, 
     one = model.encode(frame)
     frame[:] = 0
     two = model.encode(frame[:, :320])
-    prompt = dict(box=(45, 230, 760, 720))
+    prompt = dict(box=(45, 230, 715, 490))
     expected = one.predict(**prompt)
     point = one.predict(points=[(180, 520)])
     assert not np.array_equal(expected, point)
@@ -125,12 +147,12 @@ def test_reuse_and_reload_keep_each_image_bound_to_its_decoder(sdk, full_graph, 
 @pytest.mark.integration
 @pytest.mark.slow
 def test_sam21_tiny_split_with_high_resolution_features(sdk, model_root, frame, tmp_path):
-    checkpoint = require_file(model_root / "sam/sam2.1_hiera_tiny.pt", "SAM 2.1 Tiny")
+    checkpoint = resolve_model_file(model_root, ("sam/sam2.1_hiera_tiny.pt", "sam2/sam2.1_hiera_tiny.pt"), "SAM 2.1 Tiny")
     graph = build_reference(sdk, "sam2_1_hiera_tiny", checkpoint, tmp_path, "INFERRT_TEST_SAM21_ENGINE")
     model = sdk.Segmenter.load(checkpoint, model="sam2_1_hiera_tiny", preprocess="cuda")
     view = model.encode(frame)
     point = view.predict(points=[(175, 490)], return_details=True)
-    prompt = dict(box=(45, 230, 760, 720))
+    prompt = dict(box=(45, 230, 715, 490))
     box = view.predict(**prompt)
     assert not np.array_equal(point.mask, box)
     feedback = view.predict(**prompt, mask_input=point.low_res_logits)

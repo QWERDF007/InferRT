@@ -7,14 +7,14 @@
  */
 
 #include <cuda_runtime_api.h>
-#include <dlpack/dlpack.h>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/core/Tensor.hpp>
 #include <inferrt/model/Buffers.hpp>
 #include <inferrt/model/Classifier.hpp>
 #include <inferrt/model/Detector.hpp>
 #include <inferrt/model/InstanceSegmenter.hpp>
-#include "PyImageView.hpp"
+#include "PyDLPack.hpp"
+#include "PyImageTasks.hpp"
 #include "PyImageStream.hpp"
 #include <inferrt/model/ModelFactory.hpp>
 #include <inferrt/model/Utils.hpp>
@@ -29,10 +29,12 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <span>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -246,70 +248,14 @@ bool isCContiguous(const py::array &array)
     return (array.flags() & py::array::c_style) != 0;
 }
 
-/**
- * @brief 检测 Python 对象是否实现 `__dlpack__` 协议。
- * @param object 待检测对象。
- * @return 若存在 `__dlpack__` 属性则返回 true。
- */
-bool hasDLPackProtocol(const py::handle &object)
-{
-    return PyObject_HasAttrString(object.ptr(), "__dlpack__") == 1;
-}
-
-/**
- * @brief 调用对象的 `__dlpack__()` 并返回 DLPack 胶囊。
- * 
- *        PyCapsule 的设计理念是：把一个 C 语言的 void* 指针“装”进去，外面包一层不透明的壳。
- * @param object 实现 DLPack 协议的 Python 张量对象。
- * @param stream_ptr 可选 CUDA stream 指针；非 0 时作为 `stream` 关键字传入。
- * @return 包含 `DLManagedTensor` 的 PyCapsule 对象。
- */
-py::object callDLPack(const py::handle &object, uintptr_t stream_ptr)
-{
-    py::object method = py::reinterpret_steal<py::object>(PyObject_GetAttrString(object.ptr(), "__dlpack__"));
-    if (!method)
-    {
-        throw py::error_already_set();
-    }
-
-    py::tuple args = py::tuple();
-    py::dict  kwargs;
-    if (stream_ptr != 0)
-    {
-        kwargs[py::str("stream")] = py::int_(stream_ptr);
-    }
-
-    PyObject *result = PyObject_Call(method.ptr(), args.ptr(), kwargs.ptr());
-    if (result == nullptr)
-    {
-        throw py::error_already_set();
-    }
-
-    return py::reinterpret_steal<py::object>(result);
-}
-
-/**
- * @brief 从 DLPack 胶囊中取出 `DLManagedTensor` 指针（不消费胶囊所有权）。
- * @param capsule `__dlpack__()` 返回的 PyCapsule。
- * @return 托管张量指针；胶囊名须为 `"dltensor"`。
- * @throws irt::Exception 对象不是合法 DLPack 胶囊时抛出。
- */
-DLManagedTensor *consumeDLPackCapsulePointer(const py::handle &capsule)
-{
-    if (!PyCapsule_CheckExact(capsule.ptr()))
-    {
-        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
-                             "DLPack provider must return a PyCapsule from __dlpack__()");
-    }
-
-    auto *managed_tensor = static_cast<DLManagedTensor *>(PyCapsule_GetPointer(capsule.ptr(), "dltensor"));
-    if (managed_tensor == nullptr)
-    {
-        throw py::error_already_set();
-    }
-
-    return managed_tensor;
-}
+using irt::python::dlpack::callDLPack;
+using irt::python::dlpack::currentCudaDevice;
+using irt::python::dlpack::dlDeviceIsCuda;
+using irt::python::dlpack::dlDeviceIsHost;
+using irt::python::dlpack::dlpackCapsulePointer;
+using irt::python::dlpack::dlShapeToVector;
+using irt::python::dlpack::hasDLPackProtocol;
+using irt::python::dlpack::isCompactRowMajor;
 
 /**
  * @brief 将 DLPack 数据类型映射为核心数据类型。
@@ -362,91 +308,6 @@ irt::TensorDataType dlDataTypeToCore(const DLDataType &dtype)
                          static_cast<unsigned>(dtype.lanes));
 }
 
-/**
- * @brief 将 DLPack 张量的 shape 转为 int64 向量。
- * @param tensor DLPack `DLTensor`。
- * @return 各维大小列表。
- * @throws irt::Exception 存在负维度时抛出。
- */
-std::vector<int64_t> dlShapeToVector(const DLTensor &tensor)
-{
-    std::vector<int64_t> shape;
-    shape.reserve(static_cast<size_t>(tensor.ndim));
-    for (int32_t i = 0; i < tensor.ndim; ++i)
-    {
-        if (tensor.shape[i] < 0)
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "DLPack tensor has negative dimension at %d", i);
-        }
-        shape.push_back(tensor.shape[i]);
-    }
-    return shape;
-}
-
-/**
- * @brief 判断 DLPack 张量是否为紧凑的行主序（末维 stride 为 1）布局。
- * @param tensor DLPack `DLTensor`。
- * @return 无 stride 信息、秩 ≤ 1 或各维 stride 符合行主序时返回 true。
- */
-bool isCompactRowMajor(const DLTensor &tensor)
-{
-    if (tensor.strides == nullptr || tensor.ndim <= 1)
-    {
-        return true;
-    }
-
-    int64_t expected_stride = 1;
-    for (int32_t i = tensor.ndim - 1; i >= 0; --i)
-    {
-        if (tensor.shape[i] == 0)
-        {
-            return true;
-        }
-        if (tensor.shape[i] != 1 && tensor.strides[i] != expected_stride)
-        {
-            return false;
-        }
-        if (tensor.shape[i] < 0
-            || expected_stride > std::numeric_limits<int64_t>::max() / std::max<int64_t>(tensor.shape[i], 1))
-        {
-            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT, "DLPack tensor stride calculation overflows");
-        }
-        expected_stride *= tensor.shape[i];
-    }
-    return true;
-}
-
-/**
- * @brief 判断 DLPack 设备是否为主机内存。
- * @param device DLPack 设备描述符。
- * @return CPU 或 CUDA 固定主机内存时返回 true。
- */
-bool dlDeviceIsHost(const DLDevice &device)
-{
-    return device.device_type == kDLCPU || device.device_type == kDLCUDAHost;
-}
-
-/**
- * @brief 判断 DLPack 设备是否为 CUDA 设备内存。
- * @param device DLPack 设备描述符。
- * @return CUDA 或 CUDA 托管内存时返回 true。
- */
-bool dlDeviceIsCuda(const DLDevice &device)
-{
-    return device.device_type == kDLCUDA || device.device_type == kDLCUDAManaged;
-}
-
-/**
- * @brief 查询当前 CUDA 上下文绑定的设备编号。
- * @return 设备 ID。
- */
-int currentCudaDevice()
-{
-    int device = 0;
-    IRT_CHECK_THROW(cudaGetDevice(&device), "Failed to query current CUDA device");
-    return device;
-}
-
 using DeviceBuffer = irt::model::DeviceBuffer;
 
 struct HostTensorBinding
@@ -466,19 +327,16 @@ struct HostTensorBinding
  */
 struct TensorBinding
 {
-    std::string  name;          ///< 张量名称，与 engine 绑定名一致。
-    py::array    host_array;    ///< 宿主侧 NumPy 数组（输入/输出数据）。
-    DeviceBuffer device_buffer; ///< 与 host_array 等长的设备端 staging 缓冲区。
+    std::string name;               ///< 张量名称，与 engine 绑定名一致。
+    py::array   host_array;         ///< 宿主侧 NumPy 数组（输入/输出数据）。
+    void       *device_ptr{nullptr};///< 从 PyModel 复用池借用的设备端 staging 缓冲区。
+    size_t      num_bytes{0};       ///< 逻辑字节数。
 
-    /**
-     * @brief 构造张量绑定对象。
-     * @param tensor_name 张量名称。
-     * @param array 宿主侧 NumPy 数组。
-     */
-    TensorBinding(std::string tensor_name, py::array array)
+    TensorBinding(std::string tensor_name, py::array array, void *dev_ptr, size_t bytes)
         : name(std::move(tensor_name))
         , host_array(std::move(array))
-        , device_buffer(static_cast<size_t>(host_array.nbytes()), irt::TensorDataType::U8)
+        , device_ptr(dev_ptr)
+        , num_bytes(bytes)
     {
     }
 };
@@ -495,20 +353,19 @@ struct NamedTensorObject
 /**
  * @brief 保存一次 DLPack / NumPy 混合推理所需的张量绑定状态。
  *
- * 支持直接使用 CUDA 设备指针，或在主机内存与 staging 缓冲区之间按需拷贝。
+ * 支持直接使用 CUDA 设备指针，或在主机内存与复用 staging 缓冲区之间按需拷贝。
  */
 struct TensorBindingV2
 {
-    std::string  name;                        ///< 张量名称。
-    py::object   object;                      ///< 原始 Python 张量对象，用于返回值透传。
-    py::object   dlpack_capsule;              ///< `__dlpack__()` 返回的胶囊；NumPy 路径为空。
-    py::array    host_array;                  ///< NumPy 路径下的宿主数组。
-    void        *host_ptr{nullptr};           ///< 主机侧数据指针（NumPy 或 DLPack 主机张量）。
-    void        *device_ptr{nullptr};         ///< 送入 TensorRT 的设备指针。
-    DeviceBuffer staging_buffer;              ///< 主机张量对应的设备 staging 区。
-    size_t       num_bytes{0};                ///< 张量数据区字节数。
-    bool         copy_input_to_device{false}; ///< 推理前是否执行 H2D。
-    bool         copy_output_to_host{false};  ///< 推理后是否执行 D2H。
+    std::string name;                        ///< 张量名称。
+    py::object  object;                      ///< 原始 Python 张量对象，用于返回值透传。
+    py::object  dlpack_capsule;              ///< `__dlpack__()` 返回的胶囊；NumPy 路径为空。
+    py::array   host_array;                  ///< NumPy 路径下的宿主数组。
+    void       *host_ptr{nullptr};           ///< 主机侧数据指针（NumPy 或 DLPack 主机张量）。
+    void       *device_ptr{nullptr};         ///< 送入 TensorRT 的设备指针。
+    size_t      num_bytes{0};                ///< 张量数据区字节数。
+    bool        copy_input_to_device{false}; ///< 推理前是否执行 H2D。
+    bool        copy_output_to_host{false};  ///< 推理后是否执行 D2H。
 };
 
 /**
@@ -554,6 +411,32 @@ public:
         }
     }
 
+    ~PyModel() noexcept
+    {
+        clearStagingBuffers();
+    }
+
+    PyModel(const PyModel &)            = delete;
+    PyModel &operator=(const PyModel &) = delete;
+    PyModel(PyModel &&)                 = delete;
+    PyModel &operator=(PyModel &&)      = delete;
+
+    size_t stagingAllocations() const noexcept
+    {
+        std::lock_guard<std::mutex> lock(exec_mutex_);
+        return staging_allocations_;
+    }
+
+    void clearStagingBuffers()
+    {
+        std::unique_lock<std::mutex> lock(exec_mutex_, std::defer_lock);
+        {
+            py::gil_scoped_release release;
+            lock.lock();
+        }
+        clearStagingBuffersLocked();
+    }
+
     /**
      * @brief 返回模型名称。
      * @return 模型名称。
@@ -592,7 +475,13 @@ public:
      */
     void build(const std::string &weights_file)
     {
-        model_->build(weights_file);
+        std::unique_lock<std::mutex> lock(exec_mutex_, std::defer_lock);
+        {
+            py::gil_scoped_release release;
+            lock.lock();
+            clearStagingBuffersLocked();
+            model_->build(weights_file);
+        }
     }
 
     /**
@@ -601,7 +490,13 @@ public:
      */
     void load(const std::string &engine_file)
     {
-        model_->load(engine_file);
+        std::unique_lock<std::mutex> lock(exec_mutex_, std::defer_lock);
+        {
+            py::gil_scoped_release release;
+            lock.lock();
+            clearStagingBuffersLocked();
+            model_->load(engine_file);
+        }
     }
 
     /**
@@ -610,7 +505,12 @@ public:
      */
     void save(const std::string &engine_file)
     {
-        model_->save(engine_file);
+        std::unique_lock<std::mutex> lock(exec_mutex_, std::defer_lock);
+        {
+            py::gil_scoped_release release;
+            lock.lock();
+            model_->save(engine_file);
+        }
     }
 
     /**
@@ -619,7 +519,13 @@ public:
      */
     void buildOrLoad(const std::string &weights_file)
     {
-        model_->buildOrLoad(weights_file);
+        std::unique_lock<std::mutex> lock(exec_mutex_, std::defer_lock);
+        {
+            py::gil_scoped_release release;
+            lock.lock();
+            clearStagingBuffersLocked();
+            model_->buildOrLoad(weights_file);
+        }
     }
 
     /**
@@ -935,7 +841,9 @@ private:
             }
 
             model_->setTensorShape(input_name, vectorToShape(shape));
-            bindings.emplace_back(input_name, std::move(array));
+            const size_t num_bytes = static_cast<size_t>(array.nbytes());
+            void        *dev_ptr   = acquireStagingBuffer("in:" + input_name, num_bytes);
+            bindings.emplace_back(input_name, std::move(array), dev_ptr, num_bytes);
         }
 
         return bindings;
@@ -963,7 +871,8 @@ private:
 
                 std::vector<py::ssize_t> py_shape(shape.begin(), shape.end());
                 py::array                array(dataTypeToPyDType(data_type), py_shape);
-                if (static_cast<size_t>(array.nbytes())
+                const size_t             num_bytes = static_cast<size_t>(array.nbytes());
+                if (num_bytes
                     != irt::checkedSizeMul(tensorElementCount(shape, tensor_name),
                                            irt::model::dataTypeSize(data_type), "Tensor byte size"))
                 {
@@ -971,7 +880,8 @@ private:
                                          tensor_name.c_str());
                 }
 
-                bindings.emplace_back(tensor_name, std::move(array));
+                void *dev_ptr = acquireStagingBuffer("out:" + tensor_name, num_bytes);
+                bindings.emplace_back(tensor_name, std::move(array), dev_ptr, num_bytes);
             }
             return bindings;
         }
@@ -990,7 +900,9 @@ private:
             const auto data_type = model_->tensorDataType(tensor_name);
             const auto shape     = dimsToVector(model_->tensorShape(tensor_name));
             validateOutputArray(tensor_name, array, data_type, shape);
-            bindings.emplace_back(tensor_name, std::move(array));
+            const size_t num_bytes = static_cast<size_t>(array.nbytes());
+            void        *dev_ptr   = acquireStagingBuffer("out:" + tensor_name, num_bytes);
+            bindings.emplace_back(tensor_name, std::move(array), dev_ptr, num_bytes);
         }
 
         return bindings;
@@ -1203,8 +1115,8 @@ private:
             binding.host_array           = std::move(array);
             binding.host_ptr             = binding.host_array.mutable_data();
             binding.num_bytes            = static_cast<size_t>(binding.host_array.nbytes());
-            binding.staging_buffer       = DeviceBuffer(binding.num_bytes, irt::TensorDataType::U8);
-            binding.device_ptr           = binding.staging_buffer.data();
+            binding.device_ptr           = acquireStagingBuffer((is_input ? "in:" : "out:") + tensor_name,
+                                                                binding.num_bytes);
             binding.copy_input_to_device = is_input;
             binding.copy_output_to_host  = !is_input;
             return binding;
@@ -1218,7 +1130,7 @@ private:
         }
 
         binding.dlpack_capsule     = callDLPack(object, stream_ptr);
-        auto       *managed_tensor = consumeDLPackCapsulePointer(binding.dlpack_capsule);
+        auto       *managed_tensor = dlpackCapsulePointer(binding.dlpack_capsule);
         const auto &tensor         = managed_tensor->dl_tensor;
 
         validateDLPackTensor(tensor_name, tensor, expected_dtype, expected_shape);
@@ -1247,8 +1159,8 @@ private:
         if (dlDeviceIsHost(tensor.device))
         {
             binding.host_ptr             = tensor_ptr;
-            binding.staging_buffer       = DeviceBuffer(binding.num_bytes, irt::TensorDataType::U8);
-            binding.device_ptr           = binding.staging_buffer.data();
+            binding.device_ptr           = acquireStagingBuffer((is_input ? "in:" : "out:") + tensor_name,
+                                                                binding.num_bytes);
             binding.copy_input_to_device = is_input;
             binding.copy_output_to_host  = !is_input;
             return binding;
@@ -1289,7 +1201,7 @@ private:
             }
             else
             {
-                const auto *managed_tensor = consumeDLPackCapsulePointer(binding.dlpack_capsule);
+                const auto *managed_tensor = dlpackCapsulePointer(binding.dlpack_capsule);
                 shape                      = dlShapeToVector(managed_tensor->dl_tensor);
             }
 
@@ -1375,25 +1287,11 @@ private:
         };
         for (auto &input : inputs)
         {
-            if constexpr (std::is_same_v<BindingType, TensorBinding>)
-            {
-                buffers.push_back(make_view(input.name, input.device_buffer.data(), input.device_buffer.size()));
-            }
-            else
-            {
-                buffers.push_back(make_view(input.name, input.device_ptr, input.num_bytes));
-            }
+            buffers.push_back(make_view(input.name, input.device_ptr, input.num_bytes));
         }
         for (auto &output : outputs)
         {
-            if constexpr (std::is_same_v<BindingType, TensorBinding>)
-            {
-                buffers.push_back(make_view(output.name, output.device_buffer.data(), output.device_buffer.size()));
-            }
-            else
-            {
-                buffers.push_back(make_view(output.name, output.device_ptr, output.num_bytes));
-            }
+            buffers.push_back(make_view(output.name, output.device_ptr, output.num_bytes));
         }
         return buffers;
     }
@@ -1456,8 +1354,8 @@ private:
             }
             else
             {
-                IRT_CHECK_THROW(cudaMemcpyAsync(input.device_buffer.data(), input.host_array.data(),
-                                                input.device_buffer.size(), cudaMemcpyHostToDevice, stream),
+                IRT_CHECK_THROW(cudaMemcpyAsync(input.device_ptr, input.host_array.data(), input.num_bytes,
+                                                cudaMemcpyHostToDevice, stream),
                                 "Failed to copy input tensor to device: %s", input.name.c_str());
             }
         }
@@ -1486,8 +1384,8 @@ private:
             }
             else
             {
-                IRT_CHECK_THROW(cudaMemcpyAsync(output.host_array.mutable_data(), output.device_buffer.data(),
-                                                output.device_buffer.size(), cudaMemcpyDeviceToHost, stream),
+                IRT_CHECK_THROW(cudaMemcpyAsync(output.host_array.mutable_data(), output.device_ptr, output.num_bytes,
+                                                cudaMemcpyDeviceToHost, stream),
                                 "Failed to copy output tensor to host: %s", output.name.c_str());
             }
         }
@@ -1506,6 +1404,11 @@ private:
                        const std::vector<std::string>                         &output_names,
                        const std::function<void(std::span<const irt::BufferView>)> &forward_fn, uintptr_t stream_value)
     {
+        std::unique_lock<std::mutex> exec_lock(exec_mutex_, std::defer_lock);
+        {
+            py::gil_scoped_release release;
+            exec_lock.lock();
+        }
         auto input_bindings  = prepareInputBindings(inputs);
         auto output_bindings = prepareOutputBindings(outputs, output_names);
         auto buffers         = buildBufferList(input_bindings, output_bindings);
@@ -1526,6 +1429,11 @@ private:
                            const std::vector<std::string>                         &output_names,
                            const std::function<void(std::span<const irt::BufferView>)> &forward_fn)
     {
+        std::unique_lock<std::mutex> exec_lock(exec_mutex_, std::defer_lock);
+        {
+            py::gil_scoped_release release;
+            exec_lock.lock();
+        }
         auto input_bindings  = prepareHostInputBindings(inputs);
         auto output_bindings = prepareHostOutputBindings(outputs, output_names);
         auto buffers         = buildHostBufferList(input_bindings, output_bindings);
@@ -1551,6 +1459,11 @@ private:
                          const std::vector<std::string> &output_names, uintptr_t stream_value,
                          const std::function<void(std::span<const irt::BufferView>)> &forward_fn)
     {
+        std::unique_lock<std::mutex> exec_lock(exec_mutex_, std::defer_lock);
+        {
+            py::gil_scoped_release release;
+            exec_lock.lock();
+        }
         auto input_bindings  = prepareInputBindingsV2(inputs, stream_value);
         auto output_bindings = prepareOutputBindingsV2(outputs, output_names, stream_value);
         auto buffers         = buildBufferList(input_bindings, output_bindings);
@@ -1567,7 +1480,53 @@ private:
         return py::reinterpret_borrow<py::object>(outputs);
     }
 
-    std::unique_ptr<irt::model::IModel> model_; ///< 底层 C++ 模型实例。
+    void *acquireStagingBuffer(const std::string &key, const size_t num_bytes)
+    {
+        if (num_bytes == 0U)
+        {
+            return nullptr;
+        }
+        const int dev = currentCudaDevice();
+        if (staging_device_ != dev)
+        {
+            clearStagingBuffersLocked();
+            staging_device_ = dev;
+        }
+        auto &buf = staging_buffers_[key];
+        if (buf.capacity() < num_bytes)
+        {
+            buf.resize(num_bytes, irt::TensorDataType::U8);
+            ++staging_allocations_;
+        }
+        return buf.data();
+    }
+
+    void clearStagingBuffersLocked() noexcept
+    {
+        if (staging_buffers_.empty())
+        {
+            staging_device_ = -1;
+            return;
+        }
+        int prev_device = -1;
+        const bool have_prev = (cudaGetDevice(&prev_device) == cudaSuccess);
+        if (staging_device_ >= 0 && (!have_prev || prev_device != staging_device_))
+        {
+            (void)cudaSetDevice(staging_device_);
+        }
+        staging_buffers_.clear();
+        if (have_prev && staging_device_ >= 0 && prev_device != staging_device_)
+        {
+            (void)cudaSetDevice(prev_device);
+        }
+        staging_device_ = -1;
+    }
+
+    mutable std::mutex                        exec_mutex_{};
+    std::unordered_map<std::string, DeviceBuffer> staging_buffers_{};
+    int                                       staging_device_{-1};
+    size_t                                    staging_allocations_{0};
+    std::unique_ptr<irt::model::IModel>       model_; ///< 底层 C++ 模型实例。
 };
 
 } // namespace
@@ -1584,11 +1543,9 @@ PYBIND11_MODULE(inferrt_model_py, m)
     m.attr("openvino_enabled")    = py::bool_(INFERRT_BUILD_OPENVINO != 0);
 
     /** Python 侧 InferRT 异常类型，对应 C++ `irt::Exception`。 */
-    py::register_exception<irt::Exception>(m, "InferRTError");
+    py::register_local_exception<irt::Exception>(m, "InferRTError");
     extern void bindSegmenter(py::module_ &);
     bindSegmenter(m);
-    extern void bindEncoder(py::module_ &);
-    bindEncoder(m);
     extern void bindRoiEncoder(py::module_ &);
     bindRoiEncoder(m);
     using Metrics = irt::engine::EngineMetricsSnapshot;
@@ -1606,130 +1563,7 @@ PYBIND11_MODULE(inferrt_model_py, m)
     irt::python::bindImageStream<irt::Instances>(m, "InstanceStream", "InstanceRequest");
 
     m.def("read_imagenet_labels", &irt::model::readImagenetLabels, py::arg("path"));
-    py::class_<irt::Classification>(m, "Classification")
-        .def_readonly("class_id", &irt::Classification::class_id)
-        .def_readonly("label", &irt::Classification::label)
-        .def_readonly("logit", &irt::Classification::logit)
-        .def_readonly("score", &irt::Classification::score);
-    py::class_<irt::Classifier>(m, "Classifier")
-        .def("stream", [](const irt::Classifier &task, size_t limit, int batch, int wait, int top_k) {
-            py::gil_scoped_release release;
-            return irt::engine::openStream(task, {limit, batch, std::chrono::milliseconds(wait)}, top_k);
-        }, py::kw_only(), py::arg("max_inflight") = 8, py::arg("batch_size") = 1, py::arg("batch_wait_ms") = 0,
-           py::arg("top_k") = 1)
-        .def_static("load", [](const std::string &path, std::string runtime, std::string model,
-                               std::vector<std::string> labels, std::optional<std::pair<int, int>> size,
-                               int classes, int max_batch) {
-            irt::ClassifierConfig config;
-            config.runtime = std::move(runtime);
-            config.model = std::move(model);
-            config.max_batch = max_batch;
-            if (size) config.input_size = cv::Size(size->first, size->second);
-            config.classes = classes;
-            config.labels = std::move(labels);
-            py::gil_scoped_release release;
-            return irt::Classifier::load(path, std::move(config));
-        }, py::arg("path"), py::kw_only(), py::arg("runtime") = "tensorrt", py::arg("model") = "",
-           py::arg("labels") = std::vector<std::string>{}, py::arg("input_size") = py::none(),
-           py::arg("classes") = 0, py::arg("max_batch") = 1)
-        .def_property_readonly("input_size", [](const irt::Classifier &classifier) {
-            const auto size = classifier.inputSize();
-            return py::make_tuple(size.width, size.height);
-        })
-        .def("__call__", [](irt::Classifier &classifier, py::array image, int k, bool copy) {
-            const auto view = irt::python::imageView(image, copy);
-            py::gil_scoped_release release;
-            return classifier.classify(view, k);
-        }, py::arg("image").noconvert(), py::kw_only(), py::arg("top_k") = 1, py::arg("copy") = true)
-        .def("batch", [](irt::Classifier &classifier, std::vector<py::array> images, int k, bool copy) {
-            const auto views = irt::python::imageViews(images, copy);
-            py::gil_scoped_release release;
-            return classifier.classifyBatch(views, k);
-        }, py::arg("images").noconvert(), py::kw_only(), py::arg("top_k") = 1, py::arg("copy") = true);
-
-    py::class_<irt::Detection>(m, "Detection")
-        .def_readonly("score", &irt::Detection::score)
-        .def_readonly("class_id", &irt::Detection::class_id)
-        .def_readonly("label", &irt::Detection::label)
-        .def_property_readonly("box", [](const irt::Detection &d) {
-            return py::make_tuple(d.x1, d.y1, d.x2, d.y2);
-        });
-    py::class_<irt::Instance, irt::Detection>(m, "Instance")
-        .def_property_readonly("mask", [](py::object owner) {
-            const auto &mask = owner.cast<const irt::Instance &>().mask;
-            return py::array_t<uint8_t>({mask.rows, mask.cols}, {py::ssize_t(mask.step[0]), py::ssize_t(1)},
-                                        mask.data, owner);
-        });
-    py::class_<irt::InstanceSegmenter>(m, "InstanceSegmenter")
-        .def("stream", &irt::python::openImageStream<irt::InstanceSegmenter>, py::kw_only(),
-             py::arg("max_inflight") = 8, py::arg("batch_size") = 1, py::arg("batch_wait_ms") = 0)
-        .def_static("load", [](const std::string &path, std::string runtime, std::string model,
-                               std::vector<std::string> labels, float score, float nms, int limit,
-                               std::optional<std::pair<int,int>> size, int classes, int max_batch, float threshold) {
-            irt::InstanceSegmenterConfig config;
-            config.runtime = std::move(runtime);
-            config.model = std::move(model);
-            config.max_batch = max_batch;
-            config.options = {score, nms, limit, std::move(labels)};
-            if (size) config.options.input_size = cv::Size(size->first, size->second);
-            config.options.classes = classes;
-            config.mask_threshold = threshold;
-            py::gil_scoped_release release;
-            return irt::InstanceSegmenter::load(path, std::move(config));
-        }, py::arg("path"), py::kw_only(), py::arg("runtime") = "tensorrt", py::arg("model") = "",
-           py::arg("labels") = std::vector<std::string>{}, py::arg("min_score") = .35f,
-           py::arg("nms_threshold") = .5f, py::arg("max_instances") = 20, py::arg("input_size") = py::none(),
-           py::arg("classes") = 0, py::arg("max_batch") = 1, py::arg("mask_threshold") = 0.f)
-        .def_property_readonly("input_size", [](const irt::InstanceSegmenter &task) {
-            const auto size = task.inputSize();
-            return py::make_tuple(size.width, size.height);
-        })
-        .def("__call__", [](irt::InstanceSegmenter &task, py::array image, std::optional<float> score, bool copy) {
-            const auto view = irt::python::imageView(image, copy);
-            py::gil_scoped_release release;
-            return task.segment(view, score);
-        }, py::arg("image").noconvert(), py::kw_only(), py::arg("min_score") = py::none(), py::arg("copy") = true)
-        .def("batch", [](irt::InstanceSegmenter &task, std::vector<py::array> images,
-                         std::optional<float> score, bool copy) {
-            const auto views = irt::python::imageViews(images, copy);
-            py::gil_scoped_release release;
-            return task.segmentBatch(views, score);
-        }, py::arg("images").noconvert(), py::kw_only(), py::arg("min_score") = py::none(), py::arg("copy") = true);
-
-    py::class_<irt::Detector>(m, "Detector")
-        .def("stream", &irt::python::openImageStream<irt::Detector>, py::kw_only(),
-             py::arg("max_inflight") = 8, py::arg("batch_size") = 1, py::arg("batch_wait_ms") = 0)
-        .def_static("load", [](const std::string &path, std::string runtime, std::string model,
-                               std::vector<std::string> labels, float score, float nms, int limit,
-                               std::optional<std::pair<int,int>> size, int classes, int max_batch) {
-            irt::DetectorConfig config;
-            config.runtime = std::move(runtime);
-            config.max_batch = max_batch;
-            config.model = std::move(model);
-            config.options = {score, nms, limit, std::move(labels)};
-            if (size) config.options.input_size = cv::Size(size->first, size->second);
-            config.options.classes = classes;
-            py::gil_scoped_release release;
-            return irt::Detector::load(path, std::move(config));
-        }, py::arg("path"), py::kw_only(), py::arg("runtime") = "tensorrt", py::arg("model") = "",
-           py::arg("labels") = std::vector<std::string>{}, py::arg("min_score") = .25f,
-           py::arg("nms_threshold") = .45f, py::arg("max_detections") = 300,
-           py::arg("input_size") = py::none(), py::arg("classes") = 0, py::arg("max_batch") = 1)
-        .def_property_readonly("input_size", [](const irt::Detector &d) {
-            const auto size = d.inputSize();
-            return py::make_tuple(size.width, size.height);
-        })
-        .def("__call__", [](irt::Detector &detector, py::array image, std::optional<float> score, bool copy) {
-            const auto view = irt::python::imageView(image, copy);
-            py::gil_scoped_release release;
-            return detector.detect(view, score);
-        }, py::arg("image").noconvert(), py::kw_only(), py::arg("min_score") = py::none(), py::arg("copy") = true)
-        .def("batch", [](irt::Detector &detector, std::vector<py::array> images,
-                                std::optional<float> score, bool copy) {
-            const auto views = irt::python::imageViews(images, copy);
-            py::gil_scoped_release release;
-            return detector.detectBatch(views, score);
-        }, py::arg("images").noconvert(), py::kw_only(), py::arg("min_score") = py::none(), py::arg("copy") = true);
+    irt::python::bindImageTasks(m);
 
     py::enum_<irt::model::LogLevel>(m, "LogLevel", "InferRT 日志级别。")
         .value("INTERNAL_ERROR", irt::model::LogLevel::InternalError)
@@ -1755,10 +1589,10 @@ PYBIND11_MODULE(inferrt_model_py, m)
         .def("__repr__", [](const irt::model::ModelRuntime &self)
              { return "ModelRuntime('" + self.toString() + "')"; });
 
-    py::enum_<irt::model::ModelPrecision>(m, "ModelPrecision")
-        .value("FP32", irt::model::ModelPrecision::FP32)
-        .value("FP16", irt::model::ModelPrecision::FP16)
-        .value("FP8", irt::model::ModelPrecision::FP8);
+    extern void bindRegionGallery(py::module_ &);
+    bindRegionGallery(m);
+    extern void bindEncoder(py::module_ &);
+    bindEncoder(m);
 
     py::class_<irt::model::IModelConfig>(m, "ModelConfig", "InferRT 模型配置对象。")
         .def(py::init<>(), "构造默认的 ImageNet 分类配置。")
@@ -1857,6 +1691,9 @@ PYBIND11_MODULE(inferrt_model_py, m)
         .def("tensor_dtype", &PyModel::tensorDType, py::arg("tensor_name"), "返回指定张量的数据类型名称。")
         .def("set_tensor_shape", &PyModel::setTensorShape, py::arg("tensor_name"), py::arg("shape"),
              "设置输入张量的运行时形状。")
+        .def_property_readonly("staging_allocations", &PyModel::stagingAllocations,
+                               "返回内部设备端 staging 缓冲区累计分配次数。")
+        .def("clear_staging_buffers", &PyModel::clearStagingBuffers, "释放缓存的设备端 staging 缓冲区。")
         .def_property("log_level", &PyModel::logLevel, &PyModel::setLogLevel, "TensorRT 日志级别。");
 
     m.def(
@@ -1874,7 +1711,7 @@ PYBIND11_MODULE(inferrt_model_py, m)
                 config                 = cloneModelConfig(config_ref);
             }
 
-            return PyModel(irt::model::CreateModel(name, std::move(config)));
+            return std::make_unique<PyModel>(irt::model::CreateModel(name, std::move(config)));
         },
         py::arg("name"), py::arg("config") = py::none(), "根据注册名称和配置对象创建模型对象。");
 

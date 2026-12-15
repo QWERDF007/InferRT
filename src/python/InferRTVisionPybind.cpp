@@ -1,5 +1,6 @@
 #include <inferrt/vision.hpp>
 #include "PyImageView.hpp"
+#include <opencv2/imgproc.hpp>
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -185,6 +186,33 @@ PYBIND11_MODULE(inferrt_vision_py, m)
         .def_readonly("radius", &CircleFitResult::radius)
         .def_readonly("rms", &CircleFitResult::rms)
         .def_readonly("inliers", &CircleFitResult::inlier_indices);
+    m.def("adaptive_threshold", [](py::array image, int block, double offset, bool copy)
+    {
+        const auto src = imageView(image, copy);
+        if (src.channels() != 1 || block < 3 || block % 2 == 0 || !std::isfinite(offset))
+            throw py::value_error("Expected grayscale, odd block_size >= 3 and finite offset");
+        py::array_t<uint8_t> result({src.rows, src.cols});
+        cv::Mat dst(src.size(), CV_8U, result.mutable_data());
+        {
+            py::gil_scoped_release release;
+            cv::adaptiveThreshold(src, dst, 255, cv::ADAPTIVE_THRESH_MEAN_C, cv::THRESH_BINARY, block, offset);
+        }
+        return result;
+    }, py::arg("image").noconvert(), py::kw_only(), py::arg("block_size") = 15, py::arg("offset") = 0.,
+       py::arg("copy") = true);
+    m.def("integral", [](py::array image, bool copy)
+    {
+        const auto src = imageView(image, copy);
+        if (src.channels() != 1 || src.rows == INT_MAX || src.cols == INT_MAX)
+            throw py::value_error("Expected grayscale with room for the zero border");
+        py::array_t<double> result({src.rows + 1, src.cols + 1});
+        cv::Mat dst(src.rows + 1, src.cols + 1, CV_64F, result.mutable_data());
+        {
+            py::gil_scoped_release release;
+            cv::integral(src, dst, CV_64F);
+        }
+        return result;
+    }, py::arg("image").noconvert(), py::kw_only(), py::arg("copy") = true);
     m.def("fit_line", [](const Points &a) { return fitLine(readPoints(a)); });
     m.def("fit_circle", [](const Points &a) { return fitCircle(readPoints(a)); });
 
@@ -193,6 +221,9 @@ PYBIND11_MODULE(inferrt_vision_py, m)
         .def_readonly("sample_count", &CircleMeasurement::sample_count)
         .def_readonly("inlier_count", &CircleMeasurement::inlier_count)
         .def_readonly("observable_count", &CircleMeasurement::observable_count)
+        .def_readonly("out_of_bounds_count", &CircleMeasurement::out_of_bounds_count)
+        .def_readonly("low_contrast_count", &CircleMeasurement::low_contrast_count)
+        .def_readonly("subpixel_failed_count", &CircleMeasurement::subpixel_failed_count)
         .def_property_readonly("edges", [](const CircleMeasurement &r) {
             return r.value ? coordinates(r.value->used_edges) : py::list{};
         })
@@ -267,6 +298,9 @@ PYBIND11_MODULE(inferrt_vision_py, m)
         .def_readonly("reason", &LinearMeasurement::reason)
         .def_readonly("inlier_count", &LinearMeasurement::inlier_count)
         .def_readonly("sample_count", &LinearMeasurement::sample_count)
+        .def_readonly("out_of_bounds_count", &LinearMeasurement::out_of_bounds_count)
+        .def_readonly("low_contrast_count", &LinearMeasurement::low_contrast_count)
+        .def_readonly("subpixel_failed_count", &LinearMeasurement::subpixel_failed_count)
         .def_property_readonly("edges", [](const LinearMeasurement &r) { return coordinates(r.edges); })
         .def_property_readonly("start", [](const LinearMeasurement &r) -> py::object {
             if (!r.line) return py::none();

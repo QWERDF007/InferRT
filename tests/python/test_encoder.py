@@ -36,13 +36,21 @@ def encoder(sdk, weights, request):
     return sdk.Encoder.load(weights, model="dinov3_vits16", max_batch=2, preprocess=request.param)
 
 
+@pytest.fixture(scope="module", params=["cpu", "cuda"])
+def reference_encoder(sdk, weights, request):
+    # Compare different TensorRT batch shapes at explicitly selected FP32 precision.
+    return sdk.Encoder.load(weights, model="dinov3_vits16", max_batch=2, preprocess=request.param,
+                            precision=sdk.ModelPrecision.FP32)
+
+
 @pytest.fixture
 def image():
     return cv2.imread(str(Path(__file__).resolve().parents[2] / "assets/pics/bus.jpg"))
 
 
 @pytest.mark.integration
-def test_region_matcher_finds_other_resistors_after_exclusion(sdk, encoder):
+def test_region_matcher_finds_other_resistors_after_exclusion(sdk, reference_encoder):
+    encoder = reference_encoder
     image = cv2.imread(str(Path(__file__).resolve().parents[2] / "assets/pics/shape2.jpg"))
     roi = (949, 75, 460, 163)
     sample = image[75:238, 949:1409]
@@ -155,7 +163,8 @@ def test_region_ranking_covers_repeated_parts_smaller_than_one_patch(sdk, weight
 
 
 @pytest.mark.integration
-def test_region_matcher_localizes_second_screw_with_patch_tokens(sdk, weights):
+@pytest.mark.parametrize("shape_only", [False, True], ids=["combined", "shape"])
+def test_region_matcher_localizes_second_screw_with_patch_tokens(sdk, weights, shape_only):
     image = cv2.imread(str(Path(__file__).resolve().parents[2] / "assets/pics/shape1.jpg"))
     matcher = sdk.RegionMatcher(sdk.Encoder.load(
         weights, model="dinov3_vits16", feature="x_norm_patchtokens", max_batch=2
@@ -164,7 +173,12 @@ def test_region_matcher_localizes_second_screw_with_patch_tokens(sdk, weights):
     first, second = (85, 541, 283, 190), (1254, 843, 184, 261)
     for roi, target in [(first, second), (second, first)]:
         x, y, w, h = roi
-        hits = matcher.find(image, image[y:y+h, x:x+w].copy(), exclude=roi, top_k=1)
+        sample = image[y:y+h, x:x+w].copy()
+        if shape_only:
+            ranking = matcher.rank(image, sample, exclude=roi, source=sdk.RegionSource.SHAPE)
+            hits = ranking.select(top_k=1)
+        else:
+            hits = matcher.find(image, sample, exclude=roi, top_k=1)
         assert len(hits) == 1
         x, y, w, h = hits[0].bbox
         a, b, c, d = target
@@ -174,7 +188,35 @@ def test_region_matcher_localizes_second_screw_with_patch_tokens(sdk, weights):
 
 
 @pytest.mark.integration
-def test_rows_follow_input_order_and_survive_reuse(encoder, image):
+@pytest.mark.parametrize("precision,atol", [("FP16", 2e-3), ("FP32", 3e-4)])
+@pytest.mark.parametrize("preprocess", ["cpu", "cuda"])
+def test_cross_batch_embedding_accuracy(precision, atol, preprocess, sdk, weights, image):
+    model = sdk.Encoder.load(weights, model="dinov3_vits16", max_batch=2, preprocess=preprocess,
+                             precision=getattr(sdk.ModelPrecision, precision))
+    inputs = [image, image[20:240, 40:360]]
+    batch = model.batch(inputs, copy=False)
+    singles = np.stack([model(item, copy=False) for item in inputs])
+    max_abs = np.max(np.abs(batch - singles))
+    norms = np.linalg.norm(batch, axis=1) * np.linalg.norm(singles, axis=1)
+    min_cosine = np.min(np.sum(batch.astype(np.float64) * singles, axis=1) / norms)
+    assert max_abs <= atol, (precision, max_abs, min_cosine)
+    assert min_cosine >= 0.9999, (precision, max_abs, min_cosine)
+
+
+@pytest.mark.integration
+def test_default_precision_keeps_rows_aligned_with_same_batch_shape(encoder, image):
+    roi = image[20:240, 40:360]
+    rows = encoder.batch([image, roi, image], copy=False)
+    saved = rows.copy()
+    np.testing.assert_allclose(encoder.batch([roi, image]), rows[[1, 0]], atol=3e-4)
+    np.testing.assert_allclose(encoder(image), rows[2], atol=3e-4)
+    np.testing.assert_allclose(np.linalg.norm(rows, axis=1), 1, atol=2e-6)
+    np.testing.assert_array_equal(rows, saved)
+
+
+@pytest.mark.integration
+def test_rows_follow_input_order_and_survive_reuse(reference_encoder, image):
+    encoder = reference_encoder
     assert encoder.feature == "x_norm_clstoken"
     assert encoder.max_batch == 2
     assert encoder.feature_dim == 384
@@ -378,3 +420,55 @@ def test_resnet_against_torchvision(sdk, image, model_root, tmp_path):
     assert np.isfinite(raw).all()
     assert np.linalg.norm(raw - expected) / np.linalg.norm(expected) < 0.01
     np.testing.assert_allclose(task(image), raw / np.linalg.norm(raw), atol=2e-6)
+
+
+@pytest.mark.integration
+def test_roi_gallery_flat_snapshot_and_reusable_queries(sdk, weights, image, tmp_path):
+    if not hasattr(sdk, "RoiGallery"):
+        pytest.skip("search component disabled")
+    enc = sdk.Encoder.load(weights, model="dinov3_vits16", max_batch=2)
+    gallery = sdk.RoiGallery(enc, index=sdk.FlatIndex())
+    boxes = [(10, 40, 170, 120), (200, 300, 300, 400)]
+    gallery.add(image, boxes, [100, 101])
+    a = gallery.encode(image[40:160, 10:180])
+    b = gallery.encode(image[300:700, 200:500])
+    with pytest.raises((ValueError, sdk.InferRTError)):
+        gallery.add(image, boxes, [101, 102])
+    path = tmp_path / "components.index"
+    gallery.save(path)
+    other = sdk.RoiGallery.open(enc, path)
+    image[:] = 0
+    assert [other.search(q, top_k=1)[0].roi_id for q in (a, b, a)] == [100, 101, 100]
+    gpu = sdk.RoiGallery.open(enc, path, index=sdk.FlatIndex("gpu"))
+    for query in (a, b):
+        expected = other.search(query, top_k=2)
+        actual = gpu.search(query, top_k=2)
+        assert [h.roi_id for h in actual] == [h.roi_id for h in expected]
+        np.testing.assert_allclose([h.score for h in actual], [h.score for h in expected], atol=1e-5)
+    assert len(gallery) == 2
+    assert len(gallery.search(a, top_k=50)) == 2
+    assert len(other) == 2
+    assert len(other.search_batch([image[40:160, 10:180]], top_k=1)) == 1
+    with pytest.raises((ValueError, sdk.InferRTError)):
+        other.search(b, top_k=0)
+
+
+@pytest.mark.integration
+def test_image_gallery_flat_snapshot_and_reusable_queries(sdk, weights, image, tmp_path):
+    if not hasattr(sdk, "ImageGallery"):
+        pytest.skip("search component disabled")
+    enc = sdk.Encoder.load(weights, model="dinov3_vits16", max_batch=2)
+    gallery = sdk.ImageGallery(enc, index=sdk.FlatIndex())
+    im_a = image[40:160, 10:180].copy()
+    im_b = image[300:700, 200:500].copy()
+    gallery.add([im_a, im_b], [100, 101])
+    assert len(gallery) == 2
+    q_a = gallery.encode(im_a)
+    q_b = gallery.encode(im_b)
+    path = tmp_path / "images.index"
+    gallery.save(path)
+    reopened = sdk.ImageGallery.open(enc, path)
+    assert len(reopened) == 2
+    assert [reopened.search(q, top_k=1)[0].image_id for q in (q_a, q_b, q_a)] == [100, 101, 100]
+    batch = reopened.search_batch([im_b, im_a], top_k=1)
+    assert [row[0].image_id for row in batch] == [101, 100]

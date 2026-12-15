@@ -1,7 +1,9 @@
 #include "PyImageView.hpp"
 
 #include <inferrt/features/RoiFeatureEncoder.hpp>
+#if INFERRT_BUILD_TENSORRT
 #include <inferrt/model/ModelFactory.hpp>
+#endif
 #include <pybind11/stl.h>
 #include <pybind11/stl/filesystem.h>
 
@@ -38,7 +40,7 @@ RoiRegion toRegion(const Region &region)
 {
     if (const auto *b = std::get_if<Box>(&region))
         return {
-            {(*b)[0], (*b)[1], (*b)[2], (*b)[3]},
+            {(*b)[0], (*b)[1], (*b)[0] + (*b)[2], (*b)[1] + (*b)[3]},
             {}
         };
     RoiRegion r;
@@ -56,11 +58,20 @@ public:
 
     static std::unique_ptr<Encoder> load(const std::filesystem::path &weights, const std::string &model,
                                          const std::string &runtime, size_t max_batch, const std::string &preprocess,
-                                         int max_detail_views)
+                                         int max_detail_views, int patch_size)
     {
         RoiFeatureConfig config;
         config.model_name         = model;
-        config.patch_size         = irt::model::describePatchTokens(model).patch_size;
+#if INFERRT_BUILD_TENSORRT
+        config.patch_size = irt::model::describePatchTokens(model).patch_size;
+        if (patch_size && patch_size != config.patch_size)
+            throw std::invalid_argument("patch_size conflicts with registered model");
+#else
+        if (patch_size <= 0)
+            throw std::invalid_argument("External patch graphs require a positive patch_size");
+        config.patch_size = patch_size;
+        config.model_precision = irt::model::ModelPrecision::FP32;
+#endif
         config.model_runtime      = irt::model::ModelRuntime::parse(runtime);
         config.model_batch_size   = max_batch;
         config.preprocess_backend = irt::parsePreprocessBackend(preprocess);
@@ -176,8 +187,9 @@ void bindRoiEncoder(py::module_ &m)
         .def_readonly("uploaded_frames", &Trace::uploaded_frames);
     py::class_<Encoder>(m, "RoiEncoder")
         .def_static("load", &Encoder::load, py::arg("weights"), py::kw_only(),
-                    py::arg("model") = kDefaultRoiFeatureModelName, py::arg("runtime") = "tensorrt:0",
+                    py::arg("model") = kDefaultRoiFeatureModelName, py::arg("runtime") = defaultFeatureRuntime().toString(),
                     py::arg("max_batch") = 4, py::arg("preprocess") = "cpu", py::arg("max_detail_views") = 0,
+                    py::arg("patch_size") = 0,
                     py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("feature_dim", &Encoder::dimension)
         .def("explain", &Encoder::explain, py::call_guard<py::gil_scoped_release>())

@@ -91,6 +91,7 @@ def test_native_yolo_masks_match_ultralytics(sdk, repo_root, model_root, build_d
     for hit, box, mask in zip(hits, ref.boxes, ref.masks.data.numpy(), strict=True):
         assert hit.class_id == int(box.cls.item())
         assert hit.score == pytest.approx(box.conf.item(), abs=.005)
-        np.testing.assert_allclose(hit.box, box.xyxy[0].numpy(), atol=1.)
+        x, y, right, bottom = box.xyxy[0].numpy()
+        np.testing.assert_allclose(hit.box, (x, y, right - x, bottom - y), atol=1.)
         actual, expected = hit.mask > 0, mask > 0
         assert np.count_nonzero(actual & expected) / np.count_nonzero(actual | expected) > .95
