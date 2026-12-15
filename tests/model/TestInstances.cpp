@@ -60,7 +60,7 @@ TEST(Instances, UnpadsYoloAndClipsEvenWithNegativeMaskThreshold)
     const auto rows    = irt::decodeInstances(outputs, sizes, options, -.1f);
     ASSERT_EQ(rows[0].size(), 1u);
     const auto &hit = rows[0][0];
-    EXPECT_FLOAT_EQ(hit.x1, 2.f);
+    EXPECT_FLOAT_EQ(hit.box.x, 2.f);
     EXPECT_FLOAT_EQ(hit.score, .9f);
     EXPECT_EQ(cv::countNonZero(hit.mask), 16);
     EXPECT_EQ(hit.mask.at<unsigned char>(0, 2), 255);
@@ -100,4 +100,28 @@ TEST(Instances, PreservesQueryAndImageAfterRanking)
         EXPECT_EQ(mask.at<unsigned char>(1, 0), b ? 0 : 255);
         EXPECT_EQ(mask.at<unsigned char>(1, mask.cols - 1), b ? 255 : 0);
     }
+}
+
+TEST(Instances, YoloMaskRoundsAndClampsFractionalOutOfBoundsBox)
+{
+    const float          data[]{4.2f, 4.2f, 8.0f, 4.0f, 0.9f, 1.0f};
+    const float          protos[]{2.0f};
+    irt::DetectionTensor outputs[]{
+        {"output1", {1, 1, 1, 1}, protos},
+        {"output0",    {1, 6, 1},   data}
+    };
+    const cv::Size sizes[]{
+        {8, 4}
+    };
+    irt::DetectionOptions options;
+    options.input_size = {8, 8};
+    options.classes    = 1;
+
+    const auto rows = irt::decodeInstances(outputs, sizes, options, 0.0f);
+    ASSERT_EQ(rows.size(), 1u);
+    ASSERT_EQ(rows[0].size(), 1u);
+    const auto &mask = rows[0][0].mask;
+    ASSERT_EQ(mask.size(), cv::Size(8, 4));
+    EXPECT_EQ(mask.at<unsigned char>(0, 0), 255);
+    EXPECT_EQ(mask.at<unsigned char>(3, 7), 255);
 }

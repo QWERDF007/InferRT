@@ -19,8 +19,8 @@ inline void printDetections(const std::vector<Detection> &detections)
     {
         const auto &det = detections[i];
         std::cout << std::fixed << std::setprecision(4) << "#" << i << " confidence=" << det.score
-                  << " class=" << det.class_id << " (" << det.label << ") box=[" << det.x1 << ", " << det.y1 << ", "
-                  << det.x2 << ", " << det.y2 << "]" << std::endl;
+                  << " class=" << det.class_id << " (" << det.label << ") box=[" << det.box.x << ", " << det.box.y << ", "
+                  << det.box.width << ", " << det.box.height << "]" << std::endl;
     }
 }
 
@@ -40,15 +40,14 @@ inline void drawDetections(const cv::Mat &image, const std::vector<Detection> &d
     {
         const int  color_seed = (det.class_id % 255) * 37;
         cv::Scalar color((color_seed * 3) % 255, (color_seed * 7 + 80) % 255, (color_seed * 11 + 160) % 255);
-        cv::rectangle(visual, cv::Point(static_cast<int>(std::round(det.x1)), static_cast<int>(std::round(det.y1))),
-                      cv::Point(static_cast<int>(std::round(det.x2)), static_cast<int>(std::round(det.y2))), color, 2);
+        cv::rectangle(visual, cv::Rect(det.box), color, 2);
 
         std::ostringstream label;
         label << det.label << ' ' << std::fixed << std::setprecision(2) << det.score;
         int            baseline  = 0;
         const cv::Size text_size = cv::getTextSize(label.str(), cv::FONT_HERSHEY_SIMPLEX, 0.5, 1, &baseline);
-        const int      text_x    = static_cast<int>(std::round(det.x1));
-        const int      text_y    = std::max(text_size.height + 4, static_cast<int>(std::round(det.y1)));
+        const int      text_x    = static_cast<int>(std::round(det.box.x));
+        const int      text_y    = std::max(text_size.height + 4, static_cast<int>(std::round(det.box.y)));
         cv::rectangle(
             visual,
             cv::Rect(text_x, text_y - text_size.height - 4, text_size.width + 4, text_size.height + baseline + 4),

@@ -2,11 +2,12 @@
 
 #include <inferrt/core/PreprocessSpec.hpp>
 #include <inferrt/model/Export.h>
+#include <inferrt/model/IModelConfig.hpp>
+#include <optional>
 #include <opencv2/core.hpp>
 
 #include <array>
 #include <memory>
-#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -18,7 +19,7 @@ struct ImageTaskSource;
 
 struct Detection
 {
-    float       x1{}, y1{}, x2{}, y2{}; // Original image coordinates, inclusive pixel centers.
+    cv::Rect2f  box; // Half-open original-image bounds: x, y, width, height.
     float       score{};
     int         class_id{};
     std::string label;
@@ -55,10 +56,12 @@ INFERRT_MODEL_API std::vector<Detections> decodeDetections(std::span<const Detec
 
 struct DetectorConfig
 {
-    std::string      runtime{"tensorrt"};
+    std::string      runtime{irt::model::defaultImageRuntime().toString()};
     std::string      model;        // Required for native weights. Graphs and engines carry their output contracts.
     int              max_batch{1}; // Native TensorRT build only. Existing engines retain their own profile.
     DetectionOptions options;
+    std::optional<model::ModelPrecision> precision{};
+    bool strict_precision{false};
 };
 
 // Synchronous detector. Concurrent calls on one instance serialize access to its reusable buffers.

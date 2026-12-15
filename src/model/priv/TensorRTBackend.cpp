@@ -311,9 +311,9 @@ void SetConfiguredInputShapes(nvinfer1::ICudaEngine &engine, nvinfer1::IExecutio
     }
 }
 
-bool IsOpaqueByteView(const irt::BufferView &buffer)
+bool IsRawByteView(const irt::BufferView &buffer)
 {
-    if (buffer.desc.layout != irt::TensorLayout::Opaque || buffer.desc.data_type != irt::TensorDataType::U8
+    if (buffer.desc.layout != irt::TensorLayout::RawBytes || buffer.desc.data_type != irt::TensorDataType::U8
         || buffer.desc.shape.rank() != 1 || buffer.capacity_batch != 1 || buffer.bytes_per_request == 0
         || buffer.bytes_per_request > static_cast<size_t>((std::numeric_limits<int64_t>::max)()))
     {
@@ -393,7 +393,7 @@ void ValidateTensorBuffer(const irt::BufferView &buffer, const std::string &tens
     const auto required_bytes =
         irt::checkedSizeMul(runtime_elements, irt::dataTypeSize(expected_type), "TensorRT runtime tensor bytes");
 
-    if (!IsOpaqueByteView(buffer))
+    if (!IsRawByteView(buffer))
     {
         if (buffer.desc.data_type != expected_type)
         {

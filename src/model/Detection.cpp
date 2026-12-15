@@ -24,10 +24,9 @@ float sigmoid(float value)
 
 bool overlaps(const Detection &a, const Detection &b, float threshold)
 {
-    const float w    = std::max(0.f, std::min(a.x2, b.x2) - std::max(a.x1, b.x1));
-    const float h    = std::max(0.f, std::min(a.y2, b.y2) - std::max(a.y1, b.y1));
-    const float area = (a.x2 - a.x1) * (a.y2 - a.y1) + (b.x2 - b.x1) * (b.y2 - b.y1) - w * h;
-    return area > 0 && w * h / area > threshold;
+    const float intersection = (a.box & b.box).area();
+    const float area = a.box.area() + b.box.area() - intersection;
+    return area > 0 && intersection / area > threshold;
 }
 
 Candidates suppress(Candidates candidates, const DetectionOptions &o)
@@ -55,14 +54,14 @@ void append(Candidates &out, cv::Size size, float x1, float y1, float x2, float 
 {
     require(std::isfinite(x1) && std::isfinite(x2) && std::isfinite(y1) && std::isfinite(y2),
             "Nonfinite detection coordinates");
-    const float right = float(size.width - 1), bottom = float(size.height - 1);
+    const float right = float(size.width), bottom = float(size.height);
     x1 = std::clamp(x1, 0.f, right);
     x2 = std::clamp(x2, 0.f, right);
     y1 = std::clamp(y1, 0.f, bottom);
     y2 = std::clamp(y2, 0.f, bottom);
     if (x2 > x1 && y2 > y1)
         out.push_back({
-            {x1, y1, x2, y2, score, cls},
+            {{x1, y1, x2 - x1, y2 - y1}, score, cls, {}},
             index,
             branch
         });
@@ -119,7 +118,8 @@ void decodeYolo(std::span<const DetectionTensor> outputs, std::span<const cv::Si
         classes = o.labels.empty() ? 80 : int(o.labels.size());
     for (size_t branch = 0; branch < outputs.size(); ++branch)
     {
-        const auto &t = named(outputs, "output" + std::to_string(branch));
+        const auto &t = flat && !mask_channels && outputs.front().name == "output"
+                          ? outputs.front() : named(outputs, "output" + std::to_string(branch));
         const auto &s = t.shape;
         require(s.rank() == (legacy ? 4 : 3), "Mixed YOLO output layouts");
         const int channels = int(s[1]);

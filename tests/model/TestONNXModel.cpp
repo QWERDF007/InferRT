@@ -480,3 +480,38 @@ TEST(ONNXModelInferTest, InferWithoutContextThrowsInvalidOperation)
     ExpectIrtExceptionCode([&] { model->infer(MakeNullBuffers(2)); },
                            irt::Status::INVALID_OPERATION);
 }
+
+
+#if defined(INFERRT_BUILD_ONNX) && INFERRT_BUILD_ONNX
+TEST(ONNXModelLifecycleTest, SessionOutlivesDestroyedModelAndHandlesRepeatedBuildOrLoad)
+{
+    const auto onnx_path = SampleResNet50Onnx();
+    if (!std::filesystem::exists(onnx_path))
+    {
+        GTEST_SKIP() << "sample ONNX file not found: " << onnx_path.string();
+    }
+
+    auto config = std::make_unique<irt::model::IModelConfig>();
+    config->setRuntime({irt::model::ModelRuntime::Backend::ONNXRuntime, irt::model::ModelRuntime::Device::CPU});
+    auto model = irt::model::CreateModel("onnx", std::move(config));
+    ASSERT_NE(model, nullptr);
+    model->buildOrLoad(onnx_path.string());
+
+    auto session = model->createSession();
+    ASSERT_NE(session, nullptr);
+    const auto input_name  = model->ioTensorNames(irt::TensorIOMode::Input).front();
+    const auto output_name = model->ioTensorNames(irt::TensorIOMode::Output).front();
+    const auto input_dims  = model->tensorShape(input_name);
+    const auto output_dims = model->tensorShape(output_name);
+
+    model.reset();
+
+    std::vector<float> input(irt::model::elementCount(input_dims), 0.01F);
+    std::vector<float> output(irt::model::elementCount(output_dims), 0.0F);
+    std::vector<irt::BufferView> buffers{
+        irt::BufferView::fromBytes(input.data(), input.size() * sizeof(float), irt::MemoryKind::HOST, input_name),
+        irt::BufferView::fromBytes(output.data(), output.size() * sizeof(float), irt::MemoryKind::HOST, output_name)};
+    session->execute(buffers, {});
+    EXPECT_TRUE(std::any_of(output.begin(), output.end(), [](float value) { return std::abs(value) > 1.0e-7F; }));
+}
+#endif

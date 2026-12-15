@@ -85,11 +85,11 @@ public:
 
     /**
      * @brief SAM 图结构修正后需要重建历史 engine。
-     * @return 当前 SAM/EdgeSAM/SAM2 输出 4 个 raw mask token，使用版本 3。
+     * @return 版本 4 将通道归一化交给 TensorRT 的归一化算子。
      */
     std::string engineCacheVersion() const noexcept override
     {
-        return "3";
+        return "4";
     }
 
     /**

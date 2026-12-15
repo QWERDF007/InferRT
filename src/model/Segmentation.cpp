@@ -41,12 +41,12 @@ cv::Mat yoloMask(const DetectionTensor &proto, const DetectionTensor &head, size
     cv::resize(padded(cv::Rect(g.pad_left, g.pad_top, g.resized_width, g.resized_height)), logits, size);
 
     // Crop after thresholding so negative thresholds never turn the background on.
-    const auto end = [](float x, int extent)
-    {
-        return x >= float(extent - 1) ? extent : int(std::ceil(x));
-    };
-    const cv::Rect roi(cv::Point(int(std::ceil(box.x1)), int(std::ceil(box.y1))),
-                       cv::Point(end(box.x2, size.width), end(box.y2, size.height)));
+    const auto end = box.box.br();
+    const int  x0  = std::clamp(cvFloor(box.box.x), 0, size.width);
+    const int  y0  = std::clamp(cvFloor(box.box.y), 0, size.height);
+    const int  x1  = std::clamp(cvCeil(end.x), x0, size.width);
+    const int  y1  = std::clamp(cvCeil(end.y), y0, size.height);
+    const cv::Rect roi(cv::Point(x0, y0), cv::Point(x1, y1));
     cv::Mat        mask = cv::Mat::zeros(size, CV_8U);
     if (!roi.empty())
         cv::compare(logits(roi), threshold, mask(roi), cv::CMP_GT);

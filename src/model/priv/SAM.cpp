@@ -222,7 +222,7 @@ std::unique_ptr<IModel> internal::buildSAMStage(const std::filesystem::path &wei
     if (!model || (stage == SAMStage::Encoder && model->modelConfig().outputTensorNames().front() != "image_embedding"))
         throw Exception(Status::ERROR_INVALID_ARGUMENT, "Expected a registered SAM model");
     const auto path = weights.u8string();
-    model->build(std::string(path.begin(), path.end()));
+    model->buildOrLoad(std::string(path.begin(), path.end()));
     return model;
 }
 

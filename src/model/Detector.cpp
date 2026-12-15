@@ -28,7 +28,8 @@ PreprocessSpec prepareObjects(cv::Size size, std::span<const TensorInfo> ports, 
         validate(has("dets") && has("labels") && (!masks || has("masks")), "Expected RF-DETR output names");
     else
     {
-        for (size_t i = 0; i < heads; ++i) validate(has("output" + std::to_string(i)), "Expected YOLO output names");
+        if (ports.size() != 1 || !has("output"))
+            for (size_t i = 0; i < heads; ++i) validate(has("output" + std::to_string(i)), "Expected YOLO output names");
         if (masks)
             validate(has(heads == 1 ? "output1" : "proto"), "Expected YOLO mask prototypes");
     }
@@ -43,7 +44,8 @@ struct ObjectSession
     template<class Config>
     ObjectSession(const std::string &path, Config &config, bool masks)
         : options(std::move(config.options))
-        , session(path, {config.runtime, config.model, config.max_batch, options.input_size, options.classes},
+        , session(path, {config.runtime, config.model, config.max_batch, options.input_size, options.classes,
+                         config.precision, config.strict_precision},
                   [masks](cv::Size size, std::span<const TensorInfo> ports)
                   { return prepareObjects(size, ports, masks); })
     {

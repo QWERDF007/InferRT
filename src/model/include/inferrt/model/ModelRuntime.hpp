@@ -104,4 +104,7 @@ private:
     int     device_id_{0};
 };
 
+/// Default available backend for high-level image and feature tasks.
+INFERRT_MODEL_API ModelRuntime defaultImageRuntime();
+
 } // namespace irt::model

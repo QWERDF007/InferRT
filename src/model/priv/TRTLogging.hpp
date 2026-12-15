@@ -8,6 +8,7 @@
 #include <ctime>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -81,6 +82,7 @@ public:
     {
         if (mShouldLog)
         {
+            static std::mutex output_mutex;
             // 添加时间戳前缀
             std::time_t timestamp{};
             std::time(&timestamp);
@@ -90,6 +92,7 @@ public:
 #else
             localtime_r(&timestamp, &tm_local);
 #endif
+            std::lock_guard<std::mutex> lock(output_mutex);
             mOutput << "[";
             mOutput << std::setw(4) << std::setfill('0') << 1900 + tm_local.tm_year;
             mOutput << std::setw(2) << std::setfill('0') << 1 + tm_local.tm_mon;

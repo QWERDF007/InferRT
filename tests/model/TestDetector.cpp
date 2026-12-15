@@ -4,6 +4,19 @@
 
 #include <limits>
 
+TEST(Detector, PreservesLastPixelOfHalfOpenBox)
+{
+    const float data[]{31.5f, 23.5f, 1, 1, .99f};
+    const irt::DetectionTensor tensor{"output", {1, 5, 1}, data};
+    const cv::Size size{32, 24};
+    irt::DetectionOptions options;
+    options.input_size = size;
+    options.classes = 1;
+    auto rows = irt::decodeDetections({&tensor, 1}, {&size, 1}, options);
+    ASSERT_EQ(rows.at(0).size(), 1U);
+    EXPECT_EQ(rows[0][0].box, cv::Rect2f(31, 23, 1, 1));
+}
+
 TEST(Detector, KeepsImagesSeparateAndBindsRFDetrByName)
 {
     const float                boxes[]{.5f, .5f, .5f, .5f, .5f, .5f, .5f, .5f};
@@ -20,9 +33,9 @@ TEST(Detector, KeepsImagesSeparateAndBindsRFDetrByName)
     ASSERT_EQ(hits.size(), 2u);
     ASSERT_EQ(hits[0].size(), 1u);
     ASSERT_EQ(hits[1].size(), 1u);
-    EXPECT_FLOAT_EQ(hits[0][0].x1, 20.f);
-    EXPECT_FLOAT_EQ(hits[1][0].x1, 40.f);
-    EXPECT_FLOAT_EQ(hits[1][0].y2, 60.f);
+    EXPECT_FLOAT_EQ(hits[0][0].box.x, 20.f);
+    EXPECT_FLOAT_EQ(hits[1][0].box.x, 40.f);
+    EXPECT_FLOAT_EQ(hits[1][0].box.br().y, 60.f);
     EXPECT_GT(hits[0][0].score, hits[1][0].score);
 }
 
@@ -71,8 +84,8 @@ TEST(Detector, LegacyYoloUsesAnchorAndObjectness)
     options.input_size = sizes[0];
     const auto hits    = irt::decodeDetections(outputs, sizes, options);
     ASSERT_EQ(hits.at(0).size(), 1u);
-    EXPECT_FLOAT_EQ(hits[0][0].x1, 7.f);
-    EXPECT_FLOAT_EQ(hits[0][0].y2, 18.5f);
+    EXPECT_FLOAT_EQ(hits[0][0].box.x, 7.f);
+    EXPECT_FLOAT_EQ(hits[0][0].box.br().y, 18.5f);
     EXPECT_FLOAT_EQ(hits[0][0].score, .25f);
     options.anchors[0][0] = 0;
     EXPECT_THROW(irt::decodeDetections(outputs, sizes, options), irt::Exception);
@@ -94,9 +107,13 @@ TEST(Detector, FlatYoloUsesProbabilitiesAndClassAwareSuppression)
     ASSERT_EQ(hits.at(0).size(), 2u);
     EXPECT_EQ(hits[0][0].label, "bolt");
     EXPECT_EQ(hits[0][1].label, "nut");
-    EXPECT_FLOAT_EQ(hits[0][0].x1, 24);
-    EXPECT_FLOAT_EQ(hits[0][0].y1, 12);
+    EXPECT_FLOAT_EQ(hits[0][0].box.x, 24);
+    EXPECT_FLOAT_EQ(hits[0][0].box.y, 12);
     EXPECT_FLOAT_EQ(hits[0][0].score, .9f);
+    out.name = "output";
+    const auto single = irt::decodeDetections({&out, 1}, {&image, 1}, options);
+    ASSERT_EQ(single.at(0).size(), 2u);
+    EXPECT_EQ(single[0][0].label, "bolt");
     values[0] = std::numeric_limits<float>::quiet_NaN();
     EXPECT_THROW(irt::decodeDetections({&out, 1}, {&image, 1}, options), irt::Exception);
     out.values = out.values.first(17);
@@ -118,8 +135,8 @@ TEST(Detector, OrdersNativeYoloHeadsAndValidatesEachGrid)
     options.input_size = image;
     auto hits          = irt::decodeDetections(outputs, {&image, 1}, options);
     ASSERT_EQ(hits[0].size(), 1u);
-    EXPECT_FLOAT_EQ(hits[0][0].x1, 8);
-    EXPECT_FLOAT_EQ(hits[0][0].y2, 16);
+    EXPECT_FLOAT_EQ(hits[0][0].box.x, 8);
+    EXPECT_FLOAT_EQ(hits[0][0].box.br().y, 16);
     std::swap(outputs[0].name, outputs[1].name);
     EXPECT_THROW(irt::decodeDetections(outputs, {&image, 1}, options), irt::Exception);
 }

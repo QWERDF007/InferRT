@@ -8,6 +8,17 @@
 #include <string>
 
 namespace irt::model {
+ModelRuntime defaultImageRuntime()
+{
+#if INFERRT_BUILD_TENSORRT
+    return {};
+#elif INFERRT_BUILD_ONNX
+    return {ModelRuntime::Backend::ONNXRuntime, ModelRuntime::Device::CPU};
+#else
+    return {ModelRuntime::Backend::OpenVINO, ModelRuntime::Device::CPU};
+#endif
+}
+
 namespace {
 
 std::string trimAndLower(std::string_view value)

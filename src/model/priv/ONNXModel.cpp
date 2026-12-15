@@ -121,8 +121,9 @@ void SyncModelMetadataFromEngine(ONNXModel &model)
 
         std::vector<irt::Shape> engine_input_shapes;
         engine_input_shapes.reserve(input_names.size());
-        for (const auto &input_name : input_names)
+        for (size_t i = 0; i < input_names.size(); ++i)
         {
+            const auto &input_name = input_names[i];
             const auto input_shape = model.tensorShape(input_name);
             if (input_shape.rank() >= 3)
             {
@@ -130,6 +131,10 @@ void SyncModelMetadataFromEngine(ONNXModel &model)
                 if (input_shape.rank() >= 4 && input_shape[input_shape.rank() - 4] > 0)
                 {
                     batch = static_cast<int>(input_shape[input_shape.rank() - 4]);
+                }
+                else if (i < input_shapes.size() && input_shapes[i].rank() >= 4 && input_shapes[i][0] > 0)
+                {
+                    batch = static_cast<int>(input_shapes[i][0]);
                 }
                 const int c = static_cast<int>(input_shape[input_shape.rank() - 3]);
                 const int h = static_cast<int>(input_shape[input_shape.rank() - 2]);
@@ -166,6 +171,7 @@ void SyncModelMetadataFromEngine(ONNXModel &model)
     }
     config->setRuntime(current_config.runtime());
     config->setPrecision(current_config.precision());
+    config->setStrictPrecision(current_config.strictPrecision());
     model.replaceModelConfigWithoutReset(std::move(config));
 }
 

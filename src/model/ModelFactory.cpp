@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <iostream>
 #include <map>
 #include <mutex>
 #include <shared_mutex>
@@ -77,8 +78,15 @@ static bool registerModel(ModelInfo info, ModelCreator creator)
 
     auto            &holder = GetRegistryHolder();
     std::unique_lock lock(holder.mutex);
-    const auto       key = info.key;
-    return holder.registry.emplace(key, ModelRegistration{creator, std::move(info)}).second;
+    const auto       key      = info.key;
+    auto [it, inserted] = holder.registry.emplace(key, ModelRegistration{creator, std::move(info)});
+    if (!inserted)
+    {
+        std::cerr << "[InferRT::model] Duplicate model registration ignored for key '" << key
+                  << "' (existing canonical='" << it->second.info.canonical_key << "', new canonical='"
+                  << info.canonical_key << "')" << std::endl;
+    }
+    return inserted;
 }
 
 ModelRegistrar::ModelRegistrar(ModelInfo info, ModelCreator creator)

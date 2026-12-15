@@ -778,3 +778,12 @@ TEST(ImageNetUtilTest, PreprocessSpecRejectsColorChannelMismatch)
     cv::Mat bgr(2, 2, CV_8UC3, cv::Scalar(0, 0, 0));
     EXPECT_THROW(irt::model::ImageNetUtil::preprocess(bgr, spec), irt::Exception);
 }
+
+#if defined(INFERRT_BUILD_TENSORRT) && INFERRT_BUILD_TENSORRT
+TEST(ConvertHalfTest, ZeroCountReturnsCudaSuccess)
+{
+    cudaGetLastError();
+    EXPECT_EQ(irt::model::convertHalf(nullptr, nullptr, 0, true, nullptr), cudaSuccess);
+    EXPECT_EQ(irt::model::convertHalf(nullptr, nullptr, 0, false, nullptr), cudaSuccess);
+}
+#endif

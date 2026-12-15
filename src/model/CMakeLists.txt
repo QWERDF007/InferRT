@@ -14,9 +14,15 @@ if(INFERRT_BUILD_TENSORRT)
     list(APPEND _model_public opencv_core opencv_imgproc CUDA::cudart)
     list(APPEND _model_private inferrt_vision inferrt_cvcuda TensorRT::TensorRT inferrt_miniz_internal inferrt_json_internal inferrt_index_internal)
 else()
+    if(TARGET inferrt_vision)
+        set(_image_headers Classifier.hpp Detector.hpp InstanceSegmenter.hpp)
+        set(_image_sources Classification.cpp Classifier.cpp Detection.cpp Detector.cpp Segmentation.cpp priv/ImageSession.cpp)
+        list(APPEND _model_public opencv_core opencv_imgproc)
+        list(APPEND _model_private inferrt_vision)
+    endif()
     set(_model_sources
-        PUBLIC_HEADERS BackendRuntime.hpp IModelConfig.hpp Logging.hpp ModelRuntime.hpp
-        SOURCES ModelRuntime.cpp priv/BackendRuntime.cpp priv/ONNXRuntimeBackend.cpp priv/OpenVINOBackend.cpp)
+        PUBLIC_HEADERS BackendRuntime.hpp IModelConfig.hpp Logging.hpp ModelRuntime.hpp ${_image_headers}
+        SOURCES ModelRuntime.cpp priv/BackendRuntime.cpp priv/ONNXRuntimeBackend.cpp priv/OpenVINOBackend.cpp ${_image_sources})
 endif()
 
 set(_model_exclude)

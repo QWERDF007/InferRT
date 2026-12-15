@@ -16,11 +16,13 @@ using Instances = std::vector<Instance>;
 
 struct InstanceSegmenterConfig
 {
-    std::string      runtime{"tensorrt"};
+    std::string      runtime{irt::model::defaultImageRuntime().toString()};
     std::string      model;
     int              max_batch{1};
     DetectionOptions options{.35f, .5f, 20};
     float            mask_threshold{};
+    std::optional<model::ModelPrecision> precision{};
+    bool strict_precision{false};
 };
 
 // Threshold on interpolated mask logits. The default zero corresponds to probability 0.5.

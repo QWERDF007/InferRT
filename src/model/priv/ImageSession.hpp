@@ -1,9 +1,12 @@
 #pragma once
 
 #include <ImagePlan.hpp>
+#include <inferrt/model/IModelConfig.hpp>
+#include <optional>
 #include <ImageTaskSource.hpp>
-#include <inferrt/model/Buffers.hpp>
-#include <inferrt/model/IModel.hpp>
+#if INFERRT_BUILD_TENSORRT
+#    include <inferrt/model/Buffers.hpp>
+#endif
 #include <inferrt/vision/CpuImagePreprocessor.hpp>
 
 #include <functional>
@@ -21,6 +24,8 @@ struct ImageSessionConfig
     int         max_batch;
     cv::Size    input_size;
     int         classes;
+    std::optional<ModelPrecision> precision;
+    bool strict_precision;
 };
 
 // Synchronous BGR image tasks share input validation, storage, transfers and execution.
@@ -55,21 +60,25 @@ public:
 private:
     struct Port
     {
-        TensorInfo   info;
-        HostBuffer   host;
+        TensorInfo         info;
+        std::vector<float> host;
+#if INFERRT_BUILD_TENSORRT
         DeviceBuffer device;
+        DeviceBuffer device_f16{TensorDataType::F16};
+#endif
 
         bool onDevice() const
         {
             return info.desc.memory_kind == MemoryKind::DEVICE;
         }
 
-        BufferView bind(IModel &model, size_t batch);
+        BufferView bind(internal::ImagePlan::Program &model, size_t batch);
     };
 
-    std::mutex mutex_;
-    int        device_{-1};
-    cv::Size   size_;
+    std::mutex                                    mutex_;
+    int                                           device_{-1};
+    int                                           channels_{3};
+    cv::Size                                      size_;
     std::shared_ptr<internal::ImagePlan>          plan_;
     ModelRuntime                                  runtime_;
     std::unique_ptr<vision::CpuImagePreprocessor> writer_;

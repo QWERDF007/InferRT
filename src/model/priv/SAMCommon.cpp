@@ -44,16 +44,18 @@ nvinfer1::ITensor *addScalar(nvinfer1::INetworkDefinition *network, const nvinfe
     return constant->getOutput(0);
 }
 
-nvinfer1::ITensor *addLayerNormLastDim(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map,
-                                       nvinfer1::ITensor &input, const std::string &prefix, int channels)
+// Keep reductions inside TensorRT normalization so FP16 tactics do not square
+// activations in a half-precision intermediate tensor.
+static nvinfer1::ITensor *addLayerNormAxis(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map,
+                                           nvinfer1::ITensor &input, const std::string &prefix, int channels, int axis)
 {
-    auto dims               = scalarDimsLike(input);
-    dims.d[dims.nbDims - 1] = channels;
+    auto dims = scalarDimsLike(input);
+    dims.d[axis] = channels;
     auto *scale     = requireLayer(network->addConstant(dims, requireWeight(weights_map, prefix + ".weight", channels)),
                                    "Failed to add SAM LayerNorm scale");
     auto *bias      = requireLayer(network->addConstant(dims, requireWeight(weights_map, prefix + ".bias", channels)),
                                    "Failed to add SAM LayerNorm bias");
-    const auto axes = 1U << static_cast<uint32_t>(input.getDimensions().nbDims - 1);
+    const auto axes = 1U << static_cast<uint32_t>(axis);
 #if TRT_VERSION >= 11500
     auto *norm = requireLayer(network->addNormalizationV2(input, *scale->getOutput(0), *bias->getOutput(0), axes),
                               "Failed to add SAM LayerNorm");
@@ -65,35 +67,16 @@ nvinfer1::ITensor *addLayerNormLastDim(nvinfer1::INetworkDefinition *network, co
     return norm->getOutput(0);
 }
 
+nvinfer1::ITensor *addLayerNormLastDim(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map,
+                                       nvinfer1::ITensor &input, const std::string &prefix, int channels)
+{
+    return addLayerNormAxis(network, weights_map, input, prefix, channels, input.getDimensions().nbDims - 1);
+}
+
 nvinfer1::ITensor *addLayerNorm2d(nvinfer1::INetworkDefinition *network, const WeightsMap &weights_map,
                                   nvinfer1::ITensor &input, const std::string &prefix, int channels)
 {
-    auto *mean     = requireLayer(network->addReduce(input, nvinfer1::ReduceOperation::kAVG, 1U << 1, true),
-                                  "Failed to add SAM LayerNorm2d mean");
-    auto *centered = requireLayer(network->addElementWise(input, *mean->getOutput(0), E::kSUB),
-                                  "Failed to add SAM LayerNorm2d center");
-    auto *square   = requireLayer(network->addElementWise(*centered->getOutput(0), *centered->getOutput(0), E::kPROD),
-                                  "Failed to add SAM LayerNorm2d square");
-    auto *var = requireLayer(network->addReduce(*square->getOutput(0), nvinfer1::ReduceOperation::kAVG, 1U << 1, true),
-                             "Failed to add SAM LayerNorm2d variance");
-    auto *eps = addScalar(network, *var->getOutput(0), kLayerNormEps);
-    auto *var_eps
-        = requireLayer(network->addElementWise(*var->getOutput(0), *eps, E::kSUM), "Failed to add SAM LayerNorm2d eps");
-    auto *std = requireLayer(network->addUnary(*var_eps->getOutput(0), U::kSQRT), "Failed to add SAM LayerNorm2d sqrt");
-    auto *normalized = requireLayer(network->addElementWise(*centered->getOutput(0), *std->getOutput(0), E::kDIV),
-                                    "Failed to add SAM LayerNorm2d div");
-
-    auto *scale  = requireLayer(network->addConstant(nvinfer1::Dims4{1, channels, 1, 1},
-                                                     requireWeight(weights_map, prefix + ".weight", channels)),
-                                "Failed to add SAM LayerNorm2d scale");
-    auto *bias   = requireLayer(network->addConstant(nvinfer1::Dims4{1, channels, 1, 1},
-                                                     requireWeight(weights_map, prefix + ".bias", channels)),
-                                "Failed to add SAM LayerNorm2d bias");
-    auto *scaled = requireLayer(network->addElementWise(*normalized->getOutput(0), *scale->getOutput(0), E::kPROD),
-                                "Failed to add SAM LayerNorm2d scale product");
-    return requireLayer(network->addElementWise(*scaled->getOutput(0), *bias->getOutput(0), E::kSUM),
-                        "Failed to add SAM LayerNorm2d bias add")
-        ->getOutput(0);
+    return addLayerNormAxis(network, weights_map, input, prefix, channels, 1);
 }
 
 nvinfer1::Weights makeFusedConvBNWeight(const WeightsMap &weights_map, const std::string &prefix, int64_t conv_count,

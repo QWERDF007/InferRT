@@ -134,11 +134,11 @@ void display(const cv::Mat &image, const irt::Instances &instances, const fs::pa
     {
         const auto &hit = instances[i];
         std::cout << std::fixed << std::setprecision(4) << "#" << i << " score=" << hit.score
-                  << " class=" << hit.class_id << " (" << hit.label << ") box=[" << hit.x1 << ", " << hit.y1 << ", "
-                  << hit.x2 << ", " << hit.y2 << "] pixels=" << cv::countNonZero(hit.mask) << '\n';
+                  << " class=" << hit.class_id << " (" << hit.label << ") box=[" << hit.box.x << ", " << hit.box.y << ", "
+                  << hit.box.width << ", " << hit.box.height << "] pixels=" << cv::countNonZero(hit.mask) << '\n';
         const auto color = colorFor(i);
-        const cv::Point origin(cvRound(hit.x1), cvRound(hit.y1));
-        cv::rectangle(visual, origin, cv::Point(cvRound(hit.x2), cvRound(hit.y2)), color, 2);
+        const cv::Point origin(cvRound(hit.box.x), cvRound(hit.box.y));
+        cv::rectangle(visual, cv::Rect(hit.box), color, 2);
         std::ostringstream text;
         text << hit.label << ' ' << std::fixed << std::setprecision(2) << hit.score;
         cv::putText(visual, text.str(), {origin.x, std::max(16, origin.y - 4)}, cv::FONT_HERSHEY_SIMPLEX, .5, color, 2,

@@ -12,7 +12,8 @@ struct Classifier::Impl
 
     Impl(const std::string &path, ClassifierConfig config)
         : labels(std::move(config.labels))
-        , session(path, {config.runtime, config.model, config.max_batch, config.input_size, config.classes},
+        , session(path, {config.runtime, config.model, config.max_batch, config.input_size, config.classes,
+                         config.precision, config.strict_precision},
                   [classes = config.classes](cv::Size size, std::span<const TensorInfo> ports)
                   {
                       if (ports.size() != 1 || ports[0].desc.shape.rank() != 2 || ports[0].desc.shape[1] != classes)

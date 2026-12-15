@@ -2,6 +2,8 @@
 
 #include <inferrt/core/Tensor.hpp>
 #include <inferrt/model/Export.h>
+#include <inferrt/model/IModelConfig.hpp>
+#include <optional>
 #include <opencv2/core.hpp>
 
 #include <memory>
@@ -31,12 +33,14 @@ INFERRT_MODEL_API std::vector<Classifications> decodeClassifications(std::span<c
 
 struct ClassifierConfig
 {
-    std::string              runtime{"tensorrt"};
+    std::string              runtime{irt::model::defaultImageRuntime().toString()};
     std::string              model;
     int                      max_batch{1};
     cv::Size                 input_size{};
     int                      classes{}; // Zero uses the label count, or 1000 for ImageNet.
     std::vector<std::string> labels;
+    std::optional<model::ModelPrecision> precision{};
+    bool strict_precision{false};
 };
 
 class INFERRT_MODEL_API Classifier

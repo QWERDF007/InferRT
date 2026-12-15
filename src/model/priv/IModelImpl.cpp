@@ -9,6 +9,7 @@
 #include <ArtifactStaging.hpp>
 #include <BuildCache.hpp>
 #include <Fnv1a.hpp>
+#include <cuda_runtime_api.h>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/model/ModelFactory.hpp>
 #include <inferrt/util/FileManifest.hpp>
@@ -246,17 +247,6 @@ void ValidateModelConfig(const IModelImpl &impl, const IModelConfig &config)
     }
 }
 
-/**
- * @brief 根据权重文件路径生成 engine 文件路径。
- * @param impl 模型内部实现对象。
- * @param weights_file 权重文件路径。
- * @return 对应的 engine 文件路径。
- */
-std::string BuildEngineFileName(const IModelImpl &impl, const std::string &weights_file)
-{
-    return irt::util::deriveOutputFilePathFromSource(weights_file, impl.engineExtension()).string();
-}
-
 std::string boolValue(bool value)
 {
     return value ? "true" : "false";
@@ -356,7 +346,7 @@ bool mayReferenceExternalData(const std::filesystem::path &graph)
 }
 
 // The hash routes requests only. Every hit still checks the full manifest and engine bytes.
-uint64_t featureCacheKey(const IModelImpl &impl, const std::string &checksum)
+uint64_t engineCacheKey(const IModelImpl &impl, const std::string &checksum)
 {
     internal::Fnv1a64 key;
     const auto append = [&](std::string_view value) {
@@ -365,6 +355,12 @@ uint64_t featureCacheKey(const IModelImpl &impl, const std::string &checksum)
         key.update(value);
     };
     append(std::to_string(NV_TENSORRT_VERSION));
+    cudaDeviceProp device{};
+    if (cudaGetDeviceProperties(&device, impl.modelConfig().runtime().deviceId()) != cudaSuccess)
+        throw Exception(Status::INVALID_OPERATION, "Cannot identify TensorRT target device");
+    append(device.name);
+    append(std::to_string(device.major));
+    append(std::to_string(device.minor));
     append(policyName(buildPrecisionPolicy(impl.modelConfig(), impl.usesExternalGraph())));
     for (const auto &[field, value] : engineManifestEntries(impl, {}, {}, checksum))
     {
@@ -397,8 +393,7 @@ void writeEngineManifest(const IModelImpl &impl, const std::string &file, irt::u
     };
     record(TensorIOMode::Input, "resolved_inputs", "input_dtypes");
     record(TensorIOMode::Output, "resolved_outputs", "output_dtypes");
-    if (impl.modelConfig().strictPrecision() || impl.modelConfig().featureOnly())
-        entries.emplace_back("engine_fnv1a64", util::fileChecksum(file));
+    entries.emplace_back("engine_fnv1a64", util::fileChecksum(file));
     util::writeJsonManifest(util::manifestPathForDataFile(file), entries);
 }
 
@@ -425,12 +420,10 @@ bool engineManifestMatches(const IModelImpl &impl, const std::string &engine_fil
     }
 
     // Keep the original build location as provenance, independent of the current caller's path.
-    if (impl.modelConfig().featureOnly())
-        std::erase_if(entries, [](const auto &entry) { return entry.first == "source_file"; });
+    std::erase_if(entries, [](const auto &entry) { return entry.first == "source_file"; });
     if (!irt::util::manifestMatches(manifest, entries))
         return false;
-    return (!impl.modelConfig().strictPrecision() && !impl.modelConfig().featureOnly())
-        || util::manifestValueEquals(manifest, "engine_fnv1a64", util::fileChecksum(engine_file));
+    return util::manifestValueEquals(manifest, "engine_fnv1a64", util::fileChecksum(engine_file));
 }
 
 irt::util::ManifestEntries portableManifest(const IModelImpl &impl, const std::string &source)
@@ -1207,7 +1200,6 @@ void IModelImpl::buildOrLoad(const std::string &weights_file)
     }
 
     using internal::IndexFormat;
-    const bool feature = modelConfig().featureOnly();
     const auto source = std::filesystem::u8path(weights_file);
     if (usesExternalGraph() && mayReferenceExternalData(source))
     {
@@ -1216,14 +1208,9 @@ void IModelImpl::buildOrLoad(const std::string &weights_file)
     }
     const auto checksum = irt::util::fileChecksum(source);
     internal::BuildCache cache;
-    std::string engine_file;
-    if (feature)
-    {
-        cache.open(IndexFormat::Engine, featureCacheKey(*this, checksum));
-        engine_file = cache.payload().string();
-    }
-    else
-        engine_file = BuildEngineFileName(*this, weights_file);
+    cache.open(IndexFormat::Engine, engineCacheKey(*this, checksum), {},
+               modelConfig().featureOnly() ? internal::BuildCache::Domain::Feature : internal::BuildCache::Domain::Model);
+    auto engine_file = cache.payload().string();
 
     if (!engine_file.empty() && std::ifstream(engine_file))
     {
@@ -1244,20 +1231,17 @@ void IModelImpl::buildOrLoad(const std::string &weights_file)
             LOG_INFO(*trt_params.logger) << "Will rebuild engine from weights file: " << weights_file << std::endl;
         }
     }
-    if (feature)
+    try
     {
-        try
-        {
-            engine_file = cache.stage().string();
-        }
-        catch (const std::exception &e)
-        {
-            LOG_WARN(*trt_params.logger) << "Cannot stage feature cache: " << e.what() << std::endl;
-            return build(weights_file);
-        }
-        if (engine_file.empty())
-            return build(weights_file);
+        engine_file = cache.stage().string();
     }
+    catch (const std::exception &e)
+    {
+        LOG_WARN(*trt_params.logger) << "Cannot stage engine cache: " << e.what() << std::endl;
+        return build(weights_file);
+    }
+    if (engine_file.empty())
+        return build(weights_file);
 
     // ONNX build may replace the requested port metadata with resolved graph ports.
     const auto requested = engineManifestEntries(*this, weights_file, engine_file, checksum);
@@ -1270,8 +1254,7 @@ void IModelImpl::buildOrLoad(const std::string &weights_file)
             throw Exception(Status::INVALID_OPERATION, "Model source changed during construction");
         saveRuntimeToFile(engine_file);
         writeEngineManifest(*this, engine_file, requested);
-        if (feature)
-            cache.publish([&] { return engineManifestMatches(*this, engine_file, requested); });
+        cache.publish([&] { return engineManifestMatches(*this, engine_file, requested); });
     }
     catch (const std::exception &e)
     {
