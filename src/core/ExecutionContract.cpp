@@ -167,6 +167,43 @@ std::vector<BufferView> normalizeExecutionBuffers(const std::span<const BufferVi
     return normalized;
 }
 
+std::string formatExecutionSummary(const ExecutionSummary &summary, std::string_view feature,
+                                   std::string_view transfer, std::string_view cache_key)
+{
+    const auto field = [](std::string_view v) -> std::string_view { return v.empty() ? "unknown" : v; };
+    std::string out = "model=";
+    out.append(field(summary.model_name));
+    if (!feature.empty())
+    {
+        out += " feature=";
+        out.append(feature);
+    }
+    out += " runtime=";
+    out.append(field(summary.runtime));
+    out += " device=";
+    out.append(field(summary.device));
+    out += " precision=";
+    out.append(field(summary.requested_precision));
+    out.push_back('/');
+    out.append(field(summary.verified_precision));
+    out += " input=" + std::to_string(summary.input_width) + "x" + std::to_string(summary.input_height);
+    out += " max_batch=" + std::to_string(summary.max_batch);
+    out += " preprocess=";
+    out.append(field(summary.preprocess_backend));
+    if (!transfer.empty())
+    {
+        out += " transfer=";
+        out.append(transfer);
+    }
+    out.push_back(' ');
+    out.append(cache_key.empty() ? std::string_view("cache") : cache_key);
+    out.push_back('=');
+    out.append(field(summary.cache_identity));
+    out += " workspace=";
+    out += summary.workspace_bytes ? std::to_string(*summary.workspace_bytes) : std::string("unknown");
+    return out;
+}
+
 IExecutionDescriptor::~IExecutionDescriptor() = default;
 IExecutionPlan::~IExecutionPlan() = default;
 IExecutableModel::~IExecutableModel() = default;

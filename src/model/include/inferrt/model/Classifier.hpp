@@ -1,5 +1,6 @@
 #pragma once
 
+#include <inferrt/core/ExecutionContract.hpp>
 #include <inferrt/core/Tensor.hpp>
 #include <inferrt/model/Export.h>
 #include <inferrt/model/IModelConfig.hpp>
@@ -53,6 +54,8 @@ public:
     Classifications              classify(const cv::Mat &image, int top_k = 1);
     std::vector<Classifications> classifyBatch(std::span<const cv::Mat> images, int top_k = 1);
     cv::Size                     inputSize() const;
+    [[nodiscard]] ExecutionSummary executionSummary() const;
+    [[nodiscard]] std::string      explain() const;
 
 private:
     friend struct model::internal::ImageTaskSource;

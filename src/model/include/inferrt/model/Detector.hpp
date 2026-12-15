@@ -1,5 +1,6 @@
 #pragma once
 
+#include <inferrt/core/ExecutionContract.hpp>
 #include <inferrt/core/PreprocessSpec.hpp>
 #include <inferrt/model/Export.h>
 #include <inferrt/model/IModelConfig.hpp>
@@ -75,6 +76,8 @@ public:
     Detections              detect(const cv::Mat &image, std::optional<float> min_score = {});
     std::vector<Detections> detectBatch(std::span<const cv::Mat> images, std::optional<float> min_score = {});
     cv::Size                inputSize() const;
+    [[nodiscard]] ExecutionSummary executionSummary() const;
+    [[nodiscard]] std::string      explain() const;
 
 private:
     friend struct model::internal::ImageTaskSource;

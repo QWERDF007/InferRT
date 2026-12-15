@@ -108,6 +108,16 @@ cv::Size Detector::inputSize() const
     return impl_->options.input_size;
 }
 
+ExecutionSummary Detector::executionSummary() const
+{
+    return impl_->session.executionSummary();
+}
+
+std::string Detector::explain() const
+{
+    return impl_->session.explain();
+}
+
 std::vector<Detections> Detector::detectBatch(std::span<const cv::Mat> images, std::optional<float> min_score)
 {
     return impl_->run(images, min_score, decodeDetections);
@@ -149,6 +159,16 @@ InstanceSegmenter &InstanceSegmenter::operator=(InstanceSegmenter &&) noexcept =
 cv::Size InstanceSegmenter::inputSize() const
 {
     return impl_->options.input_size;
+}
+
+ExecutionSummary InstanceSegmenter::executionSummary() const
+{
+    return impl_->session.executionSummary();
+}
+
+std::string InstanceSegmenter::explain() const
+{
+    return impl_->session.explain();
 }
 
 std::vector<Instances> InstanceSegmenter::segmentBatch(std::span<const cv::Mat> images, std::optional<float> min_score)

@@ -53,8 +53,9 @@ public:
         , norm(config.norm)
     {
         CudaDeviceScope scope(device);
-        const auto digest = util::fileChecksum(weights);
-        const auto precision = config.model_precision;
+        const auto digest             = util::fileChecksum(weights);
+        const auto precision          = config.model_precision;
+        const auto preprocess_backend = config.preprocess_backend;
         extractor.emplace(std::move(config), weights, use_input_shape);
         if (digest != util::fileChecksum(weights))
             throw Exception(Status::INVALID_OPERATION, "Weights changed during encoder construction");
@@ -69,6 +70,28 @@ public:
         append(extractor->runtime().toString());
         append(preprocessSemanticFingerprint(extractor->preprocessSpec()));
         append(featureNormName(norm));
+
+#if INFERRT_BUILD_TENSORRT
+        const bool is_native_weights = model::isModelWeightsFile(weights);
+#else
+        const bool is_native_weights = false;
+#endif
+        const auto plan        = extractor->executionPlan();
+        const auto input_ports = plan->inputs();
+        summary.model_name     = extractor->modelName();
+        summary.runtime        = extractor->runtime().toString();
+        summary.device         = model::modelRuntimeDeviceString(extractor->runtime());
+        summary.requested_precision = model::modelPrecisionName(precision);
+        summary.verified_precision =
+            model::resolveVerifiedComputePrecision(extractor->runtime().backend(), is_native_weights, precision);
+        summary.preprocess_backend = preprocessBackendName(preprocess_backend);
+        summary.input_memory =
+            (!input_ports.empty() && input_ports.front().desc.memory_kind == MemoryKind::DEVICE) ? "device" : "host";
+        summary.input_width     = extractor->inputWidth();
+        summary.input_height    = extractor->inputHeight();
+        summary.max_batch       = checkedSizeToInt(extractor->maxBatchSize(), "Feature encoder max batch");
+        summary.cache_identity  = digest.substr(0, 12);
+        summary.workspace_bytes = plan->capabilities().session_device_memory_bytes;
     }
 
     ~Impl()
@@ -85,6 +108,7 @@ public:
     }
 
     std::string                                signature;
+    ExecutionSummary                           summary;
     const int                                  device;
     const FeatureNorm                          norm;
     std::mutex                                 mutex;
@@ -108,6 +132,16 @@ ImageFeatureEncoder::Execution ImageFeatureEncoder::execution() const
 {
     const auto &extractor = *impl_->extractor;
     return {extractor.executionPlan(), extractor.runtime(), extractor.preprocessSpec(), impl_->norm};
+}
+
+ExecutionSummary ImageFeatureEncoder::executionSummary() const
+{
+    return impl_->summary;
+}
+
+std::string ImageFeatureEncoder::explain() const
+{
+    return formatExecutionSummary(impl_->summary, featureName(), {}, "repr");
 }
 
 int ImageFeatureEncoder::featureDim() const noexcept

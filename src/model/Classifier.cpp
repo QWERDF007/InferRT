@@ -60,6 +60,16 @@ cv::Size Classifier::inputSize() const
     return impl_->session.inputSize();
 }
 
+ExecutionSummary Classifier::executionSummary() const
+{
+    return impl_->session.executionSummary();
+}
+
+std::string Classifier::explain() const
+{
+    return impl_->session.explain();
+}
+
 std::vector<Classifications> Classifier::classifyBatch(std::span<const cv::Mat> images, int top_k)
 {
     if (top_k <= 0)

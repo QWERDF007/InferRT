@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -35,6 +36,21 @@ INFERRT_MODEL_API inline const char *modelPrecisionName(ModelPrecision precision
     }
     return "Unknown";
 }
+
+/**
+ * @brief 解析当前模型执行配置的规范设备名称（例如 ``"cpu"`` 或 ``"cuda:0"``）。
+ */
+INFERRT_MODEL_API inline std::string modelRuntimeDeviceString(const ModelRuntime &runtime)
+{
+    return runtime.isCpu() ? std::string("cpu") : ("cuda:" + std::to_string(runtime.deviceId()));
+}
+
+/**
+ * @brief 返回后端可严格证实的算术精度名称，否则返回 ``"unverified"``。
+ */
+INFERRT_MODEL_API std::string resolveVerifiedComputePrecision(ModelRuntime::Backend         backend,
+                                                              bool                          native_weights,
+                                                              std::optional<ModelPrecision> requested);
 
 /** Backend-neutral model configuration shared by all model implementations. */
 class INFERRT_MODEL_API IModelConfig

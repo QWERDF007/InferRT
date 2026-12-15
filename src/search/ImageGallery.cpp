@@ -99,6 +99,11 @@ size_t ImageGallery::size() const noexcept
     return impl_->size();
 }
 
+FaissBackend ImageGallery::backend() const noexcept
+{
+    return impl_->index.backend;
+}
+
 const features::ImageFeatureEncoder &ImageGallery::encoder() const noexcept
 {
     return *impl_->encoder;

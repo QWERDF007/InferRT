@@ -55,7 +55,7 @@ std::vector<irt::Task::Result> batch_objects = task.runBatch(frames);
 
 - **同步单图与批处理**：`run(image)` 与 `runBatch(frames)` 在入口调用 `gallerySnapshot()` 固定图库版本，按输入帧序返回 `std::vector<ObjectMatches>`；空检测帧保留空 `ObjectMatches` 列表；每个命中包含原始 `detection`、裁剪后的整数像素矩形 `crop`（半开 `(x, y, w, h)`）以及 `std::vector<search::RoiSearchResult> hits`。
 - **继续检索入口 (`retrieve`)**：已有批量检测框结果时可调用 `task.retrieve(frames, detections)` 或显式传入快照的 `task.retrieve(frames, detections, snapshot)` 完成裁剪、编码与同代库检索。
-- **配置说明 (`explain()`)**：返回当前任务绑定的检测器、编码器与图库描述字符串。
+- **配置说明 (`explain()`)**：按 `[detect]`、`[crop]`、`[encode]`、`[search]` 四阶段输出执行摘要，包含 `model`、`feature`、`runtime`、`device`、`precision=<req>/<verified>`、`input`、`max_batch`、`preprocess`、`transfer`、`cache`/`repr`、`workspace`（来自 `ExecutionSummary`）及图库 `index=flat_ip`、`backend`、`gallery_items`、`top_k`；实现见 `src/task/Task.cpp` 与 `tests/task/TestTask.cpp`。
 
 ## 3. 有界微批异步任务流 (`TaskStream.hpp`)
 

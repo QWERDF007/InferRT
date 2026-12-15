@@ -153,4 +153,4 @@ model->forwardFeatures(buffers);
 
 ## 图像任务精度
 
-Classifier、Detector、InstanceSegmenter 的配置及 Python load 接受可选 precision 和 strict_precision。省略 precision 沿用模型预设。原生 TensorRT 严格构建可传 `precision=irt.ModelPrecision.FP32, strict_precision=True`。其余限制见[精度策略](../concepts/runtime_and_weights.md)。裸 engine 无法证明构建精度，外部 CPU 图由图自身决定精度，这两种入口拒绝显式精度或严格模式。升级后请使用配套头文件和动态库重新编译 C++ 消费者。验证见 `tests/python/test_model_catalog.py`。
+Classifier、Detector、InstanceSegmenter 的配置及 Python load 接受可选 precision 和 strict_precision。省略 precision 沿用模型预设。原生 TensorRT 严格构建可传 `precision=irt.ModelPrecision.FP32, strict_precision=True`。其余限制见[精度策略](../concepts/runtime_and_weights.md)。裸 engine 无法证明构建精度，外部 CPU 图由图自身决定精度，这两种入口拒绝显式精度或严格模式。已加载实例可通过 `executionSummary()`（`irt::ExecutionSummary`）与 `explain()` 查询真实 `runtime`、`device`、`requested_precision`/`verified_precision`、`preprocess_backend`、`input_memory`、尺寸、`max_batch`、`cache_identity` 及 `workspace_bytes`；升级后请使用配套头文件和动态库重新编译 C++ 消费者。验证见 `tests/python/test_model_catalog.py` 与 `tests/python/test_classifier.py`。

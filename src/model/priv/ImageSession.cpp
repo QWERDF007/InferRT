@@ -1,6 +1,7 @@
 #include "ImageSession.hpp"
 
 #include <CudaDeviceScope.hpp>
+#include <inferrt/util/FileManifest.hpp>
 #if INFERRT_BUILD_TENSORRT
 #    include <inferrt/model/ModelFactory.hpp>
 #    include <inferrt/model/Utils.hpp>
@@ -143,6 +144,27 @@ ImageSession::ImageSession(const std::string &path, const ImageSessionConfig &co
     writer_ = std::make_unique<vision::CpuImagePreprocessor>(std::move(spec));
     for (const auto &port : ports)
         outputs_.emplace_back().info = port;
+#if INFERRT_BUILD_TENSORRT
+    const bool is_native_weights = isModelWeightsFile(path);
+#else
+    const bool is_native_weights = false;
+#endif
+    const auto file_name = std::filesystem::path(path).filename().string();
+    const auto digest    = util::fileChecksum(path);
+    summary_.model_name  = !config.model.empty() ? config.model : (file_name.empty() ? std::string("external") : file_name);
+    summary_.runtime     = runtime.toString();
+    summary_.device      = modelRuntimeDeviceString(runtime);
+    summary_.requested_precision = config.precision ? modelPrecisionName(*config.precision) : std::string("default");
+    summary_.verified_precision =
+        resolveVerifiedComputePrecision(runtime.backend(), is_native_weights, config.precision);
+    summary_.preprocess_backend = "cpu";
+    summary_.input_memory       = input_.onDevice() ? "device" : "host";
+    summary_.input_width        = size_.width;
+    summary_.input_height       = size_.height;
+    summary_.max_batch =
+        plan->caps.fixed_batch_size > 0 ? plan->caps.fixed_batch_size : std::max(1, config.max_batch);
+    summary_.cache_identity  = (file_name.empty() ? std::string("source") : file_name) + "#" + digest.substr(0, 12);
+    summary_.workspace_bytes = plan->caps.session_device_memory_bytes;
     plan_    = std::move(plan);
     runtime_ = runtime;
 }

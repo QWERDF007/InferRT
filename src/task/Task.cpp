@@ -98,12 +98,18 @@ search::RoiGallery::Snapshot Task::gallerySnapshot() const
 
 std::string Task::explain() const
 {
-    auto size = detector().inputSize();
-    return "detect " + std::to_string(size.width) + "x" + std::to_string(size.height) + " -> crop BGR -> "
-         + state_->encoder->modelName() + "/" + state_->encoder->featureName()
-         + " runtime=" + state_->encoder->execution().runtime.toString()
-         + " max_batch=" + std::to_string(state_->encoder->maxBatchSize()) + " -> flat IP top_k="
-         + std::to_string(state_->k);
+    const auto  det          = detector().executionSummary();
+    const auto &enc          = *state_->encoder;
+    const auto  enc_sum      = enc.executionSummary();
+    const auto  snap         = gallerySnapshot();
+    const char *det_transfer = det.input_memory == "device" ? "host->device" : "host";
+    const char *idx_backend  = state_->gallery->backend() == search::FaissBackend::GPU ? "gpu" : "cpu";
+    return "[detect] " + formatExecutionSummary(det, {}, det_transfer, "cache") + "\n"
+         + "[crop] format=BGR clamp=half_open_bounds\n"
+         + "[encode] " + formatExecutionSummary(enc_sum, enc.featureName(), {}, "repr") + "\n"
+         + "[search] index=flat_ip backend=" + idx_backend
+         + " gallery_items=" + std::to_string(snap.size())
+         + " top_k=" + std::to_string(state_->k);
 }
 
 Task::Result Task::run(const cv::Mat &image) const

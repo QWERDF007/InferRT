@@ -37,6 +37,16 @@ public:
     ~ImageSession();
     internal::ImageTaskSource source() const;
 
+    const ExecutionSummary &executionSummary() const noexcept
+    {
+        return summary_;
+    }
+
+    std::string explain() const
+    {
+        return formatExecutionSummary(summary_, {}, summary_.input_memory == "device" ? "host->device" : "host", "cache");
+    }
+
     cv::Size inputSize() const
     {
         return size_;
@@ -84,5 +94,6 @@ private:
     std::unique_ptr<vision::CpuImagePreprocessor> writer_;
     Port                                          input_;
     std::vector<Port>                             outputs_;
+    ExecutionSummary                              summary_;
 };
 } // namespace irt::model::priv

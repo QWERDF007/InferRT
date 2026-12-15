@@ -1,3 +1,4 @@
+#include "PyExecutionSummary.hpp"
 #include "PyImageView.hpp"
 #include <inferrt/features/ImageFeatureEncoder.hpp>
 
@@ -127,6 +128,10 @@ void bindEncoder(py::module_ &m)
         .def_property_readonly("max_batch", &ImageFeatureEncoder::maxBatchSize)
         .def_property_readonly(
             "input_size", [](const ImageFeatureEncoder &e) { return py::make_tuple(e.inputWidth(), e.inputHeight()); })
+        .def_property_readonly("execution_summary", [](const ImageFeatureEncoder &e) {
+            return irt::python::executionSummaryToDict(e.executionSummary());
+        })
+        .def("explain", &ImageFeatureEncoder::explain)
         .def(
             "__call__", [](ImageFeatureEncoder &e, py::array image, bool raw, bool copy)
             { return encode(e, {std::move(image)}, raw, copy, true); }, py::arg("image"), py::kw_only(),

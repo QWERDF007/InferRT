@@ -1,3 +1,4 @@
+#include <inferrt/model/IModelConfig.hpp>
 #include <inferrt/model/ModelRuntime.hpp>
 
 #include <inferrt/core/Exception.hpp>
@@ -17,6 +18,23 @@ ModelRuntime defaultImageRuntime()
 #else
     return {ModelRuntime::Backend::OpenVINO, ModelRuntime::Device::CPU};
 #endif
+}
+
+std::string resolveVerifiedComputePrecision(ModelRuntime::Backend backend, bool native_weights,
+                                            std::optional<ModelPrecision> requested)
+{
+#if INFERRT_BUILD_TENSORRT
+    if (backend == ModelRuntime::Backend::TensorRT && native_weights
+        && requested.value_or(ModelPrecision::FP32) == ModelPrecision::FP32)
+    {
+        return "FP32";
+    }
+#else
+    (void)backend;
+    (void)native_weights;
+    (void)requested;
+#endif
+    return "unverified";
 }
 
 namespace {

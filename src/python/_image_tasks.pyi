@@ -1,7 +1,7 @@
 """Synchronous image tasks shared by CPU and accelerated packages."""
 from collections.abc import Sequence
 from os import PathLike
-from typing import Final, Generic, Literal, TypeVar, overload
+from typing import Any, Final, Generic, Literal, TypeVar, overload
 
 import numpy as np
 from numpy.typing import NDArray
@@ -41,6 +41,9 @@ class Instance(Detection):
 class _ImageTask:
     @property
     def input_size(self) -> _Size: ...
+    @property
+    def execution_summary(self) -> dict[str, Any]: ...
+    def explain(self) -> str: ...
 
 class Classifier(_ImageTask):
     @classmethod

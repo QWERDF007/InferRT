@@ -19,6 +19,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace irt {
@@ -67,6 +68,38 @@ struct ExecutionCapabilities
     int  fixed_batch_size{0};             ///< 固定 batch 大小；动态 batch 或未指定时为 ``0``。
     std::optional<size_t> session_device_memory_bytes{}; ///< 每个独立会话的设备工作区上界；空表示未知。
 };
+
+/**
+ * @brief 已初始化模型或编码器任务的执行契约与资源摘要（零第三方依赖）。
+ */
+struct ExecutionSummary
+{
+    std::string           model_name;
+    std::string           runtime;             ///< 例如 "tensorrt:0"、"onnxruntime:cpu"。
+    std::string           device;              ///< 例如 "cuda:0"、"cpu"。
+    std::string           requested_precision; ///< "FP32" / "FP16" / "FP8" / "default"。
+    std::string           verified_precision;  ///< 后端可证实时填实际精度，否则 "unverified"。
+    std::string           preprocess_backend;  ///< "cpu" / "cuda"。
+    std::string           input_memory;        ///< "host" / "device"。
+    int                   input_width{0};
+    int                   input_height{0};
+    int                   max_batch{0};
+    std::string           cache_identity;    ///< 引擎/权重来源或内容摘要前缀。
+    std::optional<size_t> workspace_bytes{};   ///< 来自 IExecutionPlan::capabilities().session_device_memory_bytes。
+};
+
+/**
+ * @brief 将 ``ExecutionSummary`` 格式化为键值规整的单行诊断字符串。
+ * @param summary 执行契约与资源摘要。
+ * @param feature 可选特征输出名称；非空时输出 ``feature=<...>`` 字段。
+ * @param transfer 可选输入传输描述；非空时输出 ``transfer=<...>`` 字段（例如 ``host->device`` 或 ``host``）。
+ * @param cache_key 来源摘要字段键名（默认 ``cache``；编码器路径可使用 ``repr``）。
+ * @return 单行诊断字符串。
+ */
+INFERRT_CORE_API std::string formatExecutionSummary(const ExecutionSummary &summary,
+                                                    std::string_view        feature   = {},
+                                                    std::string_view        transfer  = {},
+                                                    std::string_view        cache_key = "cache");
 
 class ITensorRuntimeSession;
 

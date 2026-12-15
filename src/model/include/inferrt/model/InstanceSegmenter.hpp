@@ -42,6 +42,8 @@ public:
     Instances              segment(const cv::Mat &image, std::optional<float> min_score = {});
     std::vector<Instances> segmentBatch(std::span<const cv::Mat> images, std::optional<float> min_score = {});
     cv::Size               inputSize() const;
+    [[nodiscard]] ExecutionSummary executionSummary() const;
+    [[nodiscard]] std::string      explain() const;
 
 private:
     friend struct model::internal::ImageTaskSource;

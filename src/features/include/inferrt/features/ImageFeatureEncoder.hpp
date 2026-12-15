@@ -37,6 +37,8 @@ public:
         FeatureNorm                     norm;
     };
     [[nodiscard]] Execution execution() const;
+    [[nodiscard]] ExecutionSummary executionSummary() const;
+    [[nodiscard]] std::string      explain() const;
     const PreprocessSpec &preprocessSpec() const noexcept;
     int                   inputWidth() const noexcept;
     int                   inputHeight() const noexcept;

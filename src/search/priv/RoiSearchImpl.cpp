@@ -590,6 +590,11 @@ size_t RoiGallery::size() const noexcept
     return impl_->size();
 }
 
+FaissBackend RoiGallery::backend() const noexcept
+{
+    return impl_->index.backend;
+}
+
 const features::ImageFeatureEncoder &RoiGallery::encoder() const noexcept
 {
     return *impl_->encoder;

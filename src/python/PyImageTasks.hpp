@@ -1,5 +1,6 @@
 #pragma once
 
+#include "PyExecutionSummary.hpp"
 #include "PyImageView.hpp"
 #include <inferrt/model/Classifier.hpp>
 #include <inferrt/model/InstanceSegmenter.hpp>
@@ -73,6 +74,10 @@ inline void bindImageTasks(py::module_ &m)
             const auto size = classifier.inputSize();
             return py::make_tuple(size.width, size.height);
         })
+        .def_property_readonly("execution_summary", [](const irt::Classifier &classifier) {
+            return irt::python::executionSummaryToDict(classifier.executionSummary());
+        })
+        .def("explain", &irt::Classifier::explain)
         .def("__call__", [](irt::Classifier &classifier, py::array image, int k, bool copy) {
             const auto view = irt::python::imageView(image, copy);
             py::gil_scoped_release release;
@@ -127,6 +132,10 @@ inline void bindImageTasks(py::module_ &m)
             const auto size = task.inputSize();
             return py::make_tuple(size.width, size.height);
         })
+        .def_property_readonly("execution_summary", [](const irt::InstanceSegmenter &task) {
+            return irt::python::executionSummaryToDict(task.executionSummary());
+        })
+        .def("explain", &irt::InstanceSegmenter::explain)
         .def("__call__", [](irt::InstanceSegmenter &task, py::array image, std::optional<float> score, bool copy) {
             const auto view = irt::python::imageView(image, copy);
             py::gil_scoped_release release;
@@ -168,6 +177,10 @@ inline void bindImageTasks(py::module_ &m)
             const auto size = d.inputSize();
             return py::make_tuple(size.width, size.height);
         })
+        .def_property_readonly("execution_summary", [](const irt::Detector &d) {
+            return irt::python::executionSummaryToDict(d.executionSummary());
+        })
+        .def("explain", &irt::Detector::explain)
         .def("__call__", [](irt::Detector &detector, py::array image, std::optional<float> score, bool copy) {
             const auto view = irt::python::imageView(image, copy);
             py::gil_scoped_release release;

@@ -126,6 +126,91 @@ def test_external_graph_resolves_rectangular_input_and_rgb_logits(sdk, tmp_path)
 
 
 @pytest.mark.integration
+def test_external_graph_execution_summary(sdk, tmp_path):
+    onnx = pytest.importorskip("onnx")
+    h = onnx.helper
+    expected_keys = {
+        "model_name", "runtime", "device", "requested_precision", "verified_precision",
+        "preprocess_backend", "input_memory", "input_width", "input_height",
+        "max_batch", "cache_identity", "workspace_bytes",
+    }
+
+    def _assert_summary(summary, explain_text, expected_w, expected_h):
+        assert set(summary.keys()) == expected_keys
+        for k in ("model_name", "runtime", "device", "requested_precision",
+                  "verified_precision", "preprocess_backend", "input_memory", "cache_identity"):
+            assert isinstance(summary[k], str) and summary[k]
+        assert summary["input_width"] == expected_w
+        assert summary["input_height"] == expected_h
+        assert summary["max_batch"] >= 1
+        assert summary["workspace_bytes"] is None or isinstance(summary["workspace_bytes"], int)
+        assert isinstance(explain_text, str)
+        assert f"runtime={summary['runtime']}" in explain_text
+        assert f"device={summary['device']}" in explain_text
+        assert f"precision={summary['requested_precision']}/{summary['verified_precision']}" in explain_text
+
+    cls_graph = h.make_graph(
+        [h.make_node("GlobalAveragePool", ["pixels"], ["mean"]),
+         h.make_node("Flatten", ["mean"], ["logits"])],
+        "rgb_cls",
+        [h.make_tensor_value_info("pixels", onnx.TensorProto.FLOAT, [1, 3, 24, 32])],
+        [h.make_tensor_value_info("logits", onnx.TensorProto.FLOAT, [1, 3])],
+    )
+    cls_path = tmp_path / "cls.onnx"
+    onnx.save(h.make_model(cls_graph, opset_imports=[h.make_opsetid("", 17)], ir_version=8), cls_path)
+    classifier = sdk.Classifier.load(str(cls_path), labels=["r", "g", "b"])
+    _assert_summary(classifier.execution_summary, classifier.explain(), 32, 24)
+
+    det_graph = h.make_graph(
+        [h.make_node("ReduceMean", ["pixels"], ["mean"], keepdims=0),
+         h.make_node("Mul", ["mean", "zero"], ["bias"]),
+         h.make_node("Add", ["out_val", "bias"], ["output"])],
+        "det",
+        [h.make_tensor_value_info("pixels", onnx.TensorProto.FLOAT, [1, 3, 24, 32])],
+        [h.make_tensor_value_info("output", onnx.TensorProto.FLOAT, [1, 5, 1])],
+        [
+            onnx.numpy_helper.from_array(np.array(0, np.float32), "zero"),
+            onnx.numpy_helper.from_array(np.array([16, 12, 10, 8, 0.9], np.float32).reshape(1, 5, 1), "out_val"),
+        ],
+    )
+    det_path = tmp_path / "det.onnx"
+    onnx.save(h.make_model(det_graph, opset_imports=[h.make_opsetid("", 17)], ir_version=8), det_path)
+    detector = sdk.Detector.load(str(det_path), labels=["part"], classes=1)
+    _assert_summary(detector.execution_summary, detector.explain(), 32, 24)
+
+    seg_graph = h.make_graph(
+        [h.make_node("ReduceMean", ["pixels"], ["mean"], keepdims=0),
+         h.make_node("Mul", ["mean", "zero"], ["bias"]),
+         h.make_node("Add", ["out0_val", "bias"], ["output0"]),
+         h.make_node("Add", ["out1_val", "bias"], ["output1"])],
+        "seg",
+        [h.make_tensor_value_info("pixels", onnx.TensorProto.FLOAT, [1, 3, 24, 32])],
+        [
+            h.make_tensor_value_info("output0", onnx.TensorProto.FLOAT, [1, 6, 1]),
+            h.make_tensor_value_info("output1", onnx.TensorProto.FLOAT, [1, 1, 6, 8]),
+        ],
+        [
+            onnx.numpy_helper.from_array(np.array(0, np.float32), "zero"),
+            onnx.numpy_helper.from_array(np.array([16, 12, 10, 8, 0.9, 1.0], np.float32).reshape(1, 6, 1), "out0_val"),
+            onnx.numpy_helper.from_array(np.ones((1, 1, 6, 8), dtype=np.float32), "out1_val"),
+        ],
+    )
+    seg_path = tmp_path / "seg.onnx"
+    onnx.save(h.make_model(seg_graph, opset_imports=[h.make_opsetid("", 17)], ir_version=8), seg_path)
+    segmenter = sdk.InstanceSegmenter.load(str(seg_path), labels=["part"], classes=1)
+    _assert_summary(segmenter.execution_summary, segmenter.explain(), 32, 24)
+
+    enc_runtime = (
+        "tensorrt:0"
+        if sdk.tensorrt_enabled
+        else ("onnxruntime:cpu" if sdk.onnxruntime_enabled else "openvino:cpu")
+    )
+    enc_model = "onnx" if sdk.tensorrt_enabled else "rgb"
+    encoder = sdk.Encoder.load(cls_path, model=enc_model, feature="logits", runtime=enc_runtime)
+    _assert_summary(encoder.execution_summary, encoder.explain(), 32, 24)
+
+
+@pytest.mark.integration
 @pytest.mark.slow
 def test_native_class_count_must_match_checkpoint(sdk, model_root):
     weights = require_file(model_root / "resnet/resnet18-f37072fd.pth", "ResNet18 checkpoint")

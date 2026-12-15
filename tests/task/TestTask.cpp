@@ -273,8 +273,31 @@ TEST(TaskPipelineTest, BuilderValidationExplainEmptyAndBoundaryRetrieve)
     EXPECT_THROW((void)incomplete.detect(detector).crop().encode(encoder).search(gallery, 0), irt::Exception);
     EXPECT_THROW((void)incomplete.detect(detector).crop().encode(other).search(gallery, 1), irt::Exception);
 
+    const auto det_summary = detector->executionSummary();
+    EXPECT_FALSE(det_summary.model_name.empty());
+    EXPECT_EQ(det_summary.runtime, activeCpuOrGpuRuntime());
+    EXPECT_FALSE(det_summary.cache_identity.empty());
+    EXPECT_NE(detector->explain().find("runtime=" + activeCpuOrGpuRuntime()), std::string::npos);
+
+    const auto enc_summary = encoder->executionSummary();
+    EXPECT_EQ(enc_summary.model_name, "dinov3_vits16");
+    EXPECT_EQ(enc_summary.runtime, activeCpuOrGpuRuntime());
+    EXPECT_EQ(enc_summary.requested_precision, "FP32");
+    EXPECT_FALSE(enc_summary.cache_identity.empty());
+    EXPECT_NE(encoder->explain().find("precision="), std::string::npos);
+
     const auto task = irt::Task().detect(detector).crop().encode(encoder).search(gallery, 1);
-    EXPECT_NE(task.explain().find("flat IP top_k=1"), std::string::npos);
+    const auto explanation = task.explain();
+    EXPECT_NE(explanation.find("[detect]"), std::string::npos);
+    EXPECT_NE(explanation.find("[crop]"), std::string::npos);
+    EXPECT_NE(explanation.find("[encode]"), std::string::npos);
+    EXPECT_NE(explanation.find("[search]"), std::string::npos);
+    EXPECT_NE(explanation.find("runtime=" + activeCpuOrGpuRuntime()), std::string::npos);
+    EXPECT_NE(explanation.find("device="), std::string::npos);
+    EXPECT_NE(explanation.find("precision="), std::string::npos);
+    EXPECT_NE(explanation.find("workspace="), std::string::npos);
+    EXPECT_NE(explanation.find("gallery_items=2"), std::string::npos);
+    EXPECT_NE(explanation.find("top_k=1"), std::string::npos);
 
     // Empty detections should short-circuit without calling gallery search.
     const cv::Mat             black(64, 64, CV_8UC3, cv::Scalar(0, 0, 0));

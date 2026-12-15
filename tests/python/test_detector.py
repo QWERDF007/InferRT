@@ -235,7 +235,12 @@ def test_detection_gallery_task(sdk, yolo_files, repo_root, model_root):
     gallery.add(image, [(0, 0, 320, 300), (60, 400, 450, 300)], [1, 2])
     task = sdk.Task().detect(detector).crop().encode(encoder).search(gallery, top_k=2)
     expected = detector(image)
-    assert expected and "dinov3" in task.explain().lower()
+    explanation = task.explain()
+    assert expected and "dinov3" in explanation.lower()
+    for token in ("[detect]", "[crop]", "[encode]", "[search]", "runtime=", "device=", "precision=",
+                  "workspace=", "gallery_items=2", "top_k=2"):
+        assert token in explanation
+    assert detector.execution_summary["device"] and encoder.execution_summary["device"]
     direct = task.run(image)
     assert [r.detection.box for r in direct] == [d.box for d in expected]
     assert all(len(r.hits) == 2 for r in direct)

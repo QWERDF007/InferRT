@@ -124,6 +124,8 @@ TEST(ImageGalleryTest, SupportsAtomicAddInterleavedQueriesConcurrencyAndPersiste
 
     // RoiGallery::size() tracks committed crops.
     irt::search::RoiGallery rois(encoder);
+    EXPECT_EQ(gallery_a.backend(), irt::search::FaissBackend::CPU);
+    EXPECT_EQ(rois.backend(), irt::search::FaissBackend::CPU);
     EXPECT_EQ(rois.size(), 0U);
     rois.add(red, std::vector<cv::Rect>{{0, 0, 32, 32}}, std::vector<int64_t>{1});
     EXPECT_EQ(rois.size(), 1U);

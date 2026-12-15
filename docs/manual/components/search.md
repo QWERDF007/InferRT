@@ -140,8 +140,8 @@ auto hits = searcher.search("query.jpg", 5);
 
 ## 已知候选框的精确检索与组合任务
 
-- `<inferrt/search/ImageGallery.hpp>` 的 `irt::search::ImageGallery` 对整张 BGR 图像执行 L2 归一化特征精确内积检索，与 `RoiGallery` 共用分代持久化与快照原子切换，支持 `add`、`encode`、`snapshot()`、`search`、`searchBatch`（含 `searchBatch(snapshot, ...)` 固定代检索）、`size()`、`save` 与 `load`。
-- `<inferrt/search/RoiGallery.hpp>` 的 `irt::search::RoiGallery` 用共享的 `ImageFeatureEncoder` 独立编码每个矩形裁剪，再按内积检索。传入 BGR uint8 图像、图内非空整数矩形 (x, y, width, height) 和全库唯一的 int64 ID，并提供 `size()`、`snapshot()` 与 `searchBatch(snapshot, ...)`。一次 add 整批发布，失败保留原快照，显式快照可防止并发 `add`/`load` 改写在途检索所见版本。查询持有特征，可在相同表征的库间复用。save/load 通过代际目录发布和校验，迁移时保留整个目录。旧 RoiSearch 使用自己的 ROI 表征和索引格式，两者需分别建库。
+- `<inferrt/search/ImageGallery.hpp>` 的 `irt::search::ImageGallery` 对整张 BGR 图像执行 L2 归一化特征精确内积检索，与 `RoiGallery` 共用分代持久化与快照原子切换，支持 `add`、`encode`、`snapshot()`、`search`、`searchBatch`（含 `searchBatch(snapshot, ...)` 固定代检索）、`size()`、`backend()`、`save` 与 `load`。
+- `<inferrt/search/RoiGallery.hpp>` 的 `irt::search::RoiGallery` 用共享的 `ImageFeatureEncoder` 独立编码每个矩形裁剪，再按内积检索。传入 BGR uint8 图像、图内非空整数矩形 (x, y, width, height) 和全库唯一的 int64 ID，并提供 `size()`、`backend()`、`snapshot()` 与 `searchBatch(snapshot, ...)`。一次 add 整批发布，失败保留原快照，显式快照可防止并发 `add`/`load` 改写在途检索所见版本。查询持有特征，可在相同表征的库间复用。save/load 通过代际目录发布和校验，迁移时保留整个目录。旧 RoiSearch 使用自己的 ROI 表征和索引格式，两者需分别建库。
 
 ```python
 import inferrt as irt
@@ -162,4 +162,4 @@ result = request.result()
 
 示例中的 detector 是已加载的 Detector。GPU Flat 需启用 GPU Faiss，显式使用 `FlatIndex("gpu")`。索引后端与编码设备分别选择。查询返回至多 top_k 个 roi_id 和 score，库中包含查询自身时也参与排序。
 
-C++ 组合任务与异步任务流现归属 {doc}`task`（头文件 `<inferrt/task/Task.hpp>` 与 `<inferrt/task/TaskStream.hpp>`，链接 `InferRT::task`）。`irt::Task` 要求与图库共享同一个编码器；`runBatch` 在入口固定 `gallerySnapshot()` 并在单次快照上按输入帧返回，空检测保留空行，每个对象含 `detection`、整数 `crop` `(x, y, w, h)` 和 `hits`。`irt::TaskStream`（兼容保留 `irt::engine::TaskStream` 别名）先准入并固定提交期快照后克隆输入帧，限制在途请求，唯一关闭者安全协同并发 `close()` 并对尚未开始检索的排队项返回 `Status::INVALID_OPERATION`；内部以单工作线程和同代 ROI 微批衔接编码检索。取消使用原子终态机（已完成或重复取消返回 `false`），期限在检索前后检查。指标来自检测流。用例见 `tests/packaging/component_consumer/cpu_search.cpp`、`tests/task/TestTask.cpp`、`tests/python/test_encoder.py` 和 `tests/python/test_detector.py`。
+C++ 组合任务与异步任务流现归属 {doc}`task`（头文件 `<inferrt/task/Task.hpp>` 与 `<inferrt/task/TaskStream.hpp>`，链接 `InferRT::task`）。`irt::Task` 要求与图库共享同一个编码器；`runBatch` 在入口固定 `gallerySnapshot()` 并在单次快照上按输入帧返回，空检测保留空行，每个对象含 `detection`、整数 `crop` `(x, y, w, h)` 和 `hits`。`irt::TaskStream`（兼容保留 `irt::engine::TaskStream` 别名）先准入并固定提交期快照后克隆输入帧，限制在途请求，唯一关闭者安全协同并发 `close()` 并排空全部已接受且未取消、未超时的在途请求；内部以单工作线程和同代 ROI 微批衔接编码检索。取消使用原子终态机（已完成或重复取消返回 `false`），期限在检索前后检查。指标来自检测流。用例见 `tests/packaging/component_consumer/cpu_search.cpp`、`tests/task/TestTask.cpp`、`tests/python/test_encoder.py` 和 `tests/python/test_detector.py`。

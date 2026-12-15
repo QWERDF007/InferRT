@@ -53,6 +53,7 @@ public:
                                                             int top_k = 5) const;
 
     size_t                               size() const noexcept;
+    [[nodiscard]] FaissBackend           backend() const noexcept;
     const features::ImageFeatureEncoder &encoder() const noexcept;
     void                                 save(const std::filesystem::path &path) const;
     void                                 load(const std::filesystem::path &path);
