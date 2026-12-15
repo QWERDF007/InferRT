@@ -10,12 +10,12 @@
 定义在 `inferrt/core/Tensor.hpp`：
 
 - **`TensorDataType`（别名 `DType`）**：`U8`（1B）、`I8`（1B）、`F16`（2B）、`F32`（4B）、`I32`（4B）、`I64`（8B）、`Bool`（1B）。
-- **`TensorLayout`（别名 `Layout`）**：`HWC`、`NCHW`、`NHWC`、`CHW`、`Opaque`。
+- **`TensorLayout`（别名 `Layout`）**：`HWC`、`NCHW`、`NHWC`、`CHW`、`Opaque`、`RawBytes`。
 - **`MemoryKind`**：`HOST`、`DEVICE`、`PINNED_HOST`。
 - **受检算术工具**：`checkedSizeAdd`、`checkedSizeMul`、`checkedSizeProduct`、`checkedSizeToInt`、`checkedInt64ToSize`、`checkedSizeToInt64` 在溢出或负数窄化时统一抛出 `irt::Exception(Status::ERROR_INVALID_ARGUMENT, ...)`。
 - **`Shape` 与 `TensorDesc`**：
   - `Shape::elementCount()` 拒绝空形状与任意 `<= 0` 维度（包含动态负维度，防止未解析形状直接参与内存分配）。
-  - `TensorDesc(width, height, channels, dtype=F32, layout=NCHW, memory_kind=HOST)` 按 `NCHW`（`{1, c, h, w}`）或 `CHW`（`{c, h, w}`）构造标准图像张量描述；`byteSize()` 通过 `checkedSizeMul(elementCount(), dataTypeSize(dtype))` 计算字节数。
+  - `TensorDesc(dtype, layout, memory_kind, width, height, channels)` 按 `NCHW` / `CHW` 构造 `{c, h, w}`，按 `NHWC` / `HWC` 构造 `{h, w, c}`。带批时使用显式 `Shape`，在 `NCHW` 或 `NHWC` 最前面加批次维；`byteSize()` 通过 `checkedSizeMul(elementCount(), dataTypeSize(dtype))` 计算字节数。
 - **`BufferView`**：
   - 非拥有视图，承载指针、`TensorDesc`、`capacity_bytes`、`bytes_per_request`（或由 `desc` 推导）及可选张量名 `name`。
   - `dataForRequest(request_index)` 进行乘法与边界检查：溢出或超出 `capacity_bytes` 时返回 `nullptr`（不抛异常），供批量执行切片使用。
@@ -32,7 +32,7 @@
 
 `ExecuteOptions` 通过不透明 `std::uintptr_t stream{0}` 与 `bool non_blocking{false}` 传递执行流，使 `core` 无需引入 `cuda_runtime.h`。
 
-`normalizeExecutionBuffers(buffers, inputs, outputs)` 负责将调用方传入的具名 `BufferView` 列表重新排列为“先输入、后输出”的规范顺序，并校验形状与类型（允许视图省略批次维；`TensorLayout::Opaque` 视图跳过类型和形状精细匹配）。
+`normalizeExecutionBuffers(buffers, inputs, outputs)` 负责将调用方传入的具名 `BufferView` 列表重新排列为“先输入、后输出”的规范顺序，并校验形状与类型。视图可省略批次维，固定批量要求 `capacity_batch` 至少覆盖声明的批量，即使其他维度为动态值。`Opaque` 只表示轴语义未指定，仍校验数据类型和形状。通过 `BufferView::fromBytes` 构造的 `RawBytes` 表示原始分配，检查内存域、字节描述和静态容量。
 
 ## 3. 异常与 C ABI 错误传播边界
 

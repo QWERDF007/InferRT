@@ -1,6 +1,6 @@
 # InferRT 文档与工程索引
 
-> 导航： [离线手册源码](manual/index.md) | [文档发布契约](../config/doc_contract.json) | [文档依赖清单](requirements.txt) | [工具脚本手册](../tools/README.md) | [任务账本](../WORKLOG.md)
+| 导航： [离线手册源码](manual/index.md) | [文档发布契约](../config/doc_contract.json) | [文档依赖清单](requirements.txt) | [工具脚本手册](../tools/README.md) | [任务账本](../WORKLOG.md)
 
 本文件仅维护指向权威源码、构建配置、测试门禁与离线手册的唯一索引（SSOT），不复述代码逻辑或安装细节。
 
@@ -28,7 +28,7 @@
 | DINO 无 Faiss 区域检索流程 | [DinoRegionSearch.hpp](../src/features/include/inferrt/features/DinoRegionSearch.hpp) | [DINO 区域检索指南](manual/guides/dino_region_search.md) |
 | ROI 特征检索、聚类与 GPU Patch 图库 | [RoiCluster.hpp](../src/features/include/inferrt/features/RoiCluster.hpp) | [ROI 检索与聚类指南](manual/guides/roi_search_and_cluster.md) |
 
-## 3. 组件矩阵（9 个 C++ 组件 + Python 绑定）
+## 3. 组件矩阵（10 个 C++ 组件 + Python 绑定）
 
 | 组件 | 源码根目录 | 公共头 / 绑定入口 | 内部设计 / 流程索引 | 离线手册 |
 | --- | --- | --- | --- | --- |
@@ -41,6 +41,7 @@
 | `engine` | [../src/engine/](../src/engine/) | [include/inferrt/engine/](../src/engine/include/inferrt/engine/) | [src/engine/design.md](../src/engine/design.md) | [engine.md](manual/components/engine.md) |
 | `features` | [../src/features/](../src/features/) | [include/inferrt/features/](../src/features/include/inferrt/features/) | [DinoRegionSearchFlow.md](../src/features/DinoRegionSearchFlow.md) / [RoiClusterFlow.md](../src/features/RoiClusterFlow.md) | [features.md](manual/components/features.md) |
 | `search` | [../src/search/](../src/search/) | [include/inferrt/search/](../src/search/include/inferrt/search/) | [ImageSearchFLow.md](../src/search/ImageSearchFLow.md) / [RoiSearchFlow.md](../src/search/RoiSearchFlow.md) | [search.md](manual/components/search.md) |
+| `task` | [../src/task/](../src/task/) | [include/inferrt/task/](../src/task/include/inferrt/task/) | - | [task.md](manual/components/task.md) |
 | `python` | [../src/python/](../src/python/) | [InferRTModelPybind.cpp](../src/python/InferRTModelPybind.cpp) / [InferRTOpsPybind.cpp](../src/python/InferRTOpsPybind.cpp) | - | [python.md](manual/components/python.md) |
 
 ## 4. 构建、预设与安装包交付
@@ -70,7 +71,7 @@
 | 类别 | 源码根目录 | 手册汇总 |
 | --- | --- | --- |
 | 推理、分割、Engine 与 Python 示例 | [../samples/](../samples/) | [样例总览](manual/samples/index.md) |
-| CVCUDA、Engine、视觉与检索基准 | [../benchmark/](../benchmark/) | [基准测试指南](manual/samples/benchmarks.md) |
+| CVCUDA、Engine、视觉与检索基准 | [../benchmark/](../benchmark/) / [../tools/inferrt-benchmark](../tools/inferrt-benchmark) | [基准测试指南](manual/samples/benchmarks.md) |
 
 ## 7. 公共契约关键裁决点
 

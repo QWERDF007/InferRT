@@ -1,7 +1,22 @@
 (samples-benchmarks)=
 # 性能基准与计时边界说明
 
-`benchmark/` 目录下的基准目标与 Python 脚本用于测量算子、异步 Engine 与模型前向的客观性能，**不作为安装包的组成部分，也不替代回归测试**。
+`benchmark/` 目录下的基准目标与 `tools/inferrt-benchmark` 八组独立 CLI 用于测量算子、异步 Engine、检索与模型前向的客观性能，**不作为安装包的组成部分，也不替代回归测试**。
+
+## 统一 Benchmark CLI (`tools/inferrt-benchmark`)
+
+带 Python 绑定的安装或构建树将入口命令配置在 `tools/inferrt-benchmark`（Windows 提供 `inferrt-benchmark.cmd`，SDK 安装包写入 `bin/`）。八组基准各自独立运行并输出包含环境清单、硬件与缓存指纹、`p50`/`p95`/`p99`/`mean` 延迟、误差校验及内存增量的 JSON / CSV / Markdown 报告（不输出综合评分或推荐建议）：
+
+| 组名 (`group`) | 源码入口 | 测量对象与覆盖方法 |
+| --- | --- | --- |
+| `match` | `tools/benchmark_match.py` | `shape`、`ncc`、`opencv`、`region-matcher`、`dino-region` 标注图库目标定位召回与定位误差 |
+| `retrieval` | `tools/benchmark_retrieval.py` | `roi`、`patch-stretch`、`patch-letterbox`、`patch-crop` 已知候选框特征检索召回与延迟 |
+| `index` | `tools/benchmark_suites.py` | `exact-numpy`、`gallery-cpu`、`gallery-gpu` 向量近邻一致性与检索延迟 |
+| `features` | `tools/benchmark_suites.py` | `dinov2_vits14`、`dinov3_vits16` 等特征提取延迟、尺寸与吞吐 |
+| `metrology` | `tools/benchmark_suites.py` | `circle-gauge`、`line-gauge`、`width-gauge`、`fit-line`、`fit-circle` 视觉量具与几何拟合延迟 |
+| `image` | `tools/benchmark_suites.py` | `opencv-resize`、`opencv-cvtcolor`、`opencv-integral`、`inferrt-integral` 与 `cuda-ops-cpp`（含 `steady_allocations`） |
+| `runtime` | `tools/benchmark_suites.py` | 同一编码器在 `direct`、`batch` 与 `stream` 三条执行路径下的前向延迟及输出一致性（`max_abs_diff`） |
+| `ops` | `tools/benchmark_suites.py` | 聚类（`dbscan-*`、`hdbscan-*`）、曲线拟合（`bezier`、`bspline`、`splprep`）、`nms-cpu` / `nms-cuda` / `nms-cuda-stateful` 与 `roi-align-cpu` / `roi-align-cuda` 等价性及 `steady_allocations` |
 
 ## C++ Google Benchmark 目标
 

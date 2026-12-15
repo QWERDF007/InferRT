@@ -1,7 +1,7 @@
 (components-index)=
 # 组件参考总览
 
-InferRT 按能力拆分为 9 个 C++ 共享库组件与 1 组 Python 扩展绑定模块。下游 CMake 工程通过 `find_package(InferRT CONFIG REQUIRED [COMPONENTS ...])` 按需导入目标；未指定 `COMPONENTS` 时默认仅加载无第三方依赖的 `InferRT::core`。
+InferRT 按能力拆分为 10 个 C++ 共享库组件与 1 组 Python 扩展绑定模块。下游 CMake 工程通过 `find_package(InferRT CONFIG REQUIRED [COMPONENTS ...])` 按需导入目标；未指定 `COMPONENTS` 时默认仅加载无第三方依赖的 `InferRT::core`。
 
 ## 组件矩阵与依赖闭包
 

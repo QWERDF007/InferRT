@@ -40,6 +40,10 @@
 
 ### 5. 多尺度模板匹配 (`ShapeModel.hpp` / `NccModel.hpp`)
 
+高层 `ShapeMatcher` 对大模板在已训练的金字塔中选择轮廓比较层。每下采样一次，有效区域最小外接矩形的短边仍须至少保留 32 像素。原本较小的模板使用原始分辨率。直接搜索和 `prepare` 复用同一选择逻辑，中心与变换始终映射回原图像素坐标。粗层可减弱局部纹理的影响，也可能让相似结构获得更高的分数。升级时应复核旧模板的阈值。
+
+需要严格比较原始像素细节时，可在学习时设 `num_levels=1`，或在 C++ 中使用 `ShapeModel::find` 指定 `min_level=1`，后者仍可从粗层生成候选。验证见 `tests/vision/TestNativeVision.cpp` 与 `tests/python/test_native_vision.py`。
+
 - **`ShapeModel`**：提取多尺度定向轮廓，在角度与尺度空间搜索并支持二次插值与 IRLS 最小二乘（`LeastSquares`..`LeastSquaresVeryHigh`）亚像素精化，支持 `UsePolarity` / `IgnoreGlobalPolarity` / `IgnoreLocalPolarity` / `IgnoreColorPolarity`（Di Zenzo 多通道结构张量），返回刚体与相似对齐变换及序列化接口。
 - **`NccModel`**：构建带掩膜的多尺度灰度相关金字塔，支持 `QuadraticInterpolation` 与 `InverseCompositionalGN` 连续精化，支持 `IgnoreGlobalPolarity`（`|ZNCC|`）与二进制序列化/反序列化。
 
@@ -79,8 +83,8 @@ irt::InspectionResult inspect(const cv::Mat &sample, const cv::Mat &image)
 }
 ```
 
-- `CircleGauge::measure` 返回独立的 `CircleMeasurement`。先检查 `valid()`，再从 `value->circle` 读取圆。无读数时检查 `reason`。传入起止角可测圆弧。指定半径区间后，采样余量依据高斯核与亚像素算法确定，在选边前过滤区间外的候选。诊断模式提供原图中的采样矩形和候选点。
-- `LineGauge` 以有向基准线的右法线为正，返回拟合线段中点相对于基准的偏移。`DistanceGauge` 测第一条拟合线段的中点到第二条拟合直线的垂距。`WidthGauge` 沿基准线放置卡尺，取仅有一对有效边的各处宽度中位数，默认测亮带。
+- `CircleGauge::measure` 返回独立的 `CircleMeasurement`。先检查 `valid()`，再从 `value->circle` 读取圆。无读数时检查 `reason`，并通过 `sample_count`、`observable_count`、`inlier_count` 与逐卡尺失败分项计数（`out_of_bounds_count` 越界、`low_contrast_count` 低对比度、`subpixel_failed_count` 亚像素定位失败）定位失配原因。传入起止角可测圆弧。指定半径区间后，采样余量依据高斯核与亚像素算法确定，在选边前过滤区间外的候选。诊断模式提供原图中的采样矩形和候选点。
+- `LineGauge` 以有向基准线的右法线为正，返回拟合线段中点相对于基准的偏移。`DistanceGauge` 测第一条拟合线段的中点到第二条拟合直线的垂距。`WidthGauge` 沿基准线放置卡尺，取仅有一对有效边的各处宽度中位数，默认测亮带。三者均返回 `LinearMeasurement`（含上述逐卡尺失败计数）。
 - `run` 返回单工件结果，`runEach` 逐目标执行。通过 `std::get<irt::CircleMeasurement>(result["bore"])` 读取圆测量，未定位时测量表为空。观测结果不借用输入图像。
 - 低层 `MetrologyModel` 的对齐、设定尺寸与执行失败都会清空旧读数。预建 `CaliperHandle` 支持省略参数，显式提供参数时步长必须与网格一致。边对只接受 All、First、Last。
 

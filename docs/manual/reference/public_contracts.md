@@ -67,10 +67,27 @@ bash tests/packaging/check_ext4_recovery.sh build/full/bin/inferrt_generation_pr
 | `InferenceEngine(EngineConfig, PipelinePlan)` / `create(...)` | 唯一 Engine 构造入口 | Pipeline 必须由调用方在 C++ 显式编译；单参数 legacy 入口已删除，测试专用 legacy pipeline 仅保留在 `src/engine/priv/EngineTestHooks.hpp`。 |
 | `DinoRegionSearch` | 区域检索会话和静态兼容入口 | 重新编译调用方，旧索引另目录重建。重复查询复用会话，`releaseRuntime` 保留为空操作。见 {doc}`../guides/dino_region_search`。 |
 | `describePatchTokens` | 无需创建运行时的注册模型描述 | 模型构造与描述复用同一静态规格 `patchTokenSpec()`，供 DINO 索引合同提前派生与校验。 |
-| `RoiFeatureEncoder` / `RoiSearch` / `RoiCluster` | 已移除 `LegacyRoiAlign` / `RoiFeatureMode` / 逐图 PCA | 统一采用 `CropMaskedMean` 语义特征；底层通用 `ops::RoIAlign` 与 `cvcuda::RoIAlign` 保持独立不变。 |
-| `RoiPatchLibrary` | 显存驻留 CLS+Patch ROI 库 | 原生支持直接传入 `.engine` 或 `.wts`/`.safetensors`/`.pt`/`.pth`（方形引擎按 `RoiPatchConfig` 分代缓存）。 |
+| `RoiFeatureEncoder` / `RoiSearch` / `RoiCluster` | 已移除 `LegacyRoiAlign` / `RoiFeatureMode` / 逐图 PCA | 统一采用 `CropMaskedMean` 语义特征；底层通用 `ops::RoIAlign` 与 `cvcuda::RoIAlign` 保持独立不变（显式 `xyxy` 坐标）。 |
+| `RoiPatchLibrary` | 显存驻留 CLS+Patch ROI 库 | 原生支持直接传入 `.engine` 或 `.wts`/`.safetensors`/`.pt`/`.pth`（方形引擎按 `RoiPatchConfig` 分代缓存），并新增 `cv::Rect2f` 重载。 |
 | 模型族别名 | 权重与模型选择合同 | 保留经真实模型门禁覆盖的 156 个注册键；SAM3 原生 TensorRT 主干返回 `ERROR_NOT_IMPLEMENTED`。 |
-| 工业视觉几何与模板 | `inferrt/vision/Vision.hpp` | 标量及 AVX2/AVX512 SIMD 选择由内部实现负责，不导出 ISA 头文件。 |
+| 工业视觉几何与模板 | `inferrt/vision/Vision.hpp` / `vision.hpp` | 标量及 AVX2/AVX512 SIMD 选择由内部实现负责，不导出 ISA 头文件；`CircleMeasurement` / `LinearMeasurement` 公开逐卡尺失败分项计数。 |
+| `InferRT::task` 编排边界 | `<inferrt/task/{FeatureStream,Task,TaskStream}.hpp>` | 将 `FeatureStream`（原 `<inferrt/engine/FeatureStream.hpp>`）、`Task` 与 `TaskStream` 收拢到顶层 `InferRT::task`；保留 `irt::engine::openStream` / `TaskStream` 等命名空间别名以保障迁移期编译兼容。 |
+| 统一图库与坐标契约 | `ImageGallery` / `RoiGallery` / `RegionGallery` | C++ 与 Python 统一提供 `ImageGallery`、`RoiGallery` 与 `RegionGallery`；高层 Vision/Model/Features/Search API 统一半开 `(x, y, w, h)`，底层 `ops::nms`/`ops::RoIAlign` 与 `cvcuda::NMS`/`cvcuda::RoIAlign` 保留 `xyxy`。 |
+
+## 0.4.0 重构迁移与回滚契约
+
+本轮重构在保持 **CMake 语义版本号 `0.4.0` 不变** 且保留旧版底层类（`ShapeModel`、`NccModel`、`MetrologyModel`、`RoiSearch`、`ImageSearch` 与 `cvcuda::IOperator` 包装）的前提下落地分层解耦与性能优化：
+
+1. **迁移路径（0.4.0 兼容窗口）**：
+   - 使用特征流与组合任务的 C++ 调用方请迁移至 `#include <inferrt/task/FeatureStream.hpp>` / `<inferrt/task/Task.hpp>` / `<inferrt/task/TaskStream.hpp>` 并改用 `find_package(InferRT CONFIG REQUIRED COMPONENTS task)` 链接 `InferRT::task`；原有 `irt::engine::openStream`、`irt::engine::FeatureOutput` 与 `irt::engine::TaskStream` 类型别名在兼容窗口内继续有效。
+   - Python 调用 `NMS` 热路径可迁移至有状态 `irt.NMS()` 并通过 `workspace_stats()` 校验稳态零分配；`Model.infer()` 内部复用设备暂存缓冲，无需改动调用签名。
+   - 公共 `cvcuda` 头文件已隔离完整 `<opencv2/opencv.hpp>`（仅包含 `<opencv2/core/types.hpp>` 及按需 `<opencv2/imgproc.hpp>`），下游若依赖旧头文件间接传递 `cv::imread`/`cv::Mat` 全部声明，请显式包含 `<opencv2/core/mat.hpp>` 或 `<opencv2/imgcodecs.hpp>`。
+2. **延后的破坏性 M5 变更（待 1.0.0 统一执行）**：
+   - 将 `CMakeLists.txt` 版本由 `0.4.0` 升级至 `1.0.0`；
+   - 在下游消费者完成迁移后评估并清理旧版底层类（`ShapeModel` / `NccModel` / `MetrologyModel` / `RoiSearch` / `ImageSearch` / 旧 `cvcuda::IOperator` 兼容壳）。
+3. **安全回滚流程**：
+   - **索引与资产隔离**：新图库与新索引目录始终写入独立目录或新分代路径，保留 `0.4.0` 重构前已有 `ImageSearch` / `RoiSearch` / `DinoRegionSearch` 索引根目录及 `.engine` 文件原状，不原地覆盖旧格式文件。
+   - **SDK 前缀共存**：新安装树与预存 `build/sdk-*` 目录分目录部署；如需回退，直接将下游 `InferRT_DIR` 与 `PATH` 指回旧 SDK 前缀并复原对应旧索引目录即可，无需重编码历史数据。
 
 ```{warning}
 删除或重命名任何公共入口前，必须同步更新本决策表、`tests/packaging` 消费者、对应真实资源测试与安装重定位门禁；主仓内部无调用者不能单独作为删除依据。

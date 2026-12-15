@@ -31,7 +31,7 @@
       "layer": "CPU 视觉层",
       "cmake_target": "InferRT::vision",
       "enable_condition": "INFERRT_ENABLE_OPENCV=ON",
-      "summary": "亚像素卡尺、直线圆稳健拟合、点线对齐、Metrology 测量组、仿射重采样及多尺度 ShapeModel/NccModel。"
+      "summary": "亚像素卡尺、直线圆稳健拟合、点线对齐、Inspection/量具与 MetrologyModel、仿射重采样及 ShapeMatcher/NccMatcher（含 ShapeModel/NccModel 底层接口）。"
     },
     {
       "id": "cvcuda",
@@ -54,8 +54,8 @@
       "title": "engine 异步推理引擎",
       "layer": "高阶服务层",
       "cmake_target": "InferRT::engine",
-      "enable_condition": "INFERRT_ENABLE_CUDA & INFERRT_BUILD_TENSORRT",
-      "summary": "基于不可变 PipelinePlan 的异步推理引擎，提供动态组批、Pinned TicketPool、多设备 Slot 执行槽与同源保序交付。"
+      "enable_condition": "INFERRT_ENABLE_OPENCV & (INFERRT_BUILD_TENSORRT | INFERRT_BUILD_ONNX | INFERRT_BUILD_OPENVINO)",
+      "summary": "基于不可变 PipelinePlan 的异步推理引擎，支持 GPU（TensorRT + CVCUDA）与纯 CPU（ONNX Runtime / OpenVINO + Host 通道）执行，提供动态组批、票据池、ExecutionSlot 与同源保序交付。"
     },
     {
       "id": "features",
@@ -63,7 +63,7 @@
       "layer": "高阶服务层",
       "cmake_target": "InferRT::features",
       "enable_condition": "INFERRT_ENABLE_OPENCV & (INFERRT_BUILD_TENSORRT | INFERRT_BUILD_ONNX | INFERRT_BUILD_OPENVINO)",
-      "summary": "整图与 ROI 编码、聚类。TensorRT 构建另提供区域匹配、显存图库、SAM 与 DINO 区域检索。"
+      "summary": "整图与 ROI 编码、聚类。TensorRT 构建另提供单图 RegionMatcher、统一 RegionGallery、显存 RoiPatchLibrary、SAM 与 DINO 区域检索。"
     },
     {
       "id": "search",
@@ -71,13 +71,21 @@
       "layer": "高阶服务层",
       "cmake_target": "InferRT::search",
       "enable_condition": "INFERRT_BUILD_SEARCH=ON",
-      "summary": "基于 Faiss 的整图近似/磁盘检索（ImageSearch）与 CropMaskedMean ROI 精确/近似检索（RoiSearch）。"
+      "summary": "基于 Faiss 提供精确检索 ImageGallery 与 RoiGallery，以及持久化整图/ROI 检索（ImageSearch 与 RoiSearch）。"
+    },
+    {
+      "id": "task",
+      "title": "task 组合任务与流式编排",
+      "layer": "高阶服务层",
+      "cmake_target": "InferRT::task",
+      "enable_condition": "INFERRT_ENABLE_OPENCV & (INFERRT_BUILD_TENSORRT | INFERRT_BUILD_ONNX | INFERRT_BUILD_OPENVINO)",
+      "summary": "跨引擎、特征与检索的高层任务编排层，提供整图特征流 FeatureStream、检测检索组合任务 Task 与有界微批异步流 TaskStream。"
     },
     {
       "id": "python",
       "title": "Python 扩展绑定",
       "layer": "Python 绑定层",
-      "cmake_target": "inferrt_ops_py / inferrt_vision_py / inferrt_model_py",
+      "cmake_target": "inferrt_ops_py / inferrt_vision_py / inferrt_image_py / inferrt_model_py",
       "enable_condition": "INFERRT_BUILD_PYTHON",
       "summary": "基础算子可独立使用。按构建能力提供 OpenCV 视觉、CUDA 算子及模型推理。"
     }

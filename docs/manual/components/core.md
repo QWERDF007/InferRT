@@ -10,7 +10,7 @@
 ### 1. 张量契约 (`Tensor.hpp`)
 
 - `TensorDataType` / `DType`：`U8`、`I8`、`F16`、`F32`、`I32`、`I64`、`Bool`。
-- `TensorLayout` / `Layout`：`HWC`、`NCHW`、`NHWC`、`CHW`、`Opaque`。
+- `TensorLayout` / `Layout`：`HWC`、`NCHW`、`NHWC`、`CHW`、`Opaque`、`RawBytes`。
 - `MemoryKind`：`HOST`、`DEVICE`、`PINNED_HOST`。
 - `Shape`：`elementCount()` 拒绝空形状或任意 `<= 0` 维度（包含动态维度）。
 - `TensorDesc`：封装形状、数据类型、布局与内存位置，`byteSize()` 执行溢出检查乘法。

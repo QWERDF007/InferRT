@@ -31,6 +31,10 @@ int main() {
 
 ## 1. ImageSearch 整图检索 (`ImageSearch.hpp`)
 
+整图索引清单用 `image_rows_fnv1a64` 校验向量行、图片 ID 和内容摘要的顺序。缺少此字段的旧库无法直接加载。保留旧库及对应 SDK，在新路径从原图重建并验证后再切换。没有原图时用旧版只读查询。校验用于发现损坏，不能认证来源。
+
+整图与 ROI 建库、首次延迟编码时在系统临时目录复制并校验单文件权重，构造结束后清理。预留一份权重大小的临时空间。外置数据的 ONNX 模型须先导出为单文件。
+
 - **配置 (`ImageSearchConfig`)**：继承 `features::FeatureExtractionConfig`（模型、特征层、运行目标、精度、预处理与归一化）与 `FaissIndexOptions`（`FaissBackend::CPU|GPU`、`IndexStorage::RAM|Disk`）。
 - **索引构建模式**：
   - **RAM（默认）**：不超过 256 条时使用精确内积索引。更大的图库按规模和内存预算选择 IVF-PQ 参数，从暂存特征中抽样训练并按顺序分批添加。两种索引都可以加载到 GPU Faiss。
@@ -67,7 +71,7 @@ auto baseline = reference.search(query, 20);
 | 图片移动或修改时间变化，有序 ID 和文件内容保持一致 | 指定同一个索引路径时 `buildOrLoad` 可复用 |
 | 图片内容或有序 ID 改变 | `buildOrLoad` 重建整库。目录模式按排序分配 ID，需要稳定 ID 时用显式条目 |
 
-`load` 只打开指定快照，不扫描原图库。校验权重与索引文件后，首次从图片编码时才创建模型并再次检查权重。`buildOrLoad` 对输入和配置进行比对。旧清单缺少内容摘要时，`load` 拒绝打开。迁移时保留旧文件，用原图和权重在新路径重新建库。FNV-1a 摘要用于检测内容变化，不提供真实性保证。输入文件在构建期间应保持不变。
+`load` 只打开指定快照，不扫描原图库。校验权重与索引文件后，首次从图片编码时才创建模型并再次检查权重。`buildOrLoad` 对输入和配置进行比对。旧清单缺少内容摘要时，`load` 拒绝打开。迁移时保留旧文件，用原图和权重在新路径重新建库。FNV-1a 摘要用于检测内容变化，不提供真实性保证。整图与 ROI 建库时，解码直接使用与清单摘要核对过的同一份图像字节。读取时内容不符会中止建库，已发布的版本仍可用。
 
 ### 更新和恢复整图与 ROI 图库
 
@@ -133,3 +137,29 @@ irt::search::ImageSearch searcher(cfg);
 searcher.buildOrLoad("dinov2_vits14.wts", "gallery_dir", "gallery.faiss");
 auto hits = searcher.search("query.jpg", 5);
 ```
+
+## 已知候选框的精确检索与组合任务
+
+- `<inferrt/search/ImageGallery.hpp>` 的 `irt::search::ImageGallery` 对整张 BGR 图像执行 L2 归一化特征精确内积检索，与 `RoiGallery` 共用分代持久化与快照原子切换，支持 `add`、`encode`、`search`、`searchBatch`、`size()`、`save` 与 `load`。
+- `<inferrt/search/RoiGallery.hpp>` 的 `irt::search::RoiGallery` 用共享的 `ImageFeatureEncoder` 独立编码每个矩形裁剪，再按内积检索。传入 BGR uint8 图像、图内非空整数矩形 (x, y, width, height) 和全库唯一的 int64 ID，并提供 `size()` 查询已提交条目数。一次 add 整批发布，失败保留原快照。查询持有特征，可在相同表征的库间复用。save/load 通过代际目录发布和校验，迁移时保留整个目录。旧 RoiSearch 使用自己的 ROI 表征和索引格式，两者需分别建库。
+
+```python
+import inferrt as irt
+
+encoder = irt.Encoder.load(weights, model="dinov3_vits16", max_batch=2)
+gallery = irt.RoiGallery(encoder, index=irt.FlatIndex("cpu"))
+gallery.add(image, [(10, 40, 170, 120), (200, 300, 300, 400)], [100, 101])
+query = gallery.encode(image[40:160, 10:180])
+gallery.save("components.index")
+restored = irt.RoiGallery.open(encoder, "components.index")
+hits = restored.search(query, top_k=2)
+task = irt.Task().detect(detector).crop().encode(encoder).search(restored, top_k=2)
+rows = task.run_batch([image, image])
+with task.stream(max_inflight=2) as stream:
+    request = stream.submit(image)
+result = request.result()
+```
+
+示例中的 detector 是已加载的 Detector。GPU Flat 需启用 GPU Faiss，显式使用 `FlatIndex("gpu")`。索引后端与编码设备分别选择。查询返回至多 top_k 个 roi_id 和 score，库中包含查询自身时也参与排序。
+
+C++ 组合任务与异步任务流现归属 {doc}`task`（头文件 `<inferrt/task/Task.hpp>` 与 `<inferrt/task/TaskStream.hpp>`，链接 `InferRT::task`）。`irt::Task` 要求与图库共享同一个编码器；`runBatch` 按输入帧返回，空检测保留空行，每个对象含 `detection`、整数 `crop` `(x, y, w, h)` 和 `hits`。`irt::TaskStream`（兼容保留 `irt::engine::TaskStream` 别名）复制提交的帧，限制在途请求，关闭时等待收尾；内部以单工作线程和 ROI 微批衔接编码检索。取消由检测阶段处理，已开始的检索不能中断，期限在检索前后检查。指标来自检测流。用例见 `tests/packaging/component_consumer/cpu_search.cpp`、`tests/task/TestTask.cpp`、`tests/python/test_encoder.py` 和 `tests/python/test_detector.py`。

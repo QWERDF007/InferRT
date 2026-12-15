@@ -1,7 +1,7 @@
 (component-engine)=
 # engine 异步推理引擎
 
-`InferRT::engine` 围绕**不可变 `PipelinePlan` + 多线程分级流水线**实现高吞吐图像推理编排，涵盖异步请求队列、动态合批、Pinned Host 票据池、多设备 `ExecutionSlot`（独立 `ITensorRuntimeSession` 与 256B 对齐 `DeviceArena`）、同源保序交付以及阶段延时/故障采集。
+`InferRT::engine` 围绕**不可变 `PipelinePlan` + 多线程分级流水线**实现高吞吐图像推理编排，涵盖异步请求队列、动态合批、Pinned Host / Host 票据池、多 `ExecutionSlot`（独立 `ITensorRuntimeSession` 与按需对齐的 `DeviceArena`）、同源保序交付以及阶段延时/故障采集。开启 OpenCV 且启用任意模型后端（TensorRT、ONNX Runtime 或 OpenVINO）时均可构建，在无 CUDA 的纯 CPU 构建中自动采用 `Host` 预处理与推理通道。
 
 <!-- AUTO_COMPONENT_SPEC -->
 
@@ -35,21 +35,21 @@ void inspect(const irt::Detector &detector, const cv::Mat &a, const cv::Mat &b)
 
 ## 流式提取特征
 
-用 `find_package(InferRT CONFIG REQUIRED COMPONENTS engine features)` 导入并链接 `InferRT::engine` 和 `InferRT::features`。同步[整图编码](features.md#从-opencv-图像提取特征)仍只需后者。
+用 `find_package(InferRT CONFIG REQUIRED COMPONENTS task)` 导入并链接 `InferRT::task`（接口已收敛至 {doc}`task`）。同步[整图编码](features.md#从-opencv-图像提取特征)仍只需 `InferRT::features`。
 
 ```cpp
-#include <inferrt/engine/FeatureStream.hpp>
+#include <inferrt/task/FeatureStream.hpp>
 
 irt::HostTensor encode(const irt::features::ImageFeatureEncoder &encoder, const cv::Mat &frame)
 {
-    auto stream = irt::engine::openStream(encoder, {}, irt::engine::FeatureOutput::Raw, {1920, 1080});
+    auto stream = irt::openStream(encoder, {}, irt::FeatureOutput::Raw, {1920, 1080});
     auto request = stream.submit(frame);
     stream.close();
     return request.result();
 }
 ```
 
-连续处理时在循环外开流，逐帧提交。默认的 `FeatureOutput::Vector` 把单张特征展平，沿用编码器的归一化设置。`Raw` 保留 `encoder.featureShape()` 的各轴和原值。结果自持存储，读取 `tensor.asSpan<float>()` 时须保留张量。
+连续处理时在循环外开流，逐帧提交。默认的 `FeatureOutput::Vector` 把单张特征展平，沿用编码器的归一化设置。`Raw` 保留 `encoder.featureShape()` 的各轴和原值。结果自持存储，读取 `tensor.asSpan<float>()` 时须保留张量。兼容保留 `irt::engine::openStream` 与 `irt::engine::FeatureOutput` 命名空间别名。
 
 流接收八位 BGR 原图，批次上限为 `encoder.maxBatchSize()`。CUDA 预处理需要源图尺寸或上界，若加载时未设置，开流时传入最大宽高。此参数只能收紧已有上界。流创建后可释放编码器，也可继续同步编码。
 
@@ -64,7 +64,7 @@ irt::HostTensor encode(const irt::features::ImageFeatureEncoder &encoder, const 
 ### 2. EngineConfig 与执行计划 (`EngineConfig.hpp` / `InferenceEngine.hpp`)
 
 - `InferenceEngine::create` 接受已编译的流水线；可以从配置加载模型，也可以传入单个 `IExecutionPlan`（含 `IModel`）或按设备索引的计划。多设备计划按名称绑定端口，允许声明顺序不同。类型、形状、布局、内存位置与输出容量须一致。
-- 支持 `EngineConfig::load(path)` 从 JSON 加载模型路径（相对配置目录解析）、设备列表 `device_ids`、预处理规格 `PreprocessSpec`、动态 batch（`min/opt/max_batch_size`、`max_wait`、`preferred_batch_sizes`）、`queue_capacity`（默认 `64`）、`queue_policy`（`Reject`/`Block`/`DropOldest`/`DropNewest`）与 `static_batch_policy`（`Reject`/`Pad`）。
+- 支持 `EngineConfig::load(path)` 从 JSON 严格校验并加载模型路径（相对配置目录解析）、设备列表 `device_ids`、预处理规格 `PreprocessSpec`、动态 batch（`min/opt/max_batch_size`、`max_wait`、`preferred_batch_sizes`）、`queue_capacity`（默认 `64`）、`queue_policy`（`Reject`/`Block`/`DropOldest`/`DropNewest`）与 `static_batch_policy`（`Reject`/`Pad`），拒绝非法类型或越界字段。
 - 单设备目标解析见 `EngineConfig::resolvedDeviceId()`。设备预算按设备计算；会话工作区与 Arena 的统计口径见 `inferrt/engine/InferenceEngine.hpp` 中的 `EngineMetricsSnapshot`。预算不覆盖模型权重、驱动以及第三方算子的私有分配。
 
 ### 3. 请求提交、取消、保序与故障隔离

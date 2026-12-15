@@ -1,12 +1,20 @@
 (component-python)=
 # Python 扩展绑定
 
-启用 `INFERRT_BUILD_PYTHON` 后，把构建目录或安装目录的 `bin` 加入 `PYTHONPATH`，即可 `import inferrt as irt`。基础包包含 `inferrt_ops_py`。启用 OpenCV 时加入 `inferrt_vision_py`，构建模型库时加入 `inferrt_model_py`。仅 CPU 视觉可用以下命令构建，运行前按 {doc}`../getting_started/build_and_install` 部署对应依赖。
+启用 `INFERRT_BUILD_PYTHON` 后，把构建目录或安装目录的 `bin` 加入 `PYTHONPATH`，即可 `import inferrt as irt`。Windows 上从权重构建 TensorRT 引擎前，还需将含有 `nvinfer_builder_resource_sm*_10.dll` 等运行库的 SDK `bin` 加入当前进程的 `PATH`，以便构建器动态加载对应 GPU 的资源。基础包包含 `inferrt_ops_py`。启用 OpenCV 时加入 `inferrt_vision_py`。同时启用 CPU 外部图后，`inferrt_image_py` 提供 `irt.Classifier`、`irt.Detector` 和 `irt.InstanceSegmenter` 的单图与批量接口，例如 `irt.Detector.load("yolov8n.onnx", runtime="onnxruntime:cpu")`。TensorRT 构建通过 `inferrt_model_py` 提供相同接口和异步流。仅 CPU 视觉可用以下命令构建，运行前按 {doc}`../getting_started/build_and_install` 部署对应依赖。
 
 ```sh
 cmake --preset cpu-vision -DINFERRT_BUILD_PYTHON=ON
 cmake --build --preset cpu-vision-release
 ```
+
+## 从旧版迁移矩形和特征接口
+
+检测结果、实例分割、RoiEncoder 矩形和 SAM 的 Python 提示框统一使用 `(x, y, width, height)`。旧代码若保存了半开角点框，请传入 `(x1, y1, x2 - x1, y2 - y1)`。不要将旧格式四元组直接传给新接口。底层 C++ SAM 提示和 Faiss ROI 条目仍使用各自声明的角点格式。
+
+CPU 外部图可通过 `irt.Encoder.load(path, model="rgb", feature="channel_means")` 选取已有图输出。DINO 补丁图使用 `irt.RoiEncoder.load(path, model="dinov3_vits16", patch_size=16, max_batch=1)`，输出须为去掉额外 token 的 `x_norm_patchtokens`。批大小应匹配图的能力。CPU 编码器支持同步单图与批量调用。
+
+`irt.adaptive_threshold(gray, block_size=15, offset=0)` 使用局部均值减去偏移量作为阈值，返回 0 或 255。`irt.integral(gray)` 返回带顶行和左列零边界的 float64 积分图。两者接受带行距的 uint8 灰度图。`irt.hdbscan(features, min_cluster_size=5)` 使用其余默认配置，更细的控制使用 HDBSCANConfig。
 
 ## 用模板找到同图中的其他零件
 
@@ -26,6 +34,19 @@ for hit in matcher.find(image, min_score=0.65, exclude=roi):
 `ShapeMatcher` 与 `NccMatcher` 共用学习和搜索接口。输入为 uint8 灰度、BGR 或 BGRA 数组，可直接传入带行距的切片。传入 `copy=False` 会拒绝需要整理像素布局的视图。学习后可以释放原图，用 `serialize()` 和对应类的 `deserialize(data)` 保存和恢复模板。
 
 矩形按左上角和宽高给出，角度为顺时针弧度。学习掩膜与裁剪后的样本等大，搜索掩膜与搜索图等大。`hit.transform` 从模板局部坐标映射到搜索图。调用 `gauge.measure(image, pose=hit)` 可以在定位后测量模板坐标系里的圆，先检查 `valid` 再使用半径。覆盖率只表示采纳的卡尺比例，无法证明选择了正确的边缘。
+
+用仓库的 `shape2.jpg` 查找其他电阻时，排除训练区域后以 0.8 为最低分。大模板的轮廓比较尺度见 {doc}`vision`。分数受物体纹理和成像条件影响，实际阈值应在独立数据上验证。
+
+```python
+import cv2
+import inferrt as irt
+
+image = cv2.imread("assets/pics/shape2.jpg")
+roi = (949, 75, 460, 163)
+matcher = irt.ShapeMatcher.learn(image, roi=roi)
+for hit in matcher.find(image, min_score=0.8, exclude=roi):
+    print(hit.center, hit.angle, hit.score)
+```
 
 同一模板反复检查一帧时，可以手动指定两组条件，共享图像预处理。
 
@@ -106,7 +127,7 @@ print(report.summary())
 report.export("bore-report")
 ```
 
-使用唯一工件 ID，第四个参数逐项给出参考值和允许的绝对误差，第五个可选参数指定分组。缺少判定标签的工件归入 `unknown`。误放与误拒只统计明确相反的判定。预期放行或拦截而候选转复核时单列为 `unresolved`。量值错误按有参考值和有效读数的测量项统计，缺测单列。
+使用唯一工件 ID，第四个参数逐项给出参考值和允许的绝对误差，第五个可选参数指定分组。缺少判定标签的工件归入 `unknown`。误放与误拒只统计明确相反的判定。预期放行或拦截而候选转复核时单列为 `unresolved`。量值错误按有参考值和有效读数的测量项统计。每版按工件统计缺测，未返回任何测量、缺少参考项或存在无效读数均计一次。即使判定正确也会单列缺测。
 
 输出目录必须为空或尚未创建。用浏览器打开 `index.html`，按判定变化、量值错误、工件或分组筛选。CSV 提供摘要，JSON 包含逐件证据、版本摘要和每类差异的代表样本。默认保留两版 PNG 叠加图，批量统计时传 `images=False` 可以省去编码和图片存储。诊断计时包含测量和证据采集，不含绘图、读图或导出。报告只比较明确给出的两个版本。
 
@@ -170,7 +191,7 @@ full, cropped = detector.batch([image, image[:, 100:600]], copy=False)
 
 需要含模型扩展的构建。已有引擎可直接用 `irt.Detector.load("yolov8n.engine", labels=labels)`。输入为 OpenCV 的 BGR `uint8` 数组。默认仅在像素步长不兼容时复制，`copy=False` 拒绝翻转等需要复制的视图。调用返回前请保持原数组内容不变。
 
-`obj.box` 为该输入图像内的 `(x1, y1, x2, y2)`。没有标签时可读 `obj.class_id`，名称回退为 `class_<编号>`。单次传入的 `min_score` 只影响本次调用。默认分数阈值 0.25、同类 NMS 阈值 0.45、每图上限 300。批次与输出格式见 [model 组件](model.md)。
+`obj.box` 为该输入图像内的半开矩形 `(x, y, width, height)`。没有标签时可读 `obj.class_id`，名称回退为 `class_<编号>`。单次传入的 `min_score` 只影响本次调用。默认分数阈值 0.25、同类 NMS 阈值 0.45、每图上限 300。批次与输出格式见 [model 组件](model.md)。
 
 ## 连续收帧，按需取结果
 
@@ -241,7 +262,8 @@ rows = segment.batch([image, image[:, 4:-4]], copy=False)
 import cv2
 import inferrt as irt
 
-encoder = irt.Encoder.load("dinov3_vits16.wts", model="dinov3_vits16", max_batch=2)
+encoder = irt.Encoder.load("dinov3_vits16.wts", model="dinov3_vits16", max_batch=2,
+                           precision=irt.ModelPrecision.FP32)  # 默认 FP16，示例选用 FP32
 image = cv2.imread("assets/pics/bus.jpg")
 query = encoder(image[20:240, 40:360], copy=False)
 candidates = [image, cv2.imread("assets/pics/dog.jpg"), image[:540]]
@@ -250,7 +272,9 @@ for i in scores.argsort()[::-1]:
     print(i, float(scores[i]))
 ```
 
-输入为 BGR `uint8`，支持行间距。负步长等不兼容布局默认按需复制，`copy=False` 会拒绝此类输入。调用期间请勿改写像素。默认 `runtime="tensorrt:0"`、`preprocess="cpu"`、`max_batch=1`。也可选择 `preprocess="cuda"`。建引擎需要权重目录可写。默认特征选择见 [整图编码](features.md#从-opencv-图像提取特征)，当前选择可查 `encoder.feature`。
+`tests/python/test_encoder.py` 的 `test_cross_batch_embedding_accuracy` 用 DINOv3 ViT-S/16 对比同一图像及其裁剪在单张和双张批次下的归一化向量。CPU 和 CUDA 预处理分别验证。该用例要求 FP16 最大绝对差不超过 0.002，FP32 不超过 0.0003，两者的余弦相似度均至少为 0.9999。这些界限仅用于该模型与输入的回归测试。
+
+输入为 BGR `uint8`，支持行间距。负步长等不兼容布局默认按需复制，`copy=False` 会拒绝此类输入。调用期间请勿改写像素。默认 `runtime="tensorrt:0"`、`preprocess="cpu"`、`max_batch=1`。也可选择 `preprocess="cuda"`。权重目录可只读，详见[构建缓存](../concepts/runtime_and_weights.md)。默认特征选择见 [整图编码](features.md#从-opencv-图像提取特征)，当前选择可查 `encoder.feature`。
 
 单图返回一维 `float32` 向量，批量按输入顺序返回 `(N, feature_dim)`，空批次有零行。每行单独做 L2 归一化，上例的点积可用于比较非零向量的余弦相似度。长批次自动拆分，同一实例串行执行，下一次调用不会覆盖已有结果。
 
@@ -337,7 +361,7 @@ for hits, rows in zip(objects, encoder.batch(frames, return_details=True)):
         print("被拒绝的区域", i, reason)
 ```
 
-单帧使用 `encoder(image, regions)`。每个区域可以是半开矩形 `(x1, y1, x2, y2)` 或顶点序列 `[(x, y), ...]`。默认返回形状为 `(区域数, encoder.feature_dim)` 的 float32 矩阵，空区域列表保留零行。批量返回按帧排列的矩阵列表。默认遇到无效几何会报告从零开始的帧号和区域号。两种调用都可传 `return_details=True` 保留其余有效行及原始区域号。图像格式错误、模型和设备故障仍抛异常。
+单帧使用 `encoder(image, regions)`。每个区域可以是半开矩形 `(x, y, width, height)` 或顶点序列 `[(x, y), ...]`。默认返回形状为 `(区域数, encoder.feature_dim)` 的 float32 矩阵，空区域列表保留零行。批量返回按帧排列的矩阵列表。默认遇到无效几何会报告从零开始的帧号和区域号。两种调用都可传 `return_details=True` 保留其余有效行及原始区域号。图像格式错误、模型和设备故障仍抛异常。
 
 输入为 BGR uint8 数组。正行距切片可直接传入，负步长等不兼容布局默认整理后使用，`copy=False` 禁止这类复制。调用期间保持像素不变。同一 Python 编码器串行执行。默认用 TensorRT 设备 0、CPU 预处理和最多四个视图的批次。开启 `max_detail_views=2` 或 `3` 后，窄区域可使用多个视图。`encoder.stats()` 返回累计解码图数、视图数和推理批数。特征引擎使用[用户缓存](../concepts/runtime_and_weights.md)，权重所在目录可只读。
 
@@ -353,7 +377,7 @@ for rows in trace.frames:
     print(rows.indices, rows.features.shape, rows.errors)
 ```
 
-两个输出矩形都按 `(x, y, width, height)` 表示。输入框仍传两个角点。共享编码器时，直接读取每次返回的轨迹即可，无需计算累计计数器的差值。
+两个输出矩形都按 `(x, y, width, height)` 表示。输入框也按相同约定传入。共享编码器时，直接读取每次返回的轨迹即可，无需计算累计计数器的差值。
 
 ## 一张图反复点选
 
@@ -367,14 +391,29 @@ image = cv2.imread("assets/pics/bus.jpg")
 sam = irt.Segmenter.load("sam2.1_hiera_tiny.pt", model="sam2_1_hiera_tiny")
 session = sam.encode(image)
 first = session.predict(points=[(175, 490)], return_details=True)
-mask = session.predict(box=(45, 230, 760, 720),
+mask = session.predict(box=(45, 230, 715, 490),
                        negative_points=[(540, 100)],
                        mask_input=first.low_res_logits)
 cv2.imwrite("mask.png", mask)
 print(first.score, sam.encoding_count)
 ```
 
-点和框使用输入图像的像素坐标。框为 `(x1, y1, x2, y2)`，占两个提示位置。原生模型共 16 个位置。`predict` 默认返回原图大小的 `uint8` 数组，前景值为 255。`return_details=True` 另外提供质量估计 `score` 和下一轮可用的 `low_res_logits`。传入 `mask_input` 时使用这张低分辨率浮点图，保留连续值。
+点和框使用输入图像的像素坐标。框为 `(x, y, width, height)`，占两个提示位置。原生模型共 16 个位置。`predict` 默认返回原图大小的 `uint8` 数组，前景值为 255。`return_details=True` 另外提供质量估计 `score` 和下一轮可用的 `low_res_logits`。传入 `mask_input` 时使用这张低分辨率浮点图，保留连续值。
+
+SAM 原生构图版本 4 使用 TensorRT 归一化算子。已在 EdgeSAM 的旧版 FP16 引擎上观察到点提示和框提示返回全零掩膜。已有 `.engine` 不会因更新 SDK 自动改变。保留原引擎及清单，使用相同的原始权重另存新引擎。用带真值的图片验证后再切换。只剩旧引擎时无法从中恢复原始权重。
+
+```python
+from pathlib import Path
+import inferrt as irt
+
+output = Path("rebuilt-sam")
+output.mkdir(exist_ok=False)
+config = irt.ModelConfig()
+config.precision = irt.ModelPrecision.FP16
+model = irt.create_model("edge_sam", config=config)
+model.build("edge_sam.wts")
+model.save(str(output / "edge_sam.engine"))
+```
 
 单次预测直接用 `sam.predict(image, points=[(175, 490)])`。完整五输入引擎或图的 `sam.can_encode` 为假，只支持直接预测。加载时指定图所对应的模型名，SAM 2 系列使用正方形拉伸，EdgeSAM 和 SAM v1 使用长边缩放。默认 `preprocess="cpu"`，可显式指定 `"cuda"`。
 
@@ -389,7 +428,7 @@ print(first.score, sam.encoding_count)
 - **模型生命周期与执行 (`Model`)**：
   - `create_model(name, config=None)`、`is_supported_model(name)`、`get_registered_model_names()`；
   - `build(weights)`、`load(engine)`、`save(engine)`、`build_or_load(weights)`、`set_tensor_shape(name, shape)`、`tensor_shape(name)`、`tensor_dtype(name)`；
-  - `infer(inputs, outputs, non_blocking=False)`：接收 NumPy `ndarray`、序列或 `dict`；`outputs` 为 `None` 时自动分配返回；非 TensorRT 后端自动走宿主缓冲区路径；
+  - `infer(inputs, outputs, non_blocking=False)`：接收 NumPy `ndarray`、序列或 `dict`；`outputs` 为 `None` 时自动分配返回，并在 `Model` 实例内复用设备端 `staging` 缓冲区以减少热路径分配（可通过只读属性 `staging_allocations` 观测累计分配次数，或调用 `clear_staging_buffers()` 主动释放）；非 TensorRT 后端自动走宿主缓冲区路径；
   - `infer_v2(inputs, outputs, stream_ptr=None, non_blocking=False)`：仅 TensorRT 后端支持，基于 `__dlpack__` 零拷贝绑定 PyTorch GPU 张量与外部 CUDA 流（`outputs` 必须由调用方预分配）；
   - `forward_features(inputs, non_blocking=False)`：返回 `featureOnly` 导出的单个 `ndarray` 或名称字典 `dict[str, ndarray]`。
 
@@ -397,10 +436,10 @@ print(first.score, sam.encoding_count)
 
 - **聚类**：`dbscan(samples, DBSCANConfig)`、`hdbscan(samples, HDBSCANConfig)`，支持 `ClusteringAlgorithm`（`Brute`/`KDTree`/`BallTree`）与 `ClusteringMetric`（`Cosine` 仅支持 `Brute`）。
 - **曲线拟合与样条**：`fit_bezier_curve`、`evaluate_bezier_curve`、`make_interp_spline`、`splprep`、`evaluate_b_spline`。
-- **NumPy 经典算子**：`nms(boxes, scores, iou_threshold)`、`roi_align(input, rois, output_size, spatial_scale=1.0, sampling_ratio=-1, aligned=False)` 与 `RoIAlign` 类。
-- **DLPack 异构零拷贝算子 (`nms_v2` / `roi_align_v2`)**：
-  - 要求连续行主序 `float32` DLPack 张量且输入位于同一设备；
-  - CUDA 张量直接分派至 `cvcuda::nms` / `cvcuda::roiAlign` 并懒导入 `torch.empty` 在输入设备分配输出（`nms_v2` 会同步拷回 `keep_count` 裁剪返回切片）；CPU 张量走 `ops` 路径。
+- **NumPy 经典算子**：`nms(boxes, scores, iou_threshold)`、`roi_align(input, rois, output_size, spatial_scale=1.0, sampling_ratio=-1, aligned=False)` 与 `RoIAlign` 类（底层张量均使用 `xyxy` 坐标契约）。
+- **有状态 GPU 算子与 DLPack 异构零拷贝算子 (`NMS` / `nms_v2` / `roi_align_v2`)**：
+  - `NMS()`：有状态 CUDA NMS 类，跨调用复用 `cvcuda::NMS` 设备工作区与标量计数器（可通过 `workspace_stats()` 检查 `allocation_count` 稳态零分配）；
+  - `nms_v2` / `roi_align_v2`：要求连续行主序 `float32` DLPack 张量且输入位于同一设备；CUDA 张量直接分派至 `cvcuda::nms` / `cvcuda::roiAlign` 并懒导入 `torch.empty` 在输入设备分配输出（`nms_v2` 会同步拷回 `keep_count` 裁剪返回切片）；CPU 张量走 `ops` 路径。
 
 ## 最小使用示例
 

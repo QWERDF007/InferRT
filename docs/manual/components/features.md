@@ -32,9 +32,9 @@ auto embedding = encoder.extract(image);
 | `RoiFeatureEncoder` (`RoiFeatureEncoder.hpp` / `RoiFeature.hpp`) | `CropMaskedMean` ROI 语义编码 | 统一按 `CropMaskedMean` 提取（已移除 `LegacyRoiAlign` 与逐图 PCA）；同图只解码一次并跨图合批；非空 `polygon` 优先于矩形 `roi`；`extractTo` 流式回调携带原始下标。 |
 | `ImageCluster` (`ImageCluster.hpp`) | 整图无监督聚类 | 抽取整图特征（支持可选局部 PCA）后直接运行 `ops::hdbscan`，输出 `cluster_id`（`-1` 噪声）与置信度。 |
 | `RoiCluster` (`RoiCluster.hpp`) | ROI 语义聚类 | 基于 `RoiFeatureEncoder`（默认 `dinov3_vits16` / `x_norm_patchtokens`）与无距离矩阵 `ops::hdbscan`（`Brute` + `Euclidean`）返回分组与概率。 |
-| `RoiPatchLibrary` (`RoiPatchLibrary.hpp`) | 驻显存 FP16 / FP8 ROI 库 | 支持 `.engine` 或权重直载（`.wts`/`.safetensors`/`.pt`/`.pth` 方形引擎使用用户缓存）；`append` / `encode` / `search(top_k=1..50)` / `cluster` / `saveIndex` / `loadIndex`。 |
+| `RoiPatchLibrary` (`RoiPatchLibrary.hpp`) | 驻显存 FP16 / FP8 ROI 库 | 支持 `.engine` 或权重直载（`.wts`/`.safetensors`/`.pt`/`.pth` 方形引擎使用用户缓存）；支持 `RoiFeatureItem` 及半开 `cv::Rect2f` 重载（`append` / `encode` / `encodeRects`）；提供 `search(top_k=1..50)` / `cluster` / `saveIndex` / `loadIndex`。 |
 | `SAMImagePredictor`、`SAMImageSession` (`SAMImagePredictor.hpp`) | SAM、EdgeSAM、SAM 2 提示分割 | 原生 TensorRT 权重可以分离编码与解码。完整五输入图逐次执行。支持点、框、低分辨率掩膜和连通域清理。 |
-| `DinoRegionSearch` (`DinoRegionSearch.hpp`) | DINO 区域检索引擎 | `encode` 接受 OpenCV 帧，`loadIndex` 切换图库，`search` 可复用独立查询。另提供静态建库与一次性查询，紧凑索引独立于 Faiss。 |
+| `DinoRegionSearch` / `RegionGallery` (`DinoRegionSearch.hpp` / `RegionGallery.hpp`) | DINO 区域检索引擎与 C++ 快照图库 | `DinoRegionSearch` 支持 `encode`、`loadIndex`、`search` 与静态建库查询（字节预算 LRU 缓存、O(1) ID 查找与单调视图游标扫描，紧凑索引独立于 Faiss）；`RegionGallery` 以 move-only 高层封装提供 `build`/`open`/`encode(image, cv::Rect2f)`/`find`/`size()`。 |
 
 专题深入说明：
 - DINO 区域检索双通道粗排、精定位与重建契约请参阅 {doc}`../guides/dino_region_search`。
@@ -81,6 +81,12 @@ auto matches = matcher.find(image, image(roi), {.top_k = 1, .exclude = roi});
 |---|---|---|
 | 全局向量及其他展平特征 | 在原分辨率用灰度归一相关搜索等尺寸平移，模板需要灰度对比度 | 原图裁剪与样本的特征余弦相似度 |
 | DINO `x_norm_patchtokens` | 在补丁网格上多尺度定位，另用形状匹配补充旋转候选 | 裁正或紧裁后复核，整体特征占 60%，4×4 分区占 40%，余弦先映射到 [0, 1] |
+
+单图 `RegionMatcher` 的旋转候选在最长边不超过 96 像素的模板上生成，搜索会精化到该工作分辨率，保留细小轮廓。可用 `rank` 单独检查 Shape 候选与复核排名。双向旋转定位用例见 `tests/python/test_encoder.py`。
+
+`tools/benchmark_match.py` 的 `effective_hit_at_1` 统计排除样本后，首个结果与任一同类标注的 IoU 达到 0.5 的正查询比例。无返回的正查询仍计入分母。`effective_hit_at_k` 放宽到前 K 个结果。`macro_recall` 仅在总计行给出，按有正样本的类别等权平均有效召回率。
+
+标注未穷尽时，`effective_unjudged_ranks` 列出排除样本后前 K 名中与任何同类标注均未达到 IoU 门槛的名次（从 1 开始）。重复命中同一标注只贡献一次召回，仍属于有标注可核对的结果。`effective_unjudged_top1_count` 是首位落在未知区域的正查询数，不含无返回的查询。空目标查询计入 `unjudged_queries`。仅当评估输入显式声明布尔值 `exhaustive_labels: true` 时，空目标查询才计为负例，并按可判定结果计算误报率。
 
 两种模式均要求 BGR 八位输入。补丁模式要求模型声明网格且使用直接拉伸。低分辨率网格可能遗漏小目标，结果分数不能解释为概率。候选搜索有数量上限，未命中不证明图中没有目标。
 
@@ -163,3 +169,9 @@ auto selectObject(const cv::Mat &image)
 - 原生 TensorRT 权重在加载时分别构建编码器和解码器，当前不写分阶段缓存。完整引擎和 ONNX 图需满足五输入契约，通过 `canEncode()` 判断是否可独立编码。完整图不提供图像会话。
 - 会话保存图像嵌入和本次变换，SAM 2 还保存两个高分辨率特征。无需保留原图。共享同一加载实例的计算串行执行，返回值独立。`encodingCount()` 统计当前实例成功完成的独立编码次数，完整图返回零。
 - 重载先验证候选再切换。旧会话会保活旧模型，重载时预留两套资源。点标签 1 表示前景、0 表示背景。C++ 默认 `binary_masks` 是 0/1 的字节数组，反馈时使用单个候选的 `low_res_masks`。
+
+## Python 区域图库
+
+`RegionGallery.build(weights, profile, images, index)` 接受 JSON 配置正文、整数 ID 到图像路径的字典和索引目录。用相同参数 open，调用 `query = gallery.encode(image, roi=(x, y, width, height))` 后可重复 find。设置 `exclude="roi"` 或 `"image"` 时传 source_id。检查响应 status 后再使用 results，Python bbox 为 xywh，to_json 沿用区域检索协议的角点。完整用例见 `tests/python/test_dino_gallery.py`。
+
+已知候选框可使用 `PatchGallery(weights, method)`，method 可选 stretch、letterbox、crop。分别用 add(image, boxes, ids) 建库、encode(image, boxes) 生成查询、search(query, top_k) 按查询行返回命中。整图精确检索 `ImageGallery` 与裁剪后 `RoiGallery`（均提供 `len(gallery)` 及 C++ `size()`、`save`/`open`）见 [search](search.md)，检测-裁剪-编码-检索组合任务在 C++ 归属 [task](task.md)（`InferRT::task`）。

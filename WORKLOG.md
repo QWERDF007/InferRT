@@ -54,6 +54,153 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-15 — 按重构方案完成 M0-M4 与非破坏性 M5 重构、优化及文档对齐
+
+1. **目标**　对照 [docs/重构方案.md](docs/重构方案.md) 与 [docs/architecture-review.md](docs/architecture-review.md) 完成 M0–M4 缺陷修复、架构分层解耦（新增 `InferRT::task` 与纯 CPU 引擎支持）、C++/Python 统一图库与半开矩形契约对齐、实证性能优化、8 组统一基准入口 `inferrt-benchmark`、非破坏性 M5 清理及文档/AOCI 对齐。
+2. **当前状态**
+   - **已完成**：
+     - P0/P1 安全与正确性修复（CUDA 异常/分配、Engine 调度/取消、Model/Features/Search/Vision 校验与原子 JSON 写入）。
+     - 架构分层解耦：Engine/Task 脱离 CUDA/TensorRT 强绑定（`INFERRT_ENGINE_HAS_CUDA=0|1`，支持 ONNX Runtime / OpenVINO 纯 CPU 构建）；顶层 `src/task/`（`InferRT::task`，包含 `FeatureStream`、`Task`、`TaskStream`）并保留 `irt::engine::` 兼容别名。
+     - 统一图库与 API 契约：共享 `FlatGalleryCore.hpp`、C++/Python `ImageGallery`、`RoiGallery::size()`、C++ `RegionGallery`、`RoiPatchLibrary` `cv::Rect2f` 重载、量具逐卡尺失败分项计数；公共 `cvcuda` 头隔离 `<opencv2/opencv.hpp>`；清理死 CMake 脚本（`GenerateVersionDef.cmake`、`setup_dso`、`LTO`、`ModelShapeAdapter.hpp`）及 `tests/core` 未使用 `vtest` 链接；还原 `3rdparty/vtest` 干净指针。
+     - 实证优化与 8 组基准：CPU `ops::RoIAlign`、DINO LRU 字节预算统一缓存/O(1) ID 查找/单调游标、Python 共享 `PyDLPack.hpp`/有状态 GPU `NMS()`/`PyModel` 暂存复用，以及 `tools/benchmark_suites.py` 补齐 8 组 `inferrt-benchmark`。
+     - 文档与构建同步：新增 [docs/manual/components/task.md](docs/manual/components/task.md)、修复 [tools/build_docs.py](tools/build_docs.py) 组件闭包解析、更新各组件手册与 [docs/manual/reference/public_contracts.md](docs/manual/reference/public_contracts.md)（含 0.4.0 迁移与回滚契约）。
+   - **已延后的破坏性 M5 事项**（本次保持 `CMakeLists.txt` 版本为 `0.4.0`）：待下游消费者完成迁移后，再执行 `1.0.0` 版本号升级及旧底层类（`ShapeModel` / `NccModel` / `MetrologyModel` / `RoiSearch` / `ImageSearch` / 旧 `cvcuda::IOperator`）清理。
+3. **验证证据**（Windows Release、MSVC 19.29、CUDA 12.8、TRT 10.16.1.11、ORT 1.19.0、py312、RTX 4060）
+   - **四预设 CTest**：`build/core-only` **4/4 passed**；`build/cpu-vision` **5/5 passed**；`build/cpu-ort` **9/9 passed**（含 `inferrt_test_engine` / `inferrt_test_task` / `inferrt_test_graph` / `inferrt_test_cpu_features` / `inferrt_package_relocation`）；`build/full` **13/13 passed**（10 套 C++ GTest 共 **6542 passed / 680 skipped / 0 failed**；`inferrt_python_api` **319 passed / 53 skipped / 0 failed**，skip 均为未启用的 ORT/OV 后端或未传 `--inferrt-compare-runtime` 门控；`inferrt_test_generation_recovery` 与 `inferrt_package_relocation` 通过）。
+   - **临时独立安装、打包、文档与门禁**（先测 `build/sdk-verify` 命中 F 盘 `WinError 112` 空间不足，改测 `D:/tmp-inferrt-sdk-verify` 后清理）：`cmake --install` + `tools/package_runtime_dlls.py --strict`（42 文件，未配置 `INFERRT_CUDNN_ROOT` 仅提示 skip cudnn 告警）+ `build_docs.py --output`/`--check-only` + `tests/docs/test_docs_sphinx.py` **1/1 passed** + `quality_gates.py` **finding_count=0** + `test_dll_dependency_closure.py` **12/12 passed**；`pytest tests/tools/ -v` **117 passed / 1 skipped（WinError 1314）/ 6 subtests passed / 0 failed**。
+   - **实证优化前后对比**（同环境同输入对齐复测）：CPU `RoIAlign`（`2x256x64x64`, 128 ROIs）**105.412 ms -> 11.006 ms (9.58x)**（aligned=True）与 **105.559 ms -> 10.769 ms (9.80x)**（aligned=False），`max_diff = 0.00e+00`；Python CUDA `NMS()` 较无状态 `nms_v2` **10.080 ms -> 8.502 ms (1.19x)**、`alloc_delta = 0`；`PyModel.infer`（`yolov8n.engine`）**3.976 ms -> 3.212 ms (1.24x)**、`max_diff = 0.00e+00`、`alloc_delta = 0`；C++ `BM_NMS` `steady_allocations = 0`。
+   - **8 组 `inferrt-benchmark`**（外部 scratch `bench/`）：`match`、`retrieval`、`index`、`features`、`metrology`、`image`、`runtime`、`ops` 全部 8 组退出 0 且 `failures={}`。
+4. **下一步**　在下游消费方完成迁移后，规划执行破坏性 M5 废弃类移除与 `1.0.0` 发布；在 Linux 与多 GPU CI 环境完成对应平台验证。
+
+### 2026-12-14 — 按重构方案修复推理缓存、接通图库与检测检索任务
+
+1. **目标**　对照 docs/重构方案.md 检查 7756c4b..7165792 的 12 次提交和已有工作树，先修复可复现的可靠性问题，交付可独立使用和验证的图库、组合任务与基准入口。
+2. **当前状态**　已修复动态批量标量槽复用和自动构建覆盖同名文件的问题。普通 TensorRT 模型采用独立分代缓存，校验引擎载荷，保留旧权重旁的引擎，显式导出不变。图像任务暴露精度约束，DINO 区分超时、取消、部分结果和失败。加入 RoiGallery、RegionGallery、PatchGallery 及检测→裁剪→编码→检索 Task，支持同步、批量、受限异步。流取消目前只到检测阶段。升级 C++ 需配套重编，旧索引保留原路径，新图库另建目录。CI 增加原生 XML 校验和安装包生成测试引擎。安装的 inferrt-benchmark 支持 match 和 retrieval。
+3. **验证证据**（Windows Release、py312、RTX 4060）
+   - 先复现标量容量、同名文件覆盖、精度校验和查询状态等失败。缓存与目录测试 61 通过，合法引擎换载荷回归通过。独立安装到 build/plan-install，严格部署运行库，9 项安装包定向测试通过。另测 CPU/GPU Flat 排名和分数一致、Patch 多查询保存重开均通过。
+   - ctest --test-dir build/full -C Release -E '^inferrt_python_api$' 首次 10/11，旧 Patch 引擎与 TensorRT 序列化版本不匹配。用安装入口在独立 INFERRT_CACHE_DIR 运行 retrieval --methods patch-stretch，取本机生成的 model.engine 设为 INFERRT_ROI_PATCH_ENGINE，两个用例通过。完整 features 重跑 117/117。build/plan-native 中用 build/plan-features-repeat 替换 features 统计，九套原生 XML 共 6534 通过、0 失败、652 跳过（648 个浮点 EXACT 不适用、1 个缺第二块 GPU、3 个未开启图后端）。保留首次失败日志 build/plan-ctest.log。
+   - build/verify-ort 分组 CTest 10/10 和安装迁移 1/1。build/cpu-openvino 的旧视觉绑定在电阻定位测试返回空结果，重建 inferrt_vision_py 后非打包 CTest 8/8，另有安装迁移 1/1。pytest tests/tools tests/standalone/test_evaluator.py 113 通过、6 子测试通过、1 项符号链接权限不足跳过。build_docs --check-sync、quality_gates、git diff --check HEAD 通过。
+   - 安装入口以 assets/数据/标注数据 跑 50 个查询，K=20。build/plan-match/match.md 中 OpenCV 定位排除源区域后命中 652/716。build/plan-retrieval/retrieval.md 中已知框检索 roi、stretch、letterbox、crop 去自身补位后分别命中 716、716、716、712 对。两组任务口径不同，计时有并发负载，未证明加速。
+4. **下一步**　继续按 docs/architecture-review.md 核对 95 项证据，补其余六组基准、执行诊断与重放、完整 Python 与多后端多卡矩阵、Linux、真实下游和回滚验证。本轮未发布 1.0。当前没有 AOCI 工具、CLI 或 .mcp.json，未更新托管索引，恢复服务后需重新绑定源码核验。
+
+### 2026-12-14 — 核查首位未标注候选，修正非穷尽标注的负例统计
+
+1. **目标**：定位小电容补位后首位变化和横向大电容排名，按方案区分未知与负例。
+2. **当前状态**：shape4.jpg 中小电容查询 5 和大电容查询 15 的首位均落在外观相似的未标注元件处，首个标注命中分别排第 2 和 7。未改原标注或排序。evaluate_region_search.py 复用一对一匹配的邻接关系，列出无同类标注支持的排名，重复覆盖已有标注不归入未知。标注不完整时空目标查询不再算负例，benchmark_match.py 汇总首位未知数量。契约见 docs/manual/components/features.md。
+3. **验证证据**（py312、build/full Release）：
+   - build/small-probe/rank.py 与 rank.jsonl 对照统一裁剪实验，23 次源区排除查询完成。大电容前十 5→6/6，小电容首位仍 19/20，前二十 300→299/380，前 128 仍 370/380，未达到改进目标。已精确恢复 DinoFineMatch.cpp 并重建 CLI。rverify.jsonl 中查询 5 的 74 个框、顺序和最终分数与 opt-roi.jsonl 一致，15 个 template_similarity 最大差 5.96e-8。
+   - 新回归用例修复前空标注误计负例 1，修复后 tests/tools 102 通过，6 子测试通过，1 跳过（WinError 1314）。tests/standalone/test_evaluator.py 9/9，quality_gates、build_docs --check-sync、git diff --check HEAD 通过。
+   - build/small-probe/review.py 复算 cap-all 和 small-review 两份配置的已保存响应，原有整体指标一致。build/rank-review/index.html 对照两个首位，unjudged.csv 按排名列出三组结果，含重叠样本。已检查 SVG 视野和内嵌图片尺寸、review.zip CRC，未在浏览器目视检查。
+4. **下一步**：优先核对独立完整标注，勿以未标注位置调低排序。继续按 docs/重构方案.md 检查未覆盖的验收项。此次未重跑完整发布矩阵，AOCI 工具与 .mcp.json 仍不可用，未维护索引。
+
+### 2026-12-14 — 分离小电容候选缺失与排名截断，增加可选轮廓补位
+
+1. **目标**：解释小电容前 20 名的 78 个缺失配对，在原有复核预算内验证轮廓补位。
+2. **当前状态**：DinoFineMatch 对短边不足两个 patch 的矩形可从各角度补入未被稀疏峰覆盖的姿态。增加 fine_match.supplement_thin_templates，默认关闭，共用原索引，C++ 消费端须重编。benchmark_match.py 新增 --dino-depth，evaluate_region_search.py 单列 effective_beyond_k，口径见 docs/manual/guides/dino_region_search.md。未修改资产。
+3. **验证证据**（py312、build/full Release）：
+   - 旧 CLI 小电容单例 17/19，配置回写及尾部计数新增测试先失败。重建样例、features/search 测试及 Python 模块后，DinoRegion*.* 50/50。cmake -P tests/packaging/verify_relocation.cmake 独立目录 build/sm-reloc 通过。重定位 CLI 借用 rt-v4-install/bin 运行依赖，严格 pytest test_dino_gallery.py 3/3。严格 pytest test_native_vision.py、test_encoder.py 63/63。pytest tests/tools 101 通过、6 子测试通过、1 跳过（WinError 1314 符号链接权限）。standalone/test_evaluator.py 9/9，quality_gates、文档同步、git diff --check HEAD 通过。
+   - build/small-probe 复用 ViT-S/16 四图索引，20 个小电容查询 × 两配置 × roi/none 均完成，深度 128。默认两路前 20 框同 cap-all，排除模式全深度同变更前 deep.jsonl。精定位配对 360→376，复核 357→370，前 20 为 302→300/380（新增 10、丢失 12），截断外另有 55→70，首位 20→19/20，前 64 为 357→370（无丢失）。源框中心排除及复核上限通过。并行负载不比较耗时。build/small-review/make.py 生成 index.html、pairs.csv、ranks.csv 与 results.zip，Node 模拟 DOM 核验八档、各 380 配对，未目视验证。复核形状匹配 13 张图与 build/industrial/results.json 的 SHA-256 一致，两份 zip 均通过 CRC。
+4. **下一步**：从 shape4.jpg 样本框 [63.59,1246.56,95.03,1305.06] 检查补位后首位的未标注相邻框，结合横向大电容验证排序。未穷尽标注，不推断误报。Linux、双 GPU、下游整应用与完整发布矩阵未验证。AOCI 工具及项目 .mcp.json 不可用，未维护索引。
+
+### 2026-12-14 — 恢复同图多个旋转大电容并验证跨图排除
+
+1. **目标**：定位图库大电容 2/6 的漏检阶段，修复四个跨方向配对，检查旧配对和安装消费。
+2. **当前状态**：build/gal-all 中四个漏检的最佳精定位 IoU 仅 0.336–0.398。旧的轮廓路径因按 96 像素模板缩放后场景超过 1024 而跳过 shape4.jpg，且每图最多补一个框。RigidTemplate 接收缩放上限，DinoQuery 在编码时按查询图长边和编码器边长选择同一比例，DinoFineMatch 收集多姿态、每个姿态只认一个粗选窗口，仍共用原复核预算。跨图超过工作尺寸限制时仍用稀疏定位，见 docs/manual/guides/dino_region_search.md。未修改原图或模型。
+3. **验证证据**（D:/Software/anaconda3/envs/py312/python.exe、build/full Release）：
+   - tests/python/test_dino_gallery.py -k capacitors 修复前 assert 2 == 6，修复后通过（build/cap-red.log、cap-first.log）。cmake -P tests/packaging/verify_relocation.cmake 采用原 CTest 配置、独立 build/cap-reloc 目录，退出 0。重定位后安装 CLI 借用 rt-v4-install/bin 第三方依赖，两类旋转测试 2/2，加载目录内 features DLL 与 full 构建哈希相同。严格联测 test_native_vision.py、test_encoder.py 63/63。
+   - 接入 gal-session-model 隔离的 DINO、ResNet18 权重与新建的双输出引擎，ctest --test-dir build/full -C Release -R '^inferrt_test_(features|search)$' 2/2，内层 116+59 通过、无跳过（build/cap-features-detail.log）。pytest tests/tools 100 通过、6 子测试通过、1 跳过（WinError 1314）。质量门禁、文档同步与 git diff --check HEAD 通过。
+   - build/cap-pcb/run.py 按前轮摘要复核 9 张 PCB 图，取中央 75% 模板，对比 gal-install 与 cap-reloc 的图库 CLI。两版均未在任一候选阶段返回被排除的源图。每次前两名均为同目录另外两图，见 comparison.csv。无人工标注，不推算缺陷准确率或跨图召回率。
+   - tools/benchmark_match.py --dataset assets/数据/标注数据 --methods dino-region --weights F:/models/dinov3/dinov3_vits16.wts --dino-cli build/full/bin/inferrt_sample_dino_region_search.exe --profile samples/features/dino_region_search/profiles/dinov3_vits16.json --output build/cap-all。对比 gal-all，同输入、权重和配置，50 查询双模式 100 次完成。Top-20 有效匹配 605→609/716，旧配对零丢失，类别宏平均 81.55%→92.66%，首位仍为 49/50。大电容新增排名 7、9、10、12，Top-5 仍为 2/6。三阶段源框中心排除与 128 复核上限均核验。build/cap-review 下 index.html、pairs.csv、ranks.csv 与 results.zip 已生成，Node 模拟 DOM 验证五档各 50 查询、716 目标、28 筛选，未目视核验。并行负载下不对比耗时。
+4. **下一步**：继续检查短边 24–31 像素的小电容检索、横向大电容首位排名。Linux、双 GPU、下游整应用和完整发布矩阵未验证。AOCI 服务不可用，未维护索引。
+
+### 2026-12-14 — 补齐图库旋转定位与样本区域排除
+
+1. **目标**：修复独立 dino-region 图库双向长螺丝 0/2，核对其他类别与真实权重测试。
+2. **当前状态**：抽取 src/features/priv/RigidTemplate.*，单图和图库共享轮廓模板与坐标变换。图库仅在已有粗选支持下补充有角度的矩形候选，裁正后与稀疏候选共用原 DINO 复核预算和最终排序。源图精定位排除中心落入样本或 IoU ≥ 0.5 的框。限制和复用契约见 docs/manual/guides/dino_region_search.md。未改原始资产、索引格式或发布 SDK。编码器 C++ 用例区分同批量顺序与 FP16 跨批量精度。
+3. **验证证据**（D:/Software/anaconda3/envs/py312/python.exe，Release）：
+   - tests/python/test_dino_gallery.py 通过原生 CLI 先复现样本碎片进入 localized_candidates（build/gal-red.log）。重建后与 test_native_vision.py、test_encoder.py 在 full 下严格联测 64/64，独立真实权重 DinoRegion* 49/49。cmake --install 到 build/gal-install，借用 rt-v4-install/bin 的第三方运行库，安装态图库用例通过，CMake component_consumer 的 PLAIN_FEATURES 编译运行退出 0。
+   - tools/benchmark_match.py --dataset assets/数据/标注数据 --methods dino-region --weights F:/models/dinov3/dinov3_vits16.wts --dino-cli build/full/bin/inferrt_sample_dino_region_search.exe --profile samples/features/dino_region_search/profiles/dinov3_vits16.json --output build/gal-all。与 build/rt-dino-ranking 同配置、权重摘要和查询，50 个查询双模式 100 次完整。有效配对 602→605/716，首位 47→49/50，长螺丝双向首位 IoU 0.823、0.936，电阻 279→280，其余配对无损。复核不超过 128，排除模式三阶段未发现样本中心泄漏。并行运行其他测试，不作速度结论。build/gallery-review/index.html、pairs.csv、gallery-review.zip 已生成，Node 模拟 DOM 检查 50 个查询、716 个目标、28 种筛选，未做浏览器目视验收。
+   - ctest --test-dir build/full -C Release -R '^inferrt_test_' 10/10，内层 GTest 6506 通过、678 跳过，详见 build/gal-native-detail.log。隔离 DINO、ResNet18 权重补测 search 59/59，features 113 通过、2 跳过、1 失败（gal-extra.log）。旧双输出引擎序列化版本不兼容。用安装 SDK 在 build/gal-session-model/cache 另建引擎。FP16 尾部单张与批量 2 最大偏差 0.001023，原断言 0.0003。测试改为同批量仍限 0.0003，跨批量与 Python 一致，最大差 ≤ 0.002 且余弦 ≥ 0.9999。重建后上述 3 项单独复测全部通过（gal-final-extra.log），未整组重跑。rt-combined 的 3 项后端用例通过。仍有浮点 EXACT 插值组合 648 项不适用、双 GPU 1 项缺设备。MSVC 生产头算法 207 项、独立评估器 9 项、质量门禁、文档同步与 git diff --check HEAD 通过。
+4. **下一步**：大电容仍为 2/6，优先按 pairs.csv 复查漏检阶段。未验证跨图召回、Linux、完整下游及发布矩阵。本轮无 AOCI 服务，未维护索引。
+
+### 2026-12-14 — 修复单图 RegionMatcher 的旋转候选回退并补充首位命中率
+
+1. **目标**：修复上轮联测失败，确保 Shape 大模板策略不干扰已经缩放过的单图旋转候选。
+2. **当前状态**：给定 (85,541,283,190) 时，正确候选分数 0.94885 排第二，首位 0.95093 与目标无交集。RegionMatcher.cpp 中 rigidCandidates 限制模板最长边至 96 后改用 ShapeModel::find 的 min_level=1 精化，保留粗层搜索、排除与 DINO 复核算法。未改图库 DinoFineMatch。评估器新增 effective_hit_at_1，CSV/Markdown 同步输出该列及已有的宏平均召回率。手册见 docs/manual/components/features.md。
+3. **验证证据**（D:/Software/anaconda3/envs/py312/python.exe）：
+   - pytest tests/python/test_encoder.py -k second_screw 的 combined 和 shape 两条路径由 2 失败变为 2 通过，双向要求 IoU > 0.65。Release full 重建后 CTest features、vision 2/2，严格联测 test_encoder.py 与 test_native_vision.py 63/63，见 build/reg-{red,green,ctest,tests}.log。
+   - tools/benchmark_match.py --methods region-matcher --dataset assets/数据/标注数据 --weights F:/models/dinov3/dinov3_vits16.wts，修复前后完整响应以新指标重汇总在 build/reg-before-ranking 与 build/reg-after-ranking。均为 50 查询、48 首位命中、653/716 有效配对、宏平均 97.24%，六类配对数逐类相同。基准首个螺丝按标注向外取整为 (84,540,284,192)，修复前即命中，不替代独立回归用例。不比较并发测试期间的耗时。
+   - cmake --install build/full --config Release --prefix build/reg-install。仅设 PATH 导入 ops 失败，用 os.add_dll_directory 加载 build/reg-dependencies 中来自 rt-v4-install 的第三方 DLL 硬链接，安装态 second_screw 或 region_ranking 4/4。GetModuleFileNameW 与 SHA256 确认使用新安装的 features DLL，见 build/reg-loaded.log。自动审批拦截清理临时链接命令，目录保留，勿原地改写链接文件。
+   - 新增指标断言先报两个 KeyError，修复后 tests/tools 100 通过、6 子测试通过、1 跳过（WinError 1314 符号链接权限），standalone/test_evaluator.py 9/9。quality_gates 零发现，build_docs --check-sync 和 git diff --check HEAD 通过。
+4. **下一步**：独立图库 dino-region 的长螺丝仍为 0/2，见 build/rt-dino-ranking/match.md。继续区分单图与图库，按方案补齐后端、下游整应用及性能矩阵。Linux 未运行，AOCI 服务不可用，索引未维护。
+
+### 2026-12-14 — 修复 Shape 大模板漏检，复核工业图与 PCB
+
+1. **目标**：复现方案中 shape2.jpg 阈值 0.8 的空结果，检查新增形状匹配数据及 DINO 双向长螺丝定位。
+2. **当前状态**：高层 ShapeMatcher 在已训练金字塔内选取短边至少保留 32 像素的比较层，跳过未使用的梯度场。直接与预处理搜索共用入口，精化后补偿锚点取整，低层 ShapeModel::find 仍使用显式 min_level。更新视觉、Python 手册与回归测试。原图未改动。DINO 尺寸偏置实验已撤回，中途对照显示电阻从 279 降至 206/306，见 build/loc-prior-partial.json。
+3. **验证证据**（D:/Software/anaconda3/envs/py312/python.exe）：
+   - 新增 0.8 断言改动前返回空列表。当前排除自身后 13 个中心落入 13 个不同电阻标注。tools/benchmark_match.py --dataset assets/数据/标注数据 --methods shape,ncc,opencv，见 build/rt-localization 与 build/loc-last-match 的 match.md。0.5 阈值下 Shape 有效配对从 333 到 640/716，电阻从 1 到 306/306，中心误差 P95 从 3.51 到 28.44 px，命中集合有变化。CPU 构建复测 640/716。
+   - build/industrial/run.py 与 report.py 对比 rt-combined 和 full，13 张图无人工标注。4 张大图共 12 查询，Shape 在 0.5 下与连通域参考框配对从 271 到 592/594，另有 209 个未配对。0.65 下 Shape 560 配对、12 未配对，NCC 581 配对、1 未配对。9 张 PCB 组内双向 18 查询，0.8 下 Shape 17 次返回候选。仅供复核。build/industrial/index.html 的 300 种查询状态经 Node 模拟 DOM 检查，复核包.zip 通过完整性检查。
+   - Release 构建 full 的 features、vision CTest 2/2，verify-ort 的 vision 1/1。pytest tests/python/test_native_vision.py --inferrt-strict-skips 在 verify-ort 和隔离安装 build/loc-sdk（cmake --install 后严格部署 DLL）各 28/28。full 联测 test_native_vision.py、test_encoder.py 为 61 通过、1 失败，见 build/loc-last-python.log。长螺丝正向 Top1 无交集，反向命中，FP16/FP32 同框，见 loc-screw-both.log。MSVC standalone 207 检查及 test_evaluator.py 9 项通过。quality_gates 零发现，build_docs --check-sync、git diff --check HEAD 通过。
+4. **下一步**：追查 DINO 正向局部候选丢失，保持双向 IoU > 0.65 验收。工业图需人工核验额外候选与定位误差，尚未跑完整发布矩阵、Linux 和下游整应用。无 AOCI 服务及项目配置，未维护索引。
+
+### 2026-12-14 — 修复 EdgeSAM 半精度掩膜、OpenCV 路径与定位评估
+
+1. **目标**：继续 M0/M2/M3/M4 的数值、依赖部署和真实标注验收，追查上一条账本记录的 EdgeSAM 空掩膜，补跑 DINO Region。
+2. **当前状态**：相同 bus.jpg 的点和框提示下，旧引擎和用旧构图分别从 .wts、.pth 新建的 FP16 引擎均为零前景，FP32 两种来源分别得到 1831、31975 个前景像素（build/sam-probes.log）。将逐通道手写方差归一化改为 TensorRT 原生归一化，SAM 构图缓存版本 4。旧引擎保留，显式加载不会自动升级，另存步骤见 Python 手册。OpenCV 分开识别安装根与导入库旁的运行库目录，重配时刷新自动路径，保留用户指定值。定位评估按有效排名的一对一匹配统计 IoU 和中心误差，分开两轮延迟，读取彩色原图时复核摘要，DINO 固定配置副本。
+3. **验证证据**（D:/Software/anaconda3/envs/py312/python.exe）：
+   - `pytest tests/python/test_segmenter.py --inferrt-build-dir=build/rt-combined --inferrt-strict-skips` 6/6，见 build/rt-sam-v4.log。两组框和点的 FP16 对 FP32 掩膜 IoU 为 0.99548、0.99903 和 0.95956（rt-sam-iou.log）。`pytest tests/python/test_sam_parity.py -k edge_sam` 隔离模型根 build/rt-parity-models，TensorRT GPU 对官方 PyTorch 单图及动态批量 2/2，1 警告。DINO 查询退出释放 DLL 后重新链接 full，`ctest --test-dir build/full -C Release -R '^inferrt_test_(features|model)$'` 2/2。
+   - `tools/benchmark_match.py --methods dino-region` 使用 samples/features/dino_region_search/profiles/dinov3_vits16.json、full 下的原生 CLI 与 F:/models/dinov3/dinov3_vits16.wts。50 查询有效命中 602/716，缺测 0。复用原始响应重新汇总五种方法，见 build/rt-localization/match.md 和 match.json。新增输入快照检查后，另复跑 Shape、NCC、OpenCV 全集及 DINO shape1 子集（2 查询无命中）。期间有其他 GPU 任务，不作性能对比。复查 rt-dino/match.json 中两次长螺丝查询，对另一处真值的最佳 IoU 在 region_candidates 为 0.508/0.517，coarse_candidates 为 0.432/0.517，localized_candidates 降至 0.252/0.007。先查 src/features/priv/dino/DinoFineMatch.cpp 的定位候选生成。另查 rt-localization/match.md，电阻 Shape 仅 1/306、NCC 306/306（模板阈值 0.5）。
+   - `cmake --install build/full --config Release --prefix build/rt-v4-install` 后单独加载 ops 缺运行库。执行 `tools/package_runtime_dlls.py --build-dir build/full --install-bin-dir build/rt-v4-install/bin --config Release --strict` 处理 48 文件（rt-v4-deploy.log）。指定 build/rt-sam-v4-1402/test_edge_sam_fp16_preserves_f0/edge_sam_fp16.engine，安装态 test_segmenter 整图、中文路径重载及掩膜反馈 3/3（rt-v4-probe-after.log）。未覆盖旧安装。
+   - `cmake -S . -B build/full` 复配确认 OpenCV_HOME 为 OpenCV 4.8 的 build，BIN_DIR 为 build/x64/vc16/bin，SDK 前缀保持 build/sdk-cu128。工具测试 100 通过、1 跳过（WinError 1314 无符号链接特权）、6 子测试通过。quality_gates 零发现、build_docs --check-sync 和 git diff --check 通过。
+4. **下一步**：继续按审计编号核销尚未验证项目，优先处理 Shape 方案阈值 0.8 无结果和 DINO 长螺丝定位，补全严格后端矩阵、下游整应用和八组同环境性能对照。无 AOCI 服务，索引未维护。Linux 未运行，尚未满足 1.0 门槛。
+
+### 2026-12-14 — 对照重构方案补齐执行、坐标、图像身份及跨后端回归
+
+1. **目标**：核对 `7756c4b..7165792` 的 12 次提交和已有工作树，落实 M0–M5 验收，保留旧 SDK、模型和外部原项目。
+2. **当前状态**：提交已经引入分代发布、流、视觉和 Python 任务，但验收不完整。P0-17 分离 RawBytes 和类型化 Opaque，统一 NHWC 单样本与带批几何校验，修复动态空间维度下漏检固定批量。P0-4 补上整图和 ROI 建库时检查与解码同一份字节。P0-28 部署优先实际链接的 CUDA，默认安装目录移入构建树。CPU 图后端补齐同步 Encoder 和 RoiEncoder，增加灰度算子与聚类参数。检测 C++ 改用 cv::Rect2f，Python 检测、实例、RoiEncoder 和 SAM 提示统一左上角加宽高，C++ SAM 及 Faiss ROI 仍为角点。CI 对两种 CPU 图后端要求真实执行。下游副本差异导出到 `build/downstream/DeepLearningTool-inferrt.patch`，未改外部原项目。
+3. **验证证据**（Python 为 D:/Software/anaconda3/envs/py312/python.exe）：
+   - `ctest --test-dir build/full -C Release -E '^inferrt_python_api$'` 11/11，含恢复及重定位（build/rt-coords-test.log）。之后 NHWC、固定 4 槽仅提供 3 槽均先复现再修复，核心及引擎重建复测 2/2（rt-coverage-test.log），未重跑整套。ORT 11/11（ort-green-test.log），CPU 消费测试由接受瞬态替换改为拒绝，安装态 Python 定向 5 通过（rt-ort-sdktest.log）。
+   - `tools/package_runtime_dlls.py --build-dir build/rt-combined --install-bin-dir build/rt-combined/bin --config Release --strict` 处理 71 文件。构建 inferrt_sample_image_search 与 inferrt_model_py 后 `pytest tests/python/test_backend_runtime.py --inferrt-build-dir=build/rt-combined --inferrt-compare-runtime=tensorrt,onnx,openvino --inferrt-compare-devices=cpu,gpu --inferrt-strict-skips` 14 通过（rt-all-graphs.log）。
+   - full 下检测、实例、ROI、分类 28 通过，test_native_vision 28 通过，test_encoder 34 通过。DINOv3 单张对双张，FP16 CPU/CUDA 预处理最大差 0.00196654/0.00102308（rt-prec-red.log），该用例按 FP16 0.002、FP32 0.0003 与余弦下限 0.9999 验证（rt-prec-green.log），不推广到其他模型。
+   - 旧 `INFERRT_TEST_EDGE_ENGINE=F:/models/edgesam/edge_sam.engine` 在 test_segmenter 框掩膜和分拆模型对照失败 2/5（rt-sam-final.log）。取消变量从 wts 新建引擎后，使用 build/rt-sam-fresh-1342/sam0/edge_sam.engine 全部 5 通过（rt-sam-rebuilt.log）。旧文件保留，原因未定位。
+   - `tools/benchmark_match.py` 独立跑原始与排除自身搜索。每方法 50 查询、716 正对、零缺测，有效 Recall@20 为 Shape 0.4651、NCC 和 OpenCV 0.9106、DINOv3 RegionMatcher 0.9120（build/rt-match、build/rt-region）。方案 shape2 的 0.8 仍为零命中，0.35 演示的前三中心通过标注验证。未证明性能提升。
+   - `pytest tests/tools` 97 通过、1 跳过、6 子测试通过。quality_gates 零发现，build_docs --check-sync、git diff --check 和下游 git apply --check 通过。未提供 AOCI MCP 或本地 CLI，未维护索引。
+4. **下一步**：追查旧 EdgeSAM 引擎及 Shape 高阈值问题。按审计编号继续核销 95 项，补齐 DINO Region CLI 实测、Task 和图库迁移、八组基准的同环境对照、完整严格 Python 矩阵、下游整应用与 Linux 验证。未达到 1.0 发布条件。
+
+### 2026-12-14 — Faiss 1.16.1 双 SDK、CPU 图像任务与检索完整性
+
+1. **目标**：按重构方案逐项收敛模型、检索、安装消费与验证问题，拉取官方 Faiss 后重建 CUDA 12.8 C++ SDK。
+2. **当前状态**：从 origin 拉取 v1.16.1（44f29b1c），独立工作树 `F:/Github/faiss-v1.16.1`，CPU 与 GPU Release 分别安装到 `F:/Github/faiss/install-cpu-1.16.1` 和 `F:/Github/faiss/install-cuda12.8`。保留原 1.7.4 工作区及 py312 包。GPU 使用 v142、SM89、MKL、共享 CUDA runtime，兼容补丁和命令见 `tools/patches`、构建手册。InferRT 另装到 `build/sdk-cu128`。增加 CPU 预设与共享图像任务绑定、单输出检测适配、缺测计数、样例清单同步检查。检索绑定行 ID 与来源，校验单文件模型快照，旧索引保留原 SDK 读取或从原数据另建。部署以 CMake 选定的 CUDA 为准。下游副本在 `build/downstream`。
+3. **验证证据**：
+   - `cmake --build build/full --config Release` 和安装通过，Faiss PE 导入 CUDA 12。真实 ResNet18 GPU Flat 重开 CPU 库与行映射损坏测试 2/2（`build/gpu-flat.log`）。TensorRT 和 ORT 的 YOLOv8n 单图与三图批次均每张 5 个目标。
+   - `ctest --test-dir build/verify-ort -C Release` 11/11（含安装与重定位），OpenVINO 定向 3/3；CPU 安装消费复现并修复 ID 替换与瞬态模型替换。模板匹配三方法各 50 查询、716 正样本对，结果见 `build/verify-match/match.md`，未作性能提升结论。
+   - 复现系统 CUDA_PATH 指向 11.8 导致部署选错库，修复后 `pytest tests/tools/test_dependency_utils.py` 6 通过、1 跳过。VisionTools 副本已链接新 SDK 生成 visiontools.dll。
+   - 最终 `ctest --test-dir build/full -C Release -E '^inferrt_python_api$' --timeout 3600` 11/11，含恢复与重定位。py312 单独执行 `pytest tests/python -v --tb=short` 285 通过、60 跳过（42 必测）、5 警告，见 `build/python-final.log`。修复导入顺序改变异常类型，绑定使用模块局部翻译。Encoder 增加 precision；默认 FP16 不同批量形状曾测得 0.00102308 偏差，未消除。跨形状严格对照显式用 FP32，FP16 保留同形状行序与复用验证。只读 ONNX 在新 CPU 安装消费进程退出后临时目录残留由 2 降至 0。ORT、OpenVINO 最终定向各 3/3。
+   - 严格打包 48 文件，安装 PE 10/10，安装态 GPU 2/2，Faiss DLL 与来源 SHA256 一致。工具 85 通过、1 跳过、6 子测试通过，质量门禁 0 发现，文档同步和 diff 检查通过。VisionTools 契约 2/2，25 工具打包后 VisionRT cpu_tools_contract 通过。DeepLearningTool 副本迁移 include_self 为按源图 ID 排除、更新索引夹具和 EdgeSAM 冷构建等待时间（15 到 180 秒），部署配置至 bin/config 和 tests/config 后 3/3。见 build/vt-tests.log、vrt-test2.log、dlt4.log。原项目未改。
+   - **旧 SDK 恢复**：自动重新配置将手动前缀重置，导致一次安装写入原 InferRT-0.4.0（build/final-install.log）。已删除 ConfigInstallPrefix 对 user 前缀的重新认领，新增同版本再配置回归，前缀测试 4/4，实际重复配置保持 build/sdk-cu128。显式 --prefix 重装新包。原目录无完整字节备份，混合现场保留 build/recover-04/mixed-install。用 12 月 4 日 0d8c0d5 重定位副本、原 CUDA 11.8 运行库及原发布提交 05f7e47 的核心、模型和检测/分割样例源码重建后放回原位置。版本时间变化，不能声明逐字节恢复。旧版 verify-installed-imports.py、installed-consumer 和 ResNet18 GPU 对照均正常退出，1000 值最大差 0（build/recover-04/verify-engine.log）。
+4. **下一步**：对 build/python-final.log 的 42 项必测跳过按后端、模型和对照运行参数分组补验；继续核对 95 项处置、FP16 跨批量误差、检索恢复、同环境性能对照及下游完整应用。无已注册 WSL 发行版，Linux 未运行。当前无 AOCI MCP 工具可用，未更新索引。尚未达到 1.0 发布门槛。
+
+### 2026-12-14 — 切换 CUDA 12.8 并重构建 `full` 预设
+
+1. **目标**：将本机依赖清单与 `build/full` 构建树切换至 CUDA `12.8`（`12.8.93`），开启 SM89+ CUTLASS ROI FP8 融合核并完成全量 Release 构建。
+2. **当前状态**：已将 `tools/dependencies.json` 中 `cuda` 的 `default` 更新为 `C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8`；清理并重配 `build/full`，`INFERRT_ENABLE_ROI_FP8=ON`（CUTLASS `F:/Github/cutlass`，架构 `89-real`），完成 `full-release` 全部目标编译。`CUDA/v12.8` 未单独安装 cuDNN（`CUDNN_LIB-NOTFOUND`），`cudnn` 默认路径暂保留 `CUDA/v11.8/bin`；另外 `F:/Github/faiss/install/bin/faiss.dll` 仍为 CUDA 11.8 构建（导入 `cudart64_110.dll` / `cublas64_11.dll`），与 CUDA 12.8 产物（`cudart64_12.dll` / `cublas64_12.dll`）存在主版本差异。
+3. **验证证据**：
+   - `cmake --preset full -T cuda="C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.8" -DINFERRT_PYTHON_EXE=D:/Software/anaconda3/envs/py312/python.exe` 与 `cmake --build --preset full-release --parallel`（耗时 5m6s）均以退出码 `0` 完成。
+   - `inferrt_features.dll` PE 导入检查包含 `cudart64_12.dll`、`cublas64_12.dll`、`cublaslt64_12.dll`。
+   - `python tools/quality_gates.py`：0 findings；`python -B tools/build_docs.py --check-sync`：退出码 `0`；`pytest tests/tools/test_cmake_metadata.py tests/tools/test_dependency_utils.py tests/tools/test_package_runtime_dlls.py tests/tools/test_quality_gates.py -q`：51 passed、1 skipped。未运行 CTest GPU 回归、运行库部署及 `test_dll_dependency_closure.py`。
+4. **下一步**：如需运行 `search` GPU 功能及通过 `test_dll_dependency_closure.py` 闭合检查，需使用 CUDA 12.8 重新编译安装 Faiss 并更新 `Faiss_HOME`，随后部署运行库到 `build/full/bin` 并执行 `ctest`。
+
+### 2026-12-14 — 对齐本机依赖清单 `tools/dependencies.json`
+
+1. **目标**：将 `tools/dependencies.json` 中的默认依赖根路径与 Windows CUDA 运行库通配模式调整为本机实际环境，使 `cmake --preset full` 及严格打包脚本无需额外 `-D` 覆盖即可解析依赖。
+2. **当前状态**：已更新 `tensorrt`（`D:/Software/dev/TensorRT-10.16.1.11`）、`faiss`（`F:/Github/faiss/install`）、`faiss-mkl-runtime`（`D:/Software/dev/mkl/mkl`）、`cuda`（CUDA `v11.8` 及 `bin/*.dll`）、`cudnn`（`C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v11.8/bin`）、`python-torch-zlib`（`D:/Software/anaconda3/envs/py312`）与 `cutlass`（`F:/Github/cutlass`）。
+3. **验证证据**：
+   - `pytest tests/tools -v`：92 passed, 1 skipped（symlink 不可用），2 failed（`test_dll_dependency_closure.py::test_faiss_runtime_matches_cuda_package[build/full/bin]` 因未运行 `link_dependencies.py`；`test_docs_build.py::test_check_sync_matches_repository_ssot` 预存 `19 != 18` 样例数不一致，均与本次修改无关）；`test_cmake_metadata.py`、`test_dependency_utils.py`、`test_package_runtime_dlls.py` 全部通过。
+   - `python tools/quality_gates.py`：0 findings；`python -B tools/build_docs.py --check-sync`：退出码 0。
+   - 无 `-D` 参数运行 `cmake --preset full -S . -B F:/tmp/inferrt-deps-cmake-probe -DINFERRT_BUILD_TESTS=OFF -DINFERRT_BUILD_SAMPLES=OFF -DINFERRT_BUILD_BENCHMARK=OFF`（退出码 0，唯一 Python 受 shell `CONDA_PREFIX` 影响指向 base）及 `python tools/package_runtime_dlls.py --build-dir build/full --install-dir F:/tmp/inferrt-deps-install --config Release --strict`（退出码 0，处理 47 个运行库文件），临时目录已清理。
+4. **下一步**：本机工具链配置已就绪；如向异机/新 CUDA 版本仓库同步提交，注意 `tools/dependencies.json` 为本机环境适配。
+
 ### 2026-12-14 — M4 多帧 ROI 编码执行轨迹
 
 **目标**　让每个向量能追溯到同次执行的原始帧、区域和批内视图，避免共享实例的累计统计混入其他请求。

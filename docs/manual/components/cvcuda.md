@@ -1,7 +1,7 @@
 (component-cvcuda)=
 # cvcuda CUDA 算子
 
-`InferRT::cvcuda` 提供 GPU 设备侧图像预处理与目标检测/特征后处理算子，所有设备内存、流绑定与核函数分派均封装在私有 `.cu`/`.cpp` 实现之后，公共头绝不泄漏私有实现类型。
+`InferRT::cvcuda` 提供 GPU 设备侧图像预处理与目标检测/特征后处理算子，所有设备内存、流绑定与核函数分派均封装在私有 `.cu`/`.cpp` 实现之后，公共头仅引入最小化 `<opencv2/core/types.hpp>`（及 `OpResize` 枚举所需的 `<opencv2/imgproc.hpp>`），绝不泄漏完整 `<opencv2/opencv.hpp>` 或私有实现类型。底层张量算子 `cvcuda::NMS` / `cvcuda::nms` 与 `cvcuda::RoIAlign` / `cvcuda::roiAlign` 显式遵循行主序 `xyxy` 坐标契约（高层视觉与检索接口使用半开 `(x, y, w, h)`）。
 
 <!-- AUTO_COMPONENT_SPEC -->
 

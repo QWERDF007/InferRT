@@ -19,10 +19,11 @@ InferRT 采用严格单向依赖的分层架构。每一层的公共边界仅向
   - `InferRT::cvcuda`：依赖 `core`、`util`、CUDA 运行时与 `opencv_core`，通过 move-only PImpl 包装 CUDA 图像预处理与 NMS/RoIAlign 算子。
   - `InferRT::model`：依赖 `core`、`util`，对上公开 `IModel`/`IModelConfig`/`ModelFactory`/`IBackendRuntime`，对下私有封装 TensorRT、miniz（ZIP 解析）以及可选的 ONNX Runtime / OpenVINO 后端。
 - **高阶服务与 Python 绑定层**：
-  - `InferRT::engine`：组合 `core`、`util`、`cvcuda`、`model`，以不可变 `PipelinePlan` 驱动多线程 CPU 前后处理与多 GPU 执行槽异步推理。
-  - `InferRT::features`：组合 `core`、`util`、`ops`、`cvcuda`、`model`，提供整图/ROI 语义编码、聚类、驻显存 `RoiPatchLibrary`、`SAMImagePredictor` 与 `DinoRegionSearch`（独立紧凑索引，不依赖 Faiss）。
-  - `InferRT::search`：在 `features` 之上私有链接 Faiss（及 MKL），提供 `ImageSearch`（RAM IVF-PQ / CPU 磁盘 IVF-Flat）与 `RoiSearch`（`CropMaskedMean` 精确/近似检索）。
-  - `inferrt_model_py` / `inferrt_ops_py`：通过 pybind11 分别暴露模型与算子能力，支持 NumPy 与 DLPack 零拷贝互操作。
+  - `InferRT::engine`：组合 `core`、`util`、`model` 与可选 `cvcuda` / `vision`，以不可变 `PipelinePlan` 驱动多线程 CPU 前后处理与多执行槽异步推理（支持 CUDA/TensorRT 与纯 CPU ONNX Runtime / OpenVINO 构建）。
+  - `InferRT::features`：组合 `core`、`util`、`ops`、`model` 与可选 `cvcuda` / `vision`，提供整图/ROI 语义编码、聚类、单图 `RegionMatcher`、统一 `RegionGallery`、驻显存 `RoiPatchLibrary`、`SAMImagePredictor` 与 `DinoRegionSearch`（独立紧凑索引，不依赖 Faiss）。
+  - `InferRT::search`：在 `features` 之上私有链接 Faiss（及 MKL），提供精确 `ImageGallery`/`RoiGallery` 与持久化 `ImageSearch`（RAM IVF-PQ / CPU 磁盘 IVF-Flat）及 `RoiSearch`（`CropMaskedMean` 精确/近似检索）。
+  - `InferRT::task`：位于 `engine`、`features` 与可选 `search` 之上的编排层，提供 `FeatureStream`（`openStream`）、检测-裁剪-编码-检索 `Task` 与有界微批异步 `TaskStream`，消除兄弟组件间跨层耦合。
+  - `inferrt_ops_py` / `inferrt_vision_py` / `inferrt_image_py` / `inferrt_model_py`：通过 pybind11 按组件能力暴露算子、工业视觉、同步图像任务与完整模型/流式/图库接口，支持 NumPy 与 DLPack 零拷贝互操作。
 
 ## 三条全局架构不变量
 

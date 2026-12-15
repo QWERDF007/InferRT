@@ -1,7 +1,7 @@
 (component-model)=
 # model 模型与运行时
 
-`InferRT::model` 可以独立执行外部图。启用 TensorRT 的完整构建另提供原生权重构图、注册模型、异构缓冲区和图像任务。下方自动生成的头文件及公开依赖清单按完整构建展示。
+`InferRT::model` 可以独立执行外部图。开启 OpenCV 后，CPU 构建也提供分类、检测和实例分割图像任务。启用 TensorRT 的完整构建另提供原生权重构图、注册模型和异构缓冲区。下方自动生成的头文件及公开依赖清单按完整构建展示。
 
 <!-- AUTO_COMPONENT_SPEC -->
 
@@ -19,7 +19,7 @@ auto outputs = model->outputs();
 
 串行直调使用 `setInputShape` 和 `execute`。并发时每位调用者单独取得 `model->createSession()`，在自己的会话上设置形状，调用 `model->executeSession(*session, bindings)`。按名称绑定宿主张量，存储至少保留到同步调用返回。动态批次须在分配输出前确定，其余未解析维度仍须由模型契约处理。
 
-仅外部图的安装包在 `inferrt/model/` 提供 `BackendRuntime.hpp`、`IModelConfig.hpp`、`Logging.hpp`、`ModelRuntime.hpp` 和导出头。可用后端由安装配置中的 `INFERRT_BUILD_ONNX`、`INFERRT_BUILD_OPENVINO` 指示。未启用后端会报错。下文的图像任务和注册工厂需要 `INFERRT_BUILD_TENSORRT`。
+仅外部图的安装包在 `inferrt/model/` 提供 `BackendRuntime.hpp`、`IModelConfig.hpp`、`Logging.hpp`、`ModelRuntime.hpp` 和导出头。可用后端由安装配置中的 `INFERRT_BUILD_ONNX`、`INFERRT_BUILD_OPENVINO` 指示。未启用后端会报错。开启 OpenCV 后可用 `Classifier`、`Detector` 和 `InstanceSegmenter` 同步或批量运行符合下述端口契约的外部图。默认后端依次为 TensorRT、ONNX Runtime CPU、OpenVINO CPU。外部图保留原有批次范围，保持 `max_batch=1`。注册工厂和流式接口仍需要 TensorRT 构建。
 
 ## 从图像得到分类结果
 
@@ -57,7 +57,7 @@ cv::Mat image = cv::imread("bus.jpg");
 auto objects = detector.detect(image, 0.6f);
 ```
 
-链接 `InferRT::model`。使用 `imread` 的程序还需链接 OpenCV 图像编解码库。输入为非空的 BGR `CV_8UC3`，允许有行间距的 ROI。返回值持有坐标、类别、得分与标签，后续推理不会改写已交付的对象。坐标相对于传入图像，传入 ROI 时不补回父图偏移。
+链接 `InferRT::model`。使用 `imread` 的程序还需链接 OpenCV 图像编解码库。输入为非空的 BGR `CV_8UC3`，允许有行间距的 ROI。返回值持有坐标、类别、得分与标签，后续推理不会改写已交付的对象。坐标相对于传入图像，传入 ROI 时不补回父图偏移。检测和实例分割使用半开矩形 `cv::Rect2f box`。迁移时将原来的四个角点字段访问改为 `box.tl()`、`box.br()` 或直接使用 `box.width` 与 `box.height`。右下边界允许等于图像宽高，所有消费者需要重新编译。
 
 - 原生权重指定 `DetectorConfig::model`，例如 `yolov8n`。默认构建单图 TensorRT 模型，设置 `max_batch` 大于 1 可构建相应范围的动态批次。此入口在内存中构建，不写入权重旁的缓存。
 - `.engine` 沿用序列化引擎的批次约束。TensorRT 导入 `.onnx` 时请使用固定输入形状。当前检测器要求单个 F32 NCHW 输入、固定宽高与 F32 输出。仅在模型配置支持时选择其他运行时。
@@ -126,7 +126,7 @@ YOLO 两条路径均在筛框后组合原型，按实际缩放尺寸去填充，
 
 ### 3. 生命周期与推理执行 (`IModel.hpp`)
 
-- `build(file)` / `save(file)` / `load(file)` / `buildOrLoad(file)`：加载 `.engine` 或从 `.wts` / 单文件 `.safetensors` / 纯张量 `.pt` `.pth` 构建并生成 `.manifest.json` 缓存；加载失败时旧状态保持完整无损。
+- `build(file)` / `save(file)` / `load(file)` / `buildOrLoad(file)`：加载 `.engine` 或从 `.wts` / 单文件 `.safetensors` / 纯张量 `.pt` `.pth` 构建。自动缓存由 `buildOrLoad` 管理；加载失败时旧状态保持完整无损。
 - `infer(buffers, stream, non_blocking)` / `forwardFeatures(...)`：执行同步或流异步前向；通过 `setStream()` / `clearStream()` 管理外部流。
 - `createSession()` / `executeSession(...)`：继承自 `core::IExecutionPlan`，供多线程或 `Engine` 复用不可变计划。
 - TensorRT 独立会话持有创建时的引擎和运行时。模型释放后可通过会话的 `execute` 执行。异步执行时，调用方应保留会话、缓冲区和外部流，直到设备工作完成。
@@ -150,3 +150,7 @@ auto model = irt::model::CreateModel("resnet50", std::move(cfg));
 model->buildOrLoad("resnet50.wts");
 model->forwardFeatures(buffers);
 ```
+
+## 图像任务精度
+
+Classifier、Detector、InstanceSegmenter 的配置及 Python load 接受可选 precision 和 strict_precision。省略 precision 沿用模型预设。原生 TensorRT 严格构建可传 `precision=irt.ModelPrecision.FP32, strict_precision=True`。其余限制见[精度策略](../concepts/runtime_and_weights.md)。裸 engine 无法证明构建精度，外部 CPU 图由图自身决定精度，这两种入口拒绝显式精度或严格模式。升级后请使用配套头文件和动态库重新编译 C++ 消费者。验证见 `tests/python/test_model_catalog.py`。

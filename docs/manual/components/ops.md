@@ -37,8 +37,9 @@
 
 ### 3. CPU 检测与池化算子 (`NMS.hpp` / `RoIAlign.hpp`)
 
+- **坐标约定边界**：高层视觉/检测/检索 API 统一采用半开矩形 `cv::Rect` / `cv::Rect2f` `(x, y, w, h)`，底层张量算子 `ops::nms` 与 `ops::RoIAlign` 明确保留行主序 `xyxy` (`x1, y1, x2, y2`) 契约。
 - `nms(boxes, scores, num_boxes, iou_threshold)`：输入 `[num_boxes, 4]`（`x1, y1, x2, y2`），按分数降序稳定排序并仅在 IoU 严格大于阈值时抑制，返回保留下标。
-- `RoIAlign`：接收 `[N, C, H, W]` NCHW 特征图与 `[num_rois, 5]`（`batch_index, x1, y1, x2, y2`），支持 `sampling_ratio <= 0` 自适应网格与 `aligned` 半像素对齐模式。
+- `RoIAlign`：接收 `[N, C, H, W]` NCHW 特征图与 `[num_rois, 5]`（`batch_index, x1, y1, x2, y2`），支持 `sampling_ratio <= 0` 自适应网格与 `aligned` 半像素对齐模式；实现层在入口处校验索引/维度溢出并在通道循环外预计算每 ROI 1D 双线性采样权重表（零采样网格退化直接填零）。
 
 ## 最小使用示例
 
