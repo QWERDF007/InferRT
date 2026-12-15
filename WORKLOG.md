@@ -54,6 +54,27 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-15 — 执行 WP3（GAP-10）：解除 Python 层对 `INFERRT_BUILD_TENSORRT` 的残留绑定并打通 `cpu-search` 流式接口与基准安装
+
+1. **目标**　按照 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) WP3 修复 `GAP-10`（P1），让无 CUDA/TensorRT 的 CPU 图构建（`cpu-search` / `cpu-ort` / `cpu-openvino`）在 Python 侧同样暴露 `Classifier`/`Detector`/`InstanceSegmenter`/`Encoder`/`Task` 的 `.stream()` 异步流、统一 `Encoder.load()` 签名、后端开关标志与 `inferrt-benchmark` 安装消费，并在存根中将 TRT 专有图库与通用流类分离。
+2. **当前状态**
+   - **已完成**：
+     - [src/python/CMakeLists.txt](src/python/CMakeLists.txt) 与 [__init__.py.in](src/python/__init__.py.in)：将 `inferrt-benchmark`（及 `benchmark_*.py` / `evaluate_region_search.py` / `.cmd`）安装与 `_task_stream.pyi`、流绑定移出 `INFERRT_BUILD_TENSORRT` 门控，改用 `INFERRT_PYTHON_HAS_ENGINE`、`INFERRT_PYTHON_HAS_TASK` 与 `PYTHON_STREAMS`、`PYTHON_TASK_STREAM`。
+     - [PyImageStream.hpp](src/python/PyImageStream.hpp)、[PyImageTasks.hpp](src/python/PyImageTasks.hpp)、[PyImageTasks.cpp](src/python/PyImageTasks.cpp)、[InferRTModelPybind.cpp](src/python/InferRTModelPybind.cpp)：抽出共享 `bindEngineStreamTypes()` 与 `bindBackendFlags()`（`tensorrt_enabled` / `onnxruntime_enabled` / `openvino_enabled`），使 `inferrt_image_py` 与 `inferrt_model_py` 复用同一份注册逻辑而无重复代码，并按 `INFERRT_PYTHON_HAS_ENGINE` 开放 `Classifier`/`Detector`/`InstanceSegmenter` 的 `.stream()`。
+     - [PyEncoder.cpp](src/python/PyEncoder.cpp) 与 [PyRoiGallery.cpp](src/python/PyRoiGallery.cpp)：`FeatureStream` / `Encoder.stream()` 与 `TaskStream` / `Task.stream()` 改用 `INFERRT_PYTHON_HAS_TASK` 门控（`RegionMatcher` 仍按未编入源码规则保持 `INFERRT_BUILD_TENSORRT`）；合并两套 `Encoder.load()` 为统一签名（`feature=""`、`runtime=defaultFeatureRuntime().toString()`、`preprocess="cpu"`、`precision=FP16|FP32`）。
+     - [_image_tasks.pyi](src/python/_image_tasks.pyi)、[_streams.pyi](src/python/_streams.pyi)、[_engine.pyi](src/python/_engine.pyi)、[_search.pyi](src/python/_search.pyi)、[_task_stream.pyi](src/python/_task_stream.pyi)：将 `RegionGallery` / `PatchGallery` 与 `__getattr__` 拆出至仅 TRT 安装的 `_engine.pyi`，统一 `Encoder.load` 与后端标志类型声明，并在 `_search.pyi` 改用 `Detector as _Detector, Detection as _Detection` 消除 `from ._search import *` 对 `_streams.Detector` 的覆盖阴影。
+     - [cpu_search.cpp](tests/packaging/component_consumer/cpu_search.cpp)：补充 `#include <inferrt/search/RoiGallery.hpp>` 修复 `cpu-search` 全量构建编译失败。
+     - **TDD 与文档**：[test_image_stream.py](tests/python/test_image_stream.py)、[test_classifier.py](tests/python/test_classifier.py)（将 CPU 分支判定从 `not hasattr(sdk.Detector, "stream")` 修正为 `not sdk.tensorrt_enabled`）、[test_cmake_metadata.py](tests/tools/test_cmake_metadata.py)、[python.md](docs/manual/components/python.md) 与 [docs/neon-分析和方案.md](docs/neon-分析和方案.md)。
+   - **未完成**：WP4–WP6 尚未实施；Linux 与 OpenVINO 预设未在本机运行（标记未验证）。
+3. **验证证据**（Windows Release、`build/cpu-search`、`D:/tmp-inferrt-cpu-search` 与 `build/full`、`D:/Software/anaconda3/envs/py312/python.exe`）
+   - **TDD 红灯复现**：修改前 `pytest tests/python/test_image_stream.py tests/python/test_classifier.py -k "stream or backend_flags or external_graph" --inferrt-build-dir=build/cpu-search --inferrt-strict-skips` **10 failed / 3 passed**（`Classifier` 缺 `stream`、`Encoder.load` 缺 `preprocess`/`precision`、`sdk` 缺 `tensorrt_enabled`）；`test_cmake_metadata.py -k test_python_packaging_and_stubs_decoupled_from_tensorrt` **1 failed**。
+   - **纯 CPU 构建与 CTest（`build/cpu-search`）**：`cmake --build build/cpu-search --config Release --parallel` 退出码 `0`；`ctest --test-dir build/cpu-search -C Release --output-on-failure` **13/13 passed**（含 `inferrt_python_cpu_classifier` 与 `inferrt_package_relocation`）；`pytest` `test_image_stream.py` + `test_classifier.py` **13 passed / 0 failed / 0 skipped**。
+   - **独立安装与 CLI（`D:/tmp-inferrt-cpu-search`）**：`cmake --install build/cpu-search` + `tools/package_runtime_dlls.py --strict` 部署 **23** 个文件（`bin/inferrt/` 含 `_streams.pyi`、`_task_stream.pyi`、不含 `_engine.pyi`）；`D:/tmp-inferrt-cpu-search/bin/inferrt-benchmark ops --repeats 2 --warmup 1` 退出码 `0`（`tensorrt_enabled=false`, `onnxruntime_enabled=true`）；直指 `D:/tmp-inferrt-cpu-search` 跑 `test_image_stream.py` **9 passed / 0 failed / 0 skipped**。
+   - **完整构建回归（`build/full`）**：`cmake --build build/full --config Release --target inferrt_ops_py inferrt_vision_py inferrt_model_py inferrt_search_py --parallel` 退出码 `0`；`test_image_stream.py` + `test_classifier.py` **13 passed / 0 skipped**；`test_detector.py`（`Task.stream`）**2 passed / 0 skipped**；`test_encoder.py -k stream` **8 passed / 0 skipped**；`tests/tools/` 4 组工具单测 **55 passed, 6 subtests passed**。
+   - **门禁与文档**：`tools/quality_gates.py --install-dir D:/tmp-inferrt-cpu-search` `finding_count=0`、`tools/build_docs.py --check-sync` 退出码 `0`、`git diff --check` 退出码 `0`。
+   - **未验证**：Linux 平台、`cpu-openvino` 预设、`mypy --strict` 实际执行（当前 `py312` 未安装 `mypy`，已通过 `ast.parse` 与导入结构检查）、WP4–WP6。
+4. **下一步**　按 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) 进入 **WP4（P1/P2，`GAP-04/05/09`）**。
+
 ### 2026-12-15 — WP2 细节收口：修复 `TaskStream::close()` 排空竞态并更新方案文档状态
 
 1. **目标**　消除 `TaskStream::close()` 置位 `stop_requested` 后对队列未检索项提前报错与 `with task.stream()` / `ImageStream::close()` drain 语义冲突导致的线程调度竞态，并同步更新 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) 的 WP1/WP2 核查状态。

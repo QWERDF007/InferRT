@@ -1,7 +1,7 @@
 (component-python)=
 # Python 扩展绑定
 
-启用 `INFERRT_BUILD_PYTHON` 后，把构建目录或安装目录的 `bin` 加入 `PYTHONPATH`，即可 `import inferrt as irt`。Windows 上从权重构建 TensorRT 引擎前，还需将含有 `nvinfer_builder_resource_sm*_10.dll` 等运行库的 SDK `bin` 加入当前进程的 `PATH`，以便构建器动态加载对应 GPU 的资源。基础包包含 `inferrt_ops_py`。启用 OpenCV 时加入 `inferrt_vision_py`。同时启用 CPU 外部图后，`inferrt_image_py` 提供 `irt.Classifier`、`irt.Detector` 和 `irt.InstanceSegmenter` 的单图与批量接口，例如 `irt.Detector.load("yolov8n.onnx", runtime="onnxruntime:cpu")`。TensorRT 构建通过 `inferrt_model_py` 提供相同接口和异步流。仅 CPU 视觉可用以下命令构建，运行前按 {doc}`../getting_started/build_and_install` 部署对应依赖。
+启用 `INFERRT_BUILD_PYTHON` 后，把构建目录或安装目录的 `bin` 加入 `PYTHONPATH`，即可 `import inferrt as irt`。Windows 上从权重构建 TensorRT 引擎前，还需将含有 `nvinfer_builder_resource_sm*_10.dll` 等运行库的 SDK `bin` 加入当前进程的 `PATH`，以便构建器动态加载对应 GPU 的资源。基础包包含 `inferrt_ops_py` 并安装统一基准入口 `inferrt-benchmark`。启用 OpenCV 时加入 `inferrt_vision_py`。同时启用 CPU 外部图后，`inferrt_image_py` 与 `inferrt_model_py` 均通过统一接口提供 `irt.Classifier`、`irt.Detector`、`irt.InstanceSegmenter`、`irt.Encoder`（统一 `load(..., preprocess=..., precision=...)`）、`irt.RoiEncoder`、后端开关标志（`tensorrt_enabled` / `onnxruntime_enabled` / `openvino_enabled`）以及异步流（`.stream()`、`FeatureStream`），例如 `irt.Detector.load("yolov8n.onnx", runtime="onnxruntime:cpu")`；启用 `search` 与 `task` 时 `inferrt_search_py` 同步提供 `Task.stream()` 与 `TaskStream`。仅 `Model` / `ModelConfig`、`Segmenter`、`RegionMatcher`、`RegionGallery`、`PatchGallery` 等 CUDA/原生构图能力仍限 TensorRT 构建（`inferrt_model_py`）。仅 CPU 视觉可用以下命令构建，运行前按 {doc}`../getting_started/build_and_install` 部署对应依赖。
 
 ```sh
 cmake --preset cpu-vision -DINFERRT_BUILD_PYTHON=ON
@@ -421,7 +421,7 @@ model.save(str(output / "edge_sam.engine"))
 
 ## 1. inferrt_model_py 核心 API
 
-- **特性标志与异常**：模块属性 `tensorrt_enabled`、`onnxruntime_enabled`、`openvino_enabled` 反映编译期开启的后端；异常类型 `InferRTError` 映射自 C++ `irt::Exception`。
+- **特性标志与异常**：`inferrt_model_py` 与 `inferrt_image_py` 均导出模块属性 `tensorrt_enabled`、`onnxruntime_enabled`、`openvino_enabled` 以反映编译期开启的后端；异常类型 `InferRTError` 映射自 C++ `irt::Exception`。
 - **模型配置 (`ModelConfig`) 与运行目标 (`ModelRuntime`)**：
   - `ModelRuntime` 支持 `"tensorrt:0"`、`"onnxruntime:cpu"`、`"openvino:0"`、`"cpu"`、`"gpu:0"`；
   - `ModelConfig` 可读写 `num_classes`、`input_shape`、`input_shapes`、`input_tensor_names`、`output_tensor_names`、`feature_tensor_names`、`feature_only`、`dynamic_batch`、`dynamic_batch_range`、`runtime`、`precision`（`ModelPrecision.FP32` / `FP16`）。

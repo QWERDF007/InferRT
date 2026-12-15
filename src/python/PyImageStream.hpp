@@ -3,6 +3,8 @@
 #include "PyImageView.hpp"
 
 #include <inferrt/engine/ImageStream.hpp>
+#include <inferrt/model/Classifier.hpp>
+#include <inferrt/model/InstanceSegmenter.hpp>
 #include <pybind11/stl.h>
 
 namespace irt::python {
@@ -77,5 +79,22 @@ auto openImageStream(const Task &task, size_t limit, int batch, int wait)
 {
     py::gil_scoped_release release;
     return engine::openStream(task, {limit, batch, std::chrono::milliseconds(wait)});
+}
+
+inline void bindEngineStreamTypes(py::module_ &m)
+{
+    using Metrics = engine::EngineMetricsSnapshot;
+    py::class_<Metrics>(m, "EngineMetrics")
+        .def_readonly("accepted_requests", &Metrics::accepted_requests)
+        .def_readonly("completed_requests", &Metrics::completed_requests)
+        .def_readonly("completed_batches", &Metrics::completed_batches)
+        .def_readonly("failed_requests", &Metrics::failed_requests)
+        .def_readonly("cancelled_requests", &Metrics::cancelled_requests)
+        .def_readonly("timed_out_requests", &Metrics::timed_out_requests)
+        .def_readonly("queued_requests", &Metrics::queued_requests)
+        .def_readonly("inflight_batches", &Metrics::inflight_batches);
+    bindImageStream<Classifications>(m, "ClassificationStream", "ClassificationRequest");
+    bindImageStream<Detections>(m, "DetectionStream", "DetectionRequest");
+    bindImageStream<Instances>(m, "InstanceStream", "InstanceRequest");
 }
 } // namespace irt::python

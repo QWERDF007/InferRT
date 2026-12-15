@@ -18,6 +18,10 @@ class ModelPrecision:
 
 class InferRTError(Exception): ...
 
+tensorrt_enabled: Final[bool]
+onnxruntime_enabled: Final[bool]
+openvino_enabled: Final[bool]
+
 class Classification:
     class_id: Final[int]
     label: Final[str]
@@ -78,8 +82,8 @@ class _Encoder(_ImageTask):
 
 class Encoder(_Encoder):
     @staticmethod
-    def load(weights: PathLike[str] | str, *, model: str, feature: str,
-             runtime: str = ..., max_batch: int = ...) -> Encoder: ...
+    def load(weights: PathLike[str] | str | bytes, *, model: str, feature: str = ..., runtime: str = ...,
+             max_batch: int = ..., preprocess: str = ..., precision: ModelPrecision = ...) -> Encoder: ...
 
 class RoiFrameFeatures:
     features: Final[_Features]

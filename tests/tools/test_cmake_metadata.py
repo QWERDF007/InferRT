@@ -869,3 +869,48 @@ def test_sanitizer_option_reaches_target_compile_and_link_options(tmp_path: Path
 
     assert "-fsanitize=address" in options
     assert options.count("-fsanitize=address") == 2
+
+
+def test_python_packaging_and_stubs_decoupled_from_tensorrt() -> None:
+    import ast
+
+    python_cmake = (ROOT / "src" / "python" / "CMakeLists.txt").read_text(encoding="utf-8")
+    init_template = (ROOT / "src" / "python" / "__init__.py.in").read_text(encoding="utf-8")
+
+    # Benchmark tools must not be gated inside INFERRT_BUILD_TENSORRT.
+    trt_block_match = re.search(
+        r"if\(TARGET inferrt_engine AND INFERRT_BUILD_TENSORRT\)(.*?)elseif\(",
+        python_cmake,
+        re.DOTALL,
+    )
+    assert trt_block_match is not None
+    assert "inferrt-benchmark" not in trt_block_match.group(1)
+    assert "inferrt-benchmark" in python_cmake
+    assert "INFERRT_PYTHON_HAS_ENGINE" in python_cmake
+    assert "INFERRT_PYTHON_HAS_TASK" in python_cmake
+    assert "PYTHON_STREAMS" in init_template
+    assert "PYTHON_TASK_STREAM" in init_template
+
+    # Stubs must parse cleanly and CPU stream stubs must not expose TRT-only galleries.
+    pyi_files = sorted((ROOT / "src" / "python").glob("*.pyi"))
+    assert {p.name for p in pyi_files} >= {"_image_tasks.pyi", "_streams.pyi", "_search.pyi", "_task_stream.pyi", "_engine.pyi"}
+    for pyi in pyi_files:
+        ast.parse(pyi.read_text(encoding="utf-8"), filename=str(pyi))
+
+    streams_stub = (ROOT / "src" / "python" / "_streams.pyi").read_text(encoding="utf-8")
+    assert "RegionGallery" not in streams_stub
+    assert "PatchGallery" not in streams_stub
+    assert "def __getattr__" not in streams_stub
+
+    # _search.pyi is imported with `from ._search import *` after _streams; it must not shadow Detector/Detection.
+    search_tree = ast.parse((ROOT / "src" / "python" / "_search.pyi").read_text(encoding="utf-8"))
+    exported_from_search = {
+        alias.asname or alias.name
+        for node in search_tree.body
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+    }
+    assert "Detector" not in exported_from_search
+    assert "Detection" not in exported_from_search
+    assert "_Detector" in exported_from_search
+    assert "_Detection" in exported_from_search

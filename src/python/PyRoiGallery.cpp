@@ -1,7 +1,11 @@
 #include "PyImageView.hpp"
 #include <inferrt/search/ImageGallery.hpp>
 #include <inferrt/task/Task.hpp>
-#if INFERRT_BUILD_TENSORRT
+#ifndef INFERRT_PYTHON_HAS_TASK
+#    define INFERRT_PYTHON_HAS_TASK 0
+#endif
+
+#if INFERRT_PYTHON_HAS_TASK
 #    include "PyImageStream.hpp"
 #    include <inferrt/task/TaskStream.hpp>
 #endif
@@ -127,7 +131,7 @@ PYBIND11_MODULE(inferrt_search_py, m)
             py::gil_scoped_release release;
             return task.runBatch(frames);
         })
-#if INFERRT_BUILD_TENSORRT
+#if INFERRT_PYTHON_HAS_TASK
         .def("stream", [](const irt::Task &task, size_t limit, int batch, int wait) {
             py::gil_scoped_release release;
             return std::make_unique<irt::TaskStream>(
@@ -135,7 +139,7 @@ PYBIND11_MODULE(inferrt_search_py, m)
         }, py::kw_only(), py::arg("max_inflight") = 8, py::arg("batch_size") = 1, py::arg("batch_wait_ms") = 0)
 #endif
         ;
-#if INFERRT_BUILD_TENSORRT
+#if INFERRT_PYTHON_HAS_TASK
     irt::python::bindImageStream<irt::Task::Result, irt::TaskRequest, irt::TaskStream>(
         m, "TaskStream", "TaskRequest");
 #endif

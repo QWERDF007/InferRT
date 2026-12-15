@@ -9,22 +9,25 @@ if @PYTHON_VISION@:
 
 if @PYTHON_IMAGE_TASKS@:
     from inferrt_image_py import *
-    from typing import TYPE_CHECKING as _TYPE_CHECKING
-
-    if _TYPE_CHECKING:
-        from ._image_tasks import *
 
 if @PYTHON_ENGINE@:
     from inferrt_model_py import *
+
+if @PYTHON_IMAGE_TASKS@ or @PYTHON_ENGINE@ or @PYTHON_SEARCH@:
     from typing import TYPE_CHECKING as _TYPE_CHECKING
 
     if _TYPE_CHECKING:
-        from ._streams import *
-        from ._streams import __getattr__ as __getattr__
+        if @PYTHON_STREAMS@:
+            from ._streams import *
+        elif @PYTHON_IMAGE_TASKS@:
+            from ._image_tasks import *
+        if @PYTHON_ENGINE@:
+            from ._engine import *
+            from ._engine import __getattr__ as __getattr__
 
 if @PYTHON_SEARCH@:
     from inferrt_search_py import *
     if _TYPE_CHECKING:
         from ._search import *
-        if @PYTHON_ENGINE@:
+        if @PYTHON_TASK_STREAM@:
             from ._task_stream import *

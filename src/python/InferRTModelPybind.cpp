@@ -1538,9 +1538,7 @@ private:
 PYBIND11_MODULE(inferrt_model_py, m)
 {
     m.doc() = "InferRT 模型 Python 扩展模块（pybind11）。";
-    m.attr("tensorrt_enabled")  = py::bool_(INFERRT_BUILD_TENSORRT != 0);
-    m.attr("onnxruntime_enabled") = py::bool_(INFERRT_BUILD_ONNX != 0);
-    m.attr("openvino_enabled")    = py::bool_(INFERRT_BUILD_OPENVINO != 0);
+    irt::python::bindBackendFlags(m);
 
     /** Python 侧 InferRT 异常类型，对应 C++ `irt::Exception`。 */
     py::register_local_exception<irt::Exception>(m, "InferRTError");
@@ -1548,19 +1546,7 @@ PYBIND11_MODULE(inferrt_model_py, m)
     bindSegmenter(m);
     extern void bindRoiEncoder(py::module_ &);
     bindRoiEncoder(m);
-    using Metrics = irt::engine::EngineMetricsSnapshot;
-    py::class_<Metrics>(m, "EngineMetrics")
-        .def_readonly("accepted_requests", &Metrics::accepted_requests)
-        .def_readonly("completed_requests", &Metrics::completed_requests)
-        .def_readonly("completed_batches", &Metrics::completed_batches)
-        .def_readonly("failed_requests", &Metrics::failed_requests)
-        .def_readonly("cancelled_requests", &Metrics::cancelled_requests)
-        .def_readonly("timed_out_requests", &Metrics::timed_out_requests)
-        .def_readonly("queued_requests", &Metrics::queued_requests)
-        .def_readonly("inflight_batches", &Metrics::inflight_batches);
-    irt::python::bindImageStream<irt::Classifications>(m, "ClassificationStream", "ClassificationRequest");
-    irt::python::bindImageStream<irt::Detections>(m, "DetectionStream", "DetectionRequest");
-    irt::python::bindImageStream<irt::Instances>(m, "InstanceStream", "InstanceRequest");
+    irt::python::bindEngineStreamTypes(m);
 
     m.def("read_imagenet_labels", &irt::model::readImagenetLabels, py::arg("path"));
     irt::python::bindImageTasks(m);

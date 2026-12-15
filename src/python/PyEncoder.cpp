@@ -1,10 +1,19 @@
 #include "PyImageView.hpp"
 #include <inferrt/features/ImageFeatureEncoder.hpp>
-#if INFERRT_BUILD_TENSORRT
-#include "PyImageStream.hpp"
 
-#include <inferrt/features/RegionMatcher.hpp>
-#include <inferrt/task/FeatureStream.hpp>
+#ifndef INFERRT_BUILD_TENSORRT
+#    define INFERRT_BUILD_TENSORRT 0
+#endif
+#ifndef INFERRT_PYTHON_HAS_TASK
+#    define INFERRT_PYTHON_HAS_TASK 0
+#endif
+
+#if INFERRT_PYTHON_HAS_TASK
+#    include "PyImageStream.hpp"
+#    include <inferrt/task/FeatureStream.hpp>
+#endif
+#if INFERRT_BUILD_TENSORRT
+#    include <inferrt/features/RegionMatcher.hpp>
 #endif
 #include <pybind11/stl.h>
 #include <pybind11/stl/filesystem.h>
@@ -75,7 +84,7 @@ py::array_t<float> encode(ImageFeatureEncoder &encoder, std::vector<py::array> i
 
 void bindEncoder(py::module_ &m)
 {
-#if INFERRT_BUILD_TENSORRT
+#if INFERRT_PYTHON_HAS_TASK
     irt::python::bindImageStream<irt::HostTensor>(m, "FeatureStream", "FeatureRequest", [](irt::HostTensor tensor)
     {
         auto        storage = std::make_unique<irt::HostTensor>(std::move(tensor));
@@ -86,8 +95,13 @@ void bindEncoder(py::module_ &m)
         return py::array_t<float>(dims, data, owner);
     });
 #endif
-    py::class_<ImageFeatureEncoder, std::shared_ptr<ImageFeatureEncoder>>(m, "Encoder")
 #if INFERRT_BUILD_TENSORRT
+    const auto default_precision = irt::model::ModelPrecision::FP16;
+#else
+    const auto default_precision = irt::model::ModelPrecision::FP32;
+#endif
+    py::class_<ImageFeatureEncoder, std::shared_ptr<ImageFeatureEncoder>>(m, "Encoder")
+#if INFERRT_PYTHON_HAS_TASK
         .def("stream", [](const ImageFeatureEncoder &encoder, size_t limit, int batch, int wait, bool raw,
                           std::optional<std::pair<int, int>> size)
         {
@@ -101,19 +115,11 @@ void bindEncoder(py::module_ &m)
         }, py::kw_only(), py::arg("max_inflight") = 8, py::arg("batch_size") = 1, py::arg("batch_wait_ms") = 0,
            py::arg("raw") = false, py::arg("max_source_size") = py::none(),
            "Open a bounded BGR stream. CUDA preprocessing requires max_source_size=(width, height).")
-        .def_static("load", &loadEncoder, py::arg("weights"), py::kw_only(), py::arg("model"), py::arg("feature") = "",
-                    py::arg("runtime") = "tensorrt:0", py::arg("max_batch") = 1, py::arg("preprocess") = "cpu",
-                    py::arg("precision") = irt::model::ModelPrecision::FP16,
-                    py::call_guard<py::gil_scoped_release>())
-#else
-        .def_static("load", [](const std::filesystem::path &weights, const std::string &model,
-                               const std::string &feature, const std::string &runtime, size_t max_batch)
-        {
-            return loadEncoder(weights, model, feature, runtime, max_batch, "cpu", irt::model::ModelPrecision::FP32);
-        }, py::arg("weights"), py::kw_only(), py::arg("model"), py::arg("feature"),
-           py::arg("runtime") = irt::features::defaultFeatureRuntime().toString(), py::arg("max_batch") = 1,
-           py::call_guard<py::gil_scoped_release>())
 #endif
+        .def_static("load", &loadEncoder, py::arg("weights"), py::kw_only(), py::arg("model"), py::arg("feature") = "",
+                    py::arg("runtime") = irt::features::defaultFeatureRuntime().toString(), py::arg("max_batch") = 1,
+                    py::arg("preprocess") = "cpu", py::arg("precision") = default_precision,
+                    py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("feature", &ImageFeatureEncoder::featureName)
         .def_property_readonly("feature_dim", &ImageFeatureEncoder::featureDim)
         .def_property_readonly("feature_shape",

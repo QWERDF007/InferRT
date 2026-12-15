@@ -5,7 +5,8 @@
 > **综合结论**：当前代码（版本 `0.4.0`）的架构方向、模块分层、原生 OpenCV/NumPy 接口与 `AGENTS.md`/Stop Hook 治理**基本符合** [重构方案.md](重构方案.md)，但**尚未通过 M0–M4 全部验收门槛，严禁现阶段删除旧底层类或升级版本号至 `1.0.0`**。共定位 **13 项待整改缺口**（1 项 P0、9 项 P1、3 项 P2），按 **WP1 → WP2 → WP3 → WP4 → WP5 → WP6** 顺序推进：
 > - **WP1（`GAP-01`，P0）**：✅ **已闭环并通过红→绿与细节收口复测**（2026-12-15）：包含取消原文案保留与 Python `ValueError` 收窄断言，已重编 `build/full` 并通过 C++/Python 全量复验。
 > - **WP2（`GAP-02/03/06/11/12`，P1）**：✅ **已闭环并通过双预设红→绿与 drain 排空收口复测**（2026-12-15）：`TaskStream::close()` 已统一为与 `ImageStream::close()` 一致的排空语义，已重编 `build/full` 与 `build/cpu-search` 并通过 C++/Python 复验。
-> - **WP3–WP6**：⏳ **待实施**（下一步进入 WP3 `GAP-10`）。
+> - **WP3（`GAP-10`，P1）**：✅ **已闭环并通过 `cpu-search` / `full` 双预设与独立安装复测**（2026-12-15）：Python 流式接口（`.stream()`、`FeatureStream`、`TaskStream`）、统一 `Encoder.load()`、后端开关标志、`.pyi` 存根及 `inferrt-benchmark` 安装已脱离 `INFERRT_BUILD_TENSORRT` 门控。
+> - **WP4–WP6**：⏳ **待实施**（下一步进入 WP4 `GAP-04/05/09`）。
 
 ---
 
@@ -61,9 +62,9 @@
 | 阶段 / 维度 | 方案核心要求 | 当前已有成果 | 尚需满足的阻断门槛 | 当前判定 |
 | --- | --- | --- | --- | --- |
 | **M0 基线与可靠性（28 项）** | 消除崩溃、错误复用、半成品发布与调度/数值缺陷，95 项逐号留证 | 分代存储、内容校验、NHWC/RawBytes 拆分、大量数值/缓存修复与回归已落地；**WP1（`GAP-01`）与 WP2（`GAP-02/03/11`）已彻底闭环并完成收口复测** | 缺 95 项逐号闭环台账（`GAP-07`） | **收口中（缺 95 项台账）** |
-| **M1 原生图像与传统视觉（10 项）** | `cv::Mat`/`np.ndarray` 原生输入、模板/量具独立结果、纯 CPU 消费与真实基准 | `vision.hpp` 落地全部定位/量具/`Inspection`；纯 CPU 视觉与单件重放已有通过记录 | ① `inferrt-benchmark` 绑定在 TRT 条件内，纯 CPU 安装包缺基准 CLI（`GAP-10`）；② 50 查询逐类别/逐方法与扰动实验需统一留档 | **主体符合，交付缺口待补** |
-| **M2 模型能力与统一执行（18 项）** | 统一执行与强类型任务，同步/批量/异步与跨语言输出一致 | `Detector`/`Classifier`/`InstanceSegmenter`/`Encoder`/`Segmenter`/`Task` 与 CPU `engine`/`task` 已落地；**WP2 已修复 `TaskStream` 并发关闭/取消/准入/排空契约** | ① Python 流式接口仍被 TRT 门控（`GAP-10`）；② 基准伪通过导致缺可靠一致性证明（`GAP-04`）；③ 任务缺内省接口（`GAP-08/13`） | **部分符合（WP2 已收口）** |
-| **M3 图库、缓存与构建（17 项）** | 不可变快照、失败保旧代、A/B/A 独立查询、无 CUDA 消费 CPU 检索 | `FlatGalleryStore` 统一 `ImageGallery`/`RoiGallery`、`IndexGeneration` 分代、CPU 预设已拆出；**WP1 已守住失败保旧代，WP2 已落地 `Snapshot` 句柄与提交期版本固定** | Python CPU 检索包缺失 `Task.stream()` 与基准 CLI（`GAP-10`） | **大部分符合（待 WP3）** |
+| **M1 原生图像与传统视觉（10 项）** | `cv::Mat`/`np.ndarray` 原生输入、模板/量具独立结果、纯 CPU 消费与真实基准 | `vision.hpp` 落地全部定位/量具/`Inspection`；纯 CPU 视觉与单件重放已有通过记录；**WP3 已解除 `inferrt-benchmark` 的 TRT 安装门控** | 50 查询逐类别/逐方法与扰动实验需统一留档 | **主体符合，缺 50 查询基线** |
+| **M2 模型能力与统一执行（18 项）** | 统一执行与强类型任务，同步/批量/异步与跨语言输出一致 | `Detector`/`Classifier`/`InstanceSegmenter`/`Encoder`/`Segmenter`/`Task` 与 CPU `engine`/`task` 已落地；**WP2 已修复 `TaskStream` 契约，WP3 已在 CPU/GPU 统一 Python `.stream()` 与 `Encoder.load()`** | ① 基准伪通过导致缺可靠一致性证明（`GAP-04`）；② 任务缺内省接口（`GAP-08/13`） | **部分符合（WP2/WP3 已收口）** |
+| **M3 图库、缓存与构建（17 项）** | 不可变快照、失败保旧代、A/B/A 独立查询、无 CUDA 消费 CPU 检索 | `FlatGalleryStore` 统一 `ImageGallery`/`RoiGallery`、`IndexGeneration` 分代、CPU 预设已拆出；**WP1 已守住失败保旧代，WP2 已落地 `Snapshot` 句柄，WP3 已打通 `cpu-search` 安装态 `Task.stream()` 与 `inferrt-benchmark`** | 无阻断项（待 WP6 统一入账） | **已闭环（WP1–WP3 收口）** |
 | **M4 性能与开发者交付（18 项）** | 8 组基准、同条件优化对照、执行计划解释、诊断与资源监测 | 局部优化有实测对照；视觉重放与 `RoiEncoder::trace` 已落地；8 组入口已建 | ① `benchmark_suites.py` 存在误报、空数组与零预热崩溃、多项口径不符（`GAP-04/05/09`）；② 缺显存/锁页内存/拷贝/分配统计与精度解耦；③ `Task::explain()` 残缺（`GAP-08/13`） | **未达到门槛** |
 | **M5 清理与正式发布（4 项）** | 删旧入口、下游迁移、Linux/多卡/重定位/回滚演练、升版 `1.0.0` | 已清理部分死 CMake/头文件，在 `public_contracts.md` 固化 `0.4.0` 迁移与回滚契约 | 仍为 `0.4.0`，旧底层类未删；Linux、多 GPU、真实下游去兼容迁移未完成 | **明确延期（待 M0–M4 闭环）** |
 | **第六章 Agent 规则与 Hook** | 重构 `AGENTS.md`、`-z` 解析、仅认根 `WORKLOG.md`、纯 `.md` 豁免 | `AGENTS.md`（151 行）与 `.codex/hooks/worklog_reminder.py`（101 行）已完整落地 | 仅需维持测试回归 | **已达标** |
@@ -109,7 +110,7 @@ Get-Content (Join-Path $out 'image.json')
 | **GAP-07** | **P1** | 6.3 + Neon 核实 | `docs/architecture-review.md`<br>`WORKLOG.md:56-75` | 95 项审计缺乏逐编号（`P0-1..P2-26`）的处置方式、回归用例锚点与实测状态核销台账（方案 §5 / L486）。 | **WP6** | Open |
 | **GAP-08** | **P2** | 6.3 + Neon 核实 | `src/task/Task.cpp:93-101` | `Task::explain()` 仅输出检测输入尺寸、编码器名/特征/运行时/最大批及 `flat IP top_k`，缺少实际设备、执行精度、数据传输、缓存复用依据、工作区需求与资源预算（方案 §2.6 / L254）。 | **WP5** | Open |
 | **GAP-09** | **P2** | 6.3 + Neon 核实 | `tools/benchmark_suites.py:638-641` | `run_image` 中 `inferrt-integral` 仅在预热循环内赋值 `got`，`--warmup 0` 时计算 `max_err` 抛出 `UnboundLocalError`。 | **WP4** | Open |
-| **GAP-10** | **P1** | **Neon 新增** | `src/python/CMakeLists.txt:36-74`<br>`src/python/PyImageTasks.hpp:7,25,80,122`<br>`src/python/PyEncoder.cpp:3,78,90,135`<br>`src/python/PyRoiGallery.cpp:4,130,138`<br>`src/python/__init__.py.in` | C++ `inferrt_engine`/`inferrt_task` 已脱离 TRT/CUDA 支持纯 CPU 构建，但 Python 层所有 `.stream()`、`TaskStream`、统一 `Encoder.load()` 签名及 `inferrt-benchmark` 安装仍被 `INFERRT_BUILD_TENSORRT` 门控，导致纯 CPU Python 与 C++ 能力分裂（违背方案 §2.6 / M1 / M2 / M3）。 | **WP3** | Open |
+| **GAP-10** | **P1** | **Neon 新增** | `src/python/CMakeLists.txt`<br>`src/python/PyImageTasks.hpp`<br>`src/python/PyEncoder.cpp`<br>`src/python/PyRoiGallery.cpp`<br>`src/python/__init__.py.in` | C++ `inferrt_engine`/`inferrt_task` 已脱离 TRT/CUDA 支持纯 CPU 构建，但 Python 层所有 `.stream()`、`TaskStream`、统一 `Encoder.load()` 签名及 `inferrt-benchmark` 安装仍被 `INFERRT_BUILD_TENSORRT` 门控，导致纯 CPU Python 与 C++ 能力分裂（违背方案 §2.6 / M1 / M2 / M3）。 | **WP3** | **已闭环** |
 | **GAP-11** | **P1** | **Neon 新增** | `src/task/TaskStream.cpp:40-44,104-112,133-154` | ① `submit()` 在检查 `closed` 与 `max_inflight` 前即执行 `image.clone()`，背压/关闭拒收时白耗整帧拷贝；② `TaskRequest::cancel()` 对已完成请求首次调用仍误返 `true`；③ `close()` 对已入队未检索条目的排空语义未对齐 `ImageStream::close()`。 | **WP2** | **已闭环** |
 | **GAP-12** | **P1** | **Neon 新增** | `src/search/include/inferrt/search/RoiGallery.hpp`<br>`src/search/include/inferrt/search/ImageGallery.hpp`<br>`src/search/priv/FlatGalleryCore.hpp` | `FlatGalleryStore` 内部已有不可变原子快照 `std::shared_ptr<const FlatGallerySnapshot>`，但 `RoiGallery`/`ImageGallery` 未公开只读 `Snapshot` 句柄及绑定快照的 `searchBatch`，阻断 `GAP-06` 的干净实现。 | **WP2** | **已闭环** |
 | **GAP-13** | **P2** | **Neon 新增** | `src/model/include/inferrt/model/Detector.hpp`<br>`src/model/priv/ImageSession.hpp`<br>`src/internal/ImageTaskSource.hpp`<br>`src/features/include/inferrt/features/ImageFeatureEncoder.hpp` | `Detector`/`Classifier`/`InstanceSegmenter` 仅暴露 `inputSize()`，未暴露运行设备、请求/实测精度、预处理域、缓存来源与会话工作区字节（`ImagePlan::caps.session_device_memory_bytes` 已有），直接制约 `Task::explain()`（`GAP-08`）与基准精度真实采集（`GAP-05`）。 | **WP5** | Open |
@@ -471,7 +472,9 @@ cmake --build build/full --config Release --target inferrt_search inferrt_task i
 
 ---
 
-### WP3（P1）：解除 Python 层对 `INFERRT_BUILD_TENSORRT` 的残留绑定，统一 CPU/GPU 契约
+### WP3（P1）：解除 Python 层对 `INFERRT_BUILD_TENSORRT` 的残留绑定，统一 CPU/GPU 契约 【状态：✅ 已闭环】
+
+> **核查记录（2026-12-15）**：`src/python/CMakeLists.txt` 已以 `INFERRT_PYTHON_HAS_ENGINE` / `INFERRT_PYTHON_HAS_TASK` 与 `PYTHON_STREAMS` / `PYTHON_TASK_STREAM` 解耦流式绑定与 `inferrt-benchmark` 安装；`PyImageStream.hpp` 与 `PyImageTasks.hpp` 已抽出 `bindEngineStreamTypes()` / `bindBackendFlags()` 供 `inferrt_model_py` 与 `inferrt_image_py` 共享；`PyEncoder.cpp` 已合并 `Encoder.load()` 签名并同 `PyRoiGallery.cpp` 改用 `INFERRT_PYTHON_HAS_TASK` 门控；`_engine.pyi` 已与 `_streams.pyi` 分离 TRT 专有类；同时补齐 `tests/packaging/component_consumer/cpu_search.cpp` 对 `<inferrt/search/RoiGallery.hpp>` 的缺失包含。已在 `build/cpu-search`（CTest `13/13` 含 `inferrt_package_relocation`）、独立安装 `D:/tmp-inferrt-cpu-search`（严格 DLL 部署 `23` 文件、`inferrt-benchmark ops`、安装态 `test_image_stream.py` `9/9 passed`）与 `build/full`（`test_image_stream.py` + `test_classifier.py` `13/13`、`test_detector.py` `2/2`、`test_encoder.py` `8/8`、`tests/tools/` `55 passed`、`quality_gates.py` 0 findings、`build_docs.py --check-sync` 退出 0）全部验证通过。
 
 - **对应缺口**：`GAP-10`（方案 §2.6 / M1 / M2 / M3）。
 - **涉及文件**：
@@ -702,8 +705,8 @@ cmake --build --preset full-release --parallel
 | --- | --- | --- | --- | --- | --- |
 | **Step 1** | **WP1（P0）** | ✅ 已闭环 | 无 | `features`（3 文件 + 2 测试） | 彻底堵住图库失败重建污染旧代的数据破坏漏洞 |
 | **Step 2** | **WP2（P1）** | ✅ 已闭环 | 无 | `search` + `task`（8 文件 + 3 测试） | 消除多线程 `close` UB、取消误报、背压拷贝、排空竞态与在途请求跨代混用 |
-| **Step 3** | **WP3（P1）** | ⏳ 待实施（下一步） | 建议在 WP2 之后（避免重复编 Python 扩展） | `python` + CMake（10 文件） | 打通无 CUDA/TRT 的 Python 流式接口与 `inferrt-benchmark` 安装消费 |
-| **Step 4** | **WP4（P1/P2）** | ⏳ 待实施 | 无（可在 WP3 后同步测 CPU/GPU 基准） | `tools/benchmark_suites.py` + 测试 | 消除基准伪通过与崩溃，恢复 M2/M4 验收数据可信度 |
+| **Step 3** | **WP3（P1）** | ✅ 已闭环 | 无 | `python` + CMake（13 文件） | 打通无 CUDA/TRT 的 Python 流式接口与 `inferrt-benchmark` 安装消费 |
+| **Step 4** | **WP4（P1/P2）** | ⏳ 待实施（下一步） | 无（可在 WP3 后同步测 CPU/GPU 基准） | `tools/benchmark_suites.py` + 测试 | 消除基准伪通过与崩溃，恢复 M2/M4 验收数据可信度 |
 | **Step 5** | **WP5（P2）** | ⏳ 待实施 | 建议在 WP3/WP4 之后（顺带接入 `benchmark_suites.py`） | `core` + `model` + `features` + `task` + `python` | 补齐四阶段 `Task::explain()` 与真实精度/设备/工作区内省 |
 | **Step 6** | **WP6（P1）** | ⏳ 待实施 | WP1–WP5 全部完成 | `docs/architecture-review.md` + `WORKLOG.md` | 完成 95 项逐号闭环审计，给出客观的 `1.0.0` 放行/暂缓裁决 |
 

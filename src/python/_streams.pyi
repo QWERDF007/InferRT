@@ -1,5 +1,5 @@
 """Types for the four native stream producers and their results."""
-from collections.abc import Generator, Sequence
+from collections.abc import Generator
 from os import PathLike
 from types import TracebackType
 from typing import Any, Final, Generic, TypeVar
@@ -10,16 +10,15 @@ from . import _image_tasks
 from ._image_tasks import (ModelPrecision as ModelPrecision, Classification as Classification, Detection as Detection,
                            Instance as Instance, InferRTError as InferRTError, RoiEncoder as RoiEncoder,
                            RoiFrameFeatures as RoiFrameFeatures, RoiFeatureWorkStats as RoiFeatureWorkStats,
-                           RoiViewTrace as RoiViewTrace, RoiEncodingTrace as RoiEncodingTrace)
+                           RoiViewTrace as RoiViewTrace, RoiEncodingTrace as RoiEncodingTrace,
+                           tensorrt_enabled as tensorrt_enabled, onnxruntime_enabled as onnxruntime_enabled,
+                           openvino_enabled as openvino_enabled)
 
 _Image = NDArray[np.uint8]
 _Features = NDArray[np.float32]
 _Size = tuple[int, int]
 _T = TypeVar("_T")
 _S = TypeVar("_S")
-
-# Other extension exports remain dynamically typed until their contracts are added.
-def __getattr__(name: str) -> Any: ...
 
 class EngineMetrics:
     accepted_requests: Final[int]
@@ -77,47 +76,3 @@ class Encoder(_image_tasks._Encoder):
              max_batch: int = ..., preprocess: str = ..., precision: ModelPrecision = ...) -> Encoder: ...
     def stream(self, *, max_inflight: int = ..., batch_size: int = ..., batch_wait_ms: int = ...,
                raw: bool = ..., max_source_size: _Size | None = ...) -> FeatureStream: ...
-
-
-class RegionStatus:
-    Completed: Final[RegionStatus]
-    Incomplete: Final[RegionStatus]
-    TimedOut: Final[RegionStatus]
-    Cancelled: Final[RegionStatus]
-    Failed: Final[RegionStatus]
-
-class RegionHit:
-    image_id: Final[int]
-    bbox: Final[tuple[float, float, float, float]]
-    score: Final[float]
-
-class RegionQuery: ...
-
-class RegionResponse:
-    status: Final[RegionStatus]
-    message: Final[str]
-    results: Final[list[RegionHit]]
-    def to_json(self) -> str: ...
-
-_Path = PathLike[str] | str
-class RegionGallery:
-    @staticmethod
-    def build(weights: _Path, profile: str, images: dict[int, _Path], index: _Path) -> RegionGallery: ...
-    @staticmethod
-    def open(weights: _Path, profile: str, images: dict[int, _Path], index: _Path) -> RegionGallery: ...
-    def __len__(self) -> int: ...
-    def encode(self, image: _Image, *, roi: tuple[float, float, float, float], copy: bool = ...) -> RegionQuery: ...
-    def find(self, query: RegionQuery, *, top_k: int = ..., source_id: int = ..., exclude: str = ...,
-             deadline_ms: int = ...) -> RegionResponse: ...
-
-class PatchHit:
-    roi_id: Final[int]
-    score: Final[float]
-class PatchQuery: ...
-class PatchGallery:
-    def __init__(self, weights: _Path, method: str) -> None: ...
-    def add(self, image: _Image, boxes: Sequence[tuple[float, float, float, float]], ids: Sequence[int]) -> None: ...
-    def encode(self, image: _Image, boxes: Sequence[tuple[float, float, float, float]]) -> PatchQuery: ...
-    def search(self, query: PatchQuery, top_k: int = ...) -> list[list[PatchHit]]: ...
-    def save(self, path: _Path) -> None: ...
-    def load(self, path: _Path) -> None: ...

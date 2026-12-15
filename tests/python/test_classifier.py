@@ -94,7 +94,7 @@ def test_external_graph_resolves_rectangular_input_and_rgb_logits(sdk, tmp_path)
     )
     path = tmp_path / "rgb.onnx"
     onnx.save(h.make_model(graph, opset_imports=[h.make_opsetid("", 17)], ir_version=8), path)
-    if not hasattr(sdk.Detector, "stream"):
+    if not sdk.tensorrt_enabled:
         encoder = sdk.Encoder.load(path, model="rgb", feature="channel_means")
         sample = np.zeros((24, 36, 3), dtype=np.uint8)[:, :32]
         sample[:, :, 2] = 255

@@ -4,11 +4,32 @@
 #include <inferrt/model/Classifier.hpp>
 #include <inferrt/model/InstanceSegmenter.hpp>
 #include <pybind11/stl.h>
-#if INFERRT_BUILD_TENSORRT
+
+#ifndef INFERRT_BUILD_TENSORRT
+#    define INFERRT_BUILD_TENSORRT 0
+#endif
+#ifndef INFERRT_BUILD_ONNX
+#    define INFERRT_BUILD_ONNX 0
+#endif
+#ifndef INFERRT_BUILD_OPENVINO
+#    define INFERRT_BUILD_OPENVINO 0
+#endif
+#ifndef INFERRT_PYTHON_HAS_ENGINE
+#    define INFERRT_PYTHON_HAS_ENGINE 0
+#endif
+
+#if INFERRT_PYTHON_HAS_ENGINE
 #    include "PyImageStream.hpp"
 #endif
 
 namespace irt::python {
+inline void bindBackendFlags(py::module_ &m)
+{
+    m.attr("tensorrt_enabled")    = py::bool_(INFERRT_BUILD_TENSORRT != 0);
+    m.attr("onnxruntime_enabled") = py::bool_(INFERRT_BUILD_ONNX != 0);
+    m.attr("openvino_enabled")    = py::bool_(INFERRT_BUILD_OPENVINO != 0);
+}
+
 inline void bindImageTasks(py::module_ &m)
 {
     py::enum_<irt::model::ModelPrecision>(m, "ModelPrecision")
@@ -22,7 +43,7 @@ inline void bindImageTasks(py::module_ &m)
         .def_readonly("logit", &irt::Classification::logit)
         .def_readonly("score", &irt::Classification::score);
     py::class_<irt::Classifier>(m, "Classifier")
-#if INFERRT_BUILD_TENSORRT
+#if INFERRT_PYTHON_HAS_ENGINE
         .def("stream", [](const irt::Classifier &task, size_t limit, int batch, int wait, int top_k) {
             py::gil_scoped_release release;
             return irt::engine::openStream(task, {limit, batch, std::chrono::milliseconds(wait)}, top_k);
@@ -77,7 +98,7 @@ inline void bindImageTasks(py::module_ &m)
                                         mask.data, owner);
         });
     py::class_<irt::InstanceSegmenter>(m, "InstanceSegmenter")
-#if INFERRT_BUILD_TENSORRT
+#if INFERRT_PYTHON_HAS_ENGINE
         .def("stream", &irt::python::openImageStream<irt::InstanceSegmenter>, py::kw_only(),
              py::arg("max_inflight") = 8, py::arg("batch_size") = 1, py::arg("batch_wait_ms") = 0)
 #endif
@@ -119,7 +140,7 @@ inline void bindImageTasks(py::module_ &m)
         }, py::arg("images").noconvert(), py::kw_only(), py::arg("min_score") = py::none(), py::arg("copy") = true);
 
     py::class_<irt::Detector, std::shared_ptr<irt::Detector>>(m, "Detector")
-#if INFERRT_BUILD_TENSORRT
+#if INFERRT_PYTHON_HAS_ENGINE
         .def("stream", &irt::python::openImageStream<irt::Detector>, py::kw_only(),
              py::arg("max_inflight") = 8, py::arg("batch_size") = 1, py::arg("batch_wait_ms") = 0)
 #endif
