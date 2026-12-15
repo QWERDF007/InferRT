@@ -419,10 +419,14 @@ DinoBuildReport dinoBuildItemsWithViewExtractor(const std::vector<DinoImageItem>
         }
         catch (const irt::Exception &error)
         {
-            if (error.code() != irt::Status::ERROR_INVALID_ARGUMENT && error.code() != irt::Status::ERROR_NOT_IMPLEMENTED)
+            const bool recoverable_input = (error.code() == irt::Status::ERROR_INVALID_ARGUMENT
+                                            || error.code() == irt::Status::ERROR_NOT_IMPLEMENTED);
+            if (!recoverable_input || !control.allow_partial_failures)
             {
                 writer.abort();
-                throw;
+                throw irt::Exception(error.code(), "Failed to index gallery image '%s' (id=%lld): %s",
+                                     dinoPathToUtf8(item.image_path).c_str(),
+                                     static_cast<long long>(item.image_id), error.what());
             }
             report.failed_files.push_back(dinoPathToUtf8(fs::absolute(item.image_path).lexically_normal()));
             report.messages.push_back(std::string("failed: ") + dinoPathToUtf8(item.image_path.filename()) + " -> "
@@ -432,6 +436,14 @@ DinoBuildReport dinoBuildItemsWithViewExtractor(const std::vector<DinoImageItem>
         {
             writer.abort();
             throw;
+        }
+        if (!staged_ok && !control.allow_partial_failures)
+        {
+            writer.abort();
+            throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                                 "Failed to index gallery image '%s' (id=%lld)",
+                                 dinoPathToUtf8(item.image_path).c_str(),
+                                 static_cast<long long>(item.image_id));
         }
         // Only commit an image into the writer once every view and descriptor succeeds.
         if (staged_ok)
@@ -477,6 +489,13 @@ DinoBuildReport dinoBuildItemsWithViewExtractor(const std::vector<DinoImageItem>
     {
         writer.abort();
         throw irt::Exception(irt::Status::INVALID_OPERATION, "Cancelled");
+    }
+
+    if (!control.allow_partial_failures && !report.failed_files.empty())
+    {
+        writer.abort();
+        throw irt::Exception(irt::Status::ERROR_INVALID_ARGUMENT,
+                             "Aborting strict gallery build: %zu failed images", report.failed_files.size());
     }
 
     reportProgress(progress_callback, DinoBuildStage::Quantizing, 0, 0, items.size(), items.size(), items.size(), "finalizing compact arrays");

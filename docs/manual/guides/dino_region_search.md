@@ -58,7 +58,7 @@ auto b = session.search(query, options);
 | --- | --- | --- |
 | `readIndexSummary(index_root)` | 读取 `index.json` 摘要 | 不加载模型或向量数组；区分“元数据缺失”与“JSON 解析失败”。 |
 | `needsRebuild(index_root, config)` | 校验索引兼容性 | 仅比对影响建库特征空间的硬参数；调整动态阈值/Top-K 参数无需重建。 |
-| `build(items_or_dir, config, index_root, ...)` | 图库建库 | 支持显式 `DinoImageItem`（外部 `int64_t image_id`）或目录扫描；局部出错返回 `ready_with_errors=true`。 |
+| `build(items_or_dir, config, index_root, ...)` | 图库建库 | 支持显式 `DinoImageItem`（外部 `int64_t image_id`）或目录扫描；默认 `allow_partial_failures=true` 时局部出错返回 `ready_with_errors=true`，设为 `false`（如 `RegionGallery::build`）时任一图像失败即中止并保留旧代。 |
 | `search(index_root, request, config, ...)` | 区域检索 | 返回候选框、分数、状态（`Completed`/`Incomplete`/`TimedOut`/`Cancelled`/`Failed`）与决策（`RankedOnly`/`Matches`/`NoMatch`）。 |
 | `releaseRuntime(...)` | 旧调用兼容 | 不再执行清理。销毁会话即可释放它所持的资源。 |
 

@@ -2007,3 +2007,164 @@ TEST(DinoRegionSearchBuild, ViewFailureRollsBackPartialImageAndContinues)
 
     fs::remove_all(root);
 }
+
+TEST(DinoRegionSearchBuild, StrictBuildFailurePreservesPreviousPublishedGeneration)
+{
+    namespace fs = std::filesystem;
+    const auto root = fs::path(testing::TempDir()) / "inferrt_dino_strict_build_preserves_gen";
+    fs::remove_all(root);
+    fs::create_directories(root);
+
+    const auto img1    = root / "img1.png";
+    const auto img2    = root / "img2.png";
+    const auto corrupt = root / "corrupt.jpg";
+    cv::Mat    bgr(64, 64, CV_8UC3, cv::Scalar(15, 35, 55));
+    ASSERT_TRUE(cv::imwrite(img1.string(), bgr));
+    ASSERT_TRUE(cv::imwrite(img2.string(), bgr));
+    {
+        std::ofstream bad(corrupt, std::ios::binary);
+        ASSERT_TRUE(bad.is_open());
+        bad << "not-a-valid-jpeg-image";
+    }
+
+    irt::features::DinoRegionSearchConfig config;
+    config.model.weights_file                = "dummy.wts";
+    config.model.encoder_edge                = 32;
+    config.gallery_views.gallery_tile_edges  = {32};
+    config.descriptors.coarse_dimension      = 64;
+    config.descriptors.local_representatives = 64;
+    config.descriptors.quantize_int8         = false;
+    config.runtime.model_runtime             = irt::model::ModelRuntime("cpu");
+
+    const auto extractor = [&](const irt::features::priv::DinoCanonicalImage &,
+                               const std::vector<irt::features::priv::DinoViewPlan> &plans)
+    {
+        std::vector<irt::features::priv::DinoFeatureGrid> grids;
+        grids.reserve(plans.size());
+        for (const auto &plan : plans)
+        {
+            irt::features::priv::DinoFeatureGrid grid;
+            grid.plan       = plan;
+            grid.channels   = 64;
+            const size_t pc = static_cast<size_t>(plan.grid_height) * static_cast<size_t>(plan.grid_width);
+            grid.tokens.assign(pc * 64U, 0.5F);
+            grid.valid_area.assign(pc, 1.0F);
+            grids.push_back(std::move(grid));
+        }
+        return grids;
+    };
+
+    const auto index_dir = root / "index";
+    const auto read_current = [&]()
+    {
+        std::ifstream file(index_dir / "CURRENT", std::ios::binary);
+        EXPECT_TRUE(file.is_open());
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    };
+
+    // 1. Build generation G1 with 2 valid images.
+    const std::vector<irt::features::DinoImageItem> g1_items{{101, img1}, {202, img2}};
+    const auto g1_report = irt::features::priv::dinoBuildItemsWithViewExtractor(
+        g1_items, config, index_dir, "weights-sha", 16, 32, 1U, extractor);
+    EXPECT_FALSE(g1_report.ready_with_errors);
+    EXPECT_EQ(g1_report.image_count, 2U);
+    const std::string g1_current = read_current();
+    ASSERT_FALSE(g1_current.empty());
+    {
+        irt::features::priv::DinoIndexReader reader(index_dir);
+        ASSERT_EQ(reader.images().size(), 2U);
+        EXPECT_EQ(reader.images()[0].image_id, 101);
+        EXPECT_EQ(reader.images()[1].image_id, 202);
+    }
+
+    // 2. Strict build with mixed [valid, corrupt] must throw and preserve G1 completely.
+    const std::vector<irt::features::DinoImageItem> mixed_items{{101, img1}, {303, corrupt}};
+    irt::features::DinoOperationControl             strict_control;
+    strict_control.allow_partial_failures = false;
+    EXPECT_THROW((void)irt::features::priv::dinoBuildItemsWithViewExtractor(
+                     mixed_items, config, index_dir, "weights-sha", 16, 32, 1U, extractor, {}, strict_control),
+                 irt::Exception);
+
+    EXPECT_EQ(read_current(), g1_current);
+    {
+        irt::features::priv::DinoIndexReader reader(index_dir);
+        ASSERT_EQ(reader.images().size(), 2U);
+        EXPECT_EQ(reader.images()[0].image_id, 101);
+        EXPECT_EQ(reader.images()[1].image_id, 202);
+    }
+
+    // 3. Default allow_partial_failures=true still publishes 1 image with ready_with_errors=true.
+    irt::features::DinoOperationControl partial_control;
+    EXPECT_TRUE(partial_control.allow_partial_failures);
+    const auto partial_report = irt::features::priv::dinoBuildItemsWithViewExtractor(
+        mixed_items, config, index_dir, "weights-sha", 16, 32, 1U, extractor, {}, partial_control);
+    EXPECT_TRUE(partial_report.ready_with_errors);
+    EXPECT_EQ(partial_report.image_count, 1U);
+    EXPECT_EQ(partial_report.failed_image_count, 1U);
+    EXPECT_NE(read_current(), g1_current);
+    {
+        irt::features::priv::DinoIndexReader reader(index_dir);
+        ASSERT_EQ(reader.images().size(), 1U);
+        EXPECT_EQ(reader.images()[0].image_id, 101);
+    }
+
+    fs::remove_all(root);
+}
+
+TEST(DinoRegionSearchBuild, StrictBuildWithRealWeightsPreservesPreviousPublishedGeneration)
+{
+    namespace fs = std::filesystem;
+    const char *weights = std::getenv("ROI_DINO_WEIGHTS");
+    if (!weights)
+    {
+        weights = std::getenv("INFERRT_DINO_SESSION_WEIGHTS");
+    }
+    if (!weights)
+    {
+        GTEST_SKIP() << "Set ROI_DINO_WEIGHTS or INFERRT_DINO_SESSION_WEIGHTS for real-weights strict build test";
+    }
+
+    const auto root = fs::path(testing::TempDir()) / "inferrt_dino_strict_real_weights";
+    fs::remove_all(root);
+    fs::create_directories(root);
+
+    const auto img1    = root / "img1.png";
+    const auto img2    = root / "img2.png";
+    const auto missing = root / "missing.png";
+    cv::Mat    bgr(128, 128, CV_8UC3);
+    cv::RNG(7).fill(bgr, cv::RNG::UNIFORM, 0, 255);
+    ASSERT_TRUE(cv::imwrite(img1.string(), bgr));
+    ASSERT_TRUE(cv::imwrite(img2.string(), bgr));
+
+    auto cfg = sessionConfig(weights);
+    const auto index_dir = root / "index";
+    const auto read_current = [&]()
+    {
+        std::ifstream file(index_dir / "CURRENT", std::ios::binary);
+        EXPECT_TRUE(file.is_open());
+        return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    };
+
+    const auto g1_report = irt::features::DinoRegionSearch::build(
+        std::vector<irt::features::DinoImageItem>{{11, img1}, {22, img2}}, cfg, index_dir);
+    ASSERT_FALSE(g1_report.ready_with_errors);
+    ASSERT_EQ(g1_report.image_count, 2U);
+    const std::string g1_current = read_current();
+
+    irt::features::DinoOperationControl strict_control;
+    strict_control.allow_partial_failures = false;
+    EXPECT_THROW((void)irt::features::DinoRegionSearch::build(
+                     std::vector<irt::features::DinoImageItem>{{11, img1}, {33, missing}}, cfg, index_dir, {},
+                     strict_control),
+                 irt::Exception);
+
+    EXPECT_EQ(read_current(), g1_current);
+    {
+        irt::features::priv::DinoIndexReader reader(index_dir);
+        ASSERT_EQ(reader.images().size(), 2U);
+        EXPECT_EQ(reader.images()[0].image_id, 11);
+        EXPECT_EQ(reader.images()[1].image_id, 22);
+    }
+
+    fs::remove_all(root);
+}

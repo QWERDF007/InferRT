@@ -39,10 +39,9 @@ struct RegionGallery::Impl
             items.reserve(impl->images.size());
             for (const auto &[id, path] : impl->images)
                 items.push_back({id, path});
-            auto report = DinoRegionSearch::build(items, config, index_dir);
-            if (report.ready_with_errors)
-                throw Exception(Status::ERROR_INTERNAL, "Published partial gallery with %zu failed images",
-                                report.failed_image_count);
+            DinoOperationControl control;
+            control.allow_partial_failures = false;
+            (void)DinoRegionSearch::build(items, config, index_dir, {}, control);
         }
         impl->session.loadIndex(index_dir);
         return impl;

@@ -37,6 +37,9 @@ namespace irt::features {
 struct DinoOperationControl
 {
     std::function<bool()> cancelled{};
+    /// true: 保留旧静态建库行为，跳过单图解码/参数错误并继续发布其余图片（report.ready_with_errors=true）；
+    /// false: 严格事务模式，任一图片失败立即 abort 且绝不调用 publish()，保持旧代不变。
+    bool                  allow_partial_failures{true};
 };
 
 /** @brief 查询完成状态。 */

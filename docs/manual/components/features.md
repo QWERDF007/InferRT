@@ -172,6 +172,6 @@ auto selectObject(const cv::Mat &image)
 
 ## Python 区域图库
 
-`RegionGallery.build(weights, profile, images, index)` 接受 JSON 配置正文、整数 ID 到图像路径的字典和索引目录。用相同参数 open，调用 `query = gallery.encode(image, roi=(x, y, width, height))` 后可重复 find。设置 `exclude="roi"` 或 `"image"` 时传 source_id。检查响应 status 后再使用 results，Python bbox 为 xywh，to_json 沿用区域检索协议的角点。完整用例见 `tests/python/test_dino_gallery.py`。
+`RegionGallery.build(weights, profile, images, index)` 接受 JSON 配置正文、整数 ID 到图像路径的字典和索引目录；任一图像失败时中止建库且不发布半成品代，保留先前已发布的索引代。用相同参数 open，调用 `query = gallery.encode(image, roi=(x, y, width, height))` 后可重复 find。设置 `exclude="roi"` 或 `"image"` 时传 source_id。检查响应 status 后再使用 results，Python bbox 为 xywh，to_json 沿用区域检索协议的角点。完整用例见 `tests/python/test_dino_gallery.py`。
 
 已知候选框可使用 `PatchGallery(weights, method)`，method 可选 stretch、letterbox、crop。分别用 add(image, boxes, ids) 建库、encode(image, boxes) 生成查询、search(query, top_k) 按查询行返回命中。整图精确检索 `ImageGallery` 与裁剪后 `RoiGallery`（均提供 `len(gallery)` 及 C++ `size()`、`save`/`open`）见 [search](search.md)，检测-裁剪-编码-检索组合任务在 C++ 归属 [task](task.md)（`InferRT::task`）。

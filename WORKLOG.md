@@ -54,6 +54,25 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-15 — 执行 WP1（GAP-01）：修复 DINO 严格建库失败提前发布，守住“失败保旧代”
+
+1. **目标**　按照 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) WP1 修复 `GAP-01`（P0），确保 `RegionGallery::build` 等严格建库在任一图像加载/编码失败时立即中止并保留已有活动代，不再调用 `writer.finish()` / `publish()` 覆盖 `CURRENT`。
+2. **当前状态**
+   - **已完成**：
+     - `DinoOperationControl`（[DinoRegionSearch.hpp](src/features/include/inferrt/features/DinoRegionSearch.hpp)）新增 `bool allow_partial_failures{true}`，默认保留旧静态建库与 CLI 的容错语义。
+     - `dinoBuildItemsWithViewExtractor`（[DinoEngine.cpp](src/features/priv/dino/DinoEngine.cpp)）在 `!control.allow_partial_failures` 时对单图异常、非 `staged_ok` 及 `writer.finish()` 前非空 `failed_files` 均执行 `writer.abort()` 并抛 `irt::Exception`，确保绝不触达 `generation_->publish()`。
+     - `RegionGallery::Impl::create`（[RegionGallery.cpp](src/features/RegionGallery.cpp)）显式传入 `control.allow_partial_failures = false`，移除事后 `if (report.ready_with_errors)` 抛错。
+     - 同步更新 [features.md](docs/manual/components/features.md) 与 [dino_region_search.md](docs/manual/guides/dino_region_search.md)；新增 C++ 单测与 Python 跨进程回归测试。
+   - **未完成**：WP2–WP6 尚未实施；未在本轮重跑非 `features`/非 `dino_gallery` 预设与 Linux 矩阵（标记未验证）。
+3. **验证证据**（Windows Release、`build/full`、`D:/Software/anaconda3/envs/py312/python.exe`、RTX 4060）
+   - **TDD 红灯复现**：修改生产代码前，Python 新增 `test_region_gallery_failed_rebuild_preserves_previous_generation_across_process` 失败（`AssertionError: CURRENT changed after failed strict build`）；C++ 新增 `DinoRegionSearchBuild.StrictBuildFailurePreservesPreviousPublishedGeneration` 失败（未抛异常，`CURRENT` 切换至新代且 `reader.images().size() == 1`）。
+   - **构建**：`cmake --build build/full --config Release --target inferrt_features inferrt_test_features inferrt_model_py inferrt_sample_dino_region_search --parallel` 退出码 `0`。
+   - **C++ 测试**：`ROI_DINO_WEIGHTS=F:/models/dinov3/dinov3_vits16.wts` 下 `inferrt_test_features.exe --gtest_filter="*DinoRegion*StrictBuild*:*DinoRegion*"` **52 passed / 2 skipped（需 `INFERRT_DINO_SESSION_WEIGHTS`）/ 0 failed**（含合成与真实权重严格建库保旧代测试）；`ctest --test-dir build/full -C Release -R '^inferrt_test_features$' --output-on-failure` **1/1 passed**。
+   - **Python 集成**：`pytest tests/python/test_dino_gallery.py --inferrt-build-dir=build/full --inferrt-strict-skips -v` **6 passed / 0 failed / 0 skipped**（含 `test_region_gallery_failed_rebuild_preserves_previous_generation_across_process` 跨进程复开校验；LF 规范化后复跑该新增用例 **1 passed**）。
+   - **门禁与文档**：`tools/quality_gates.py` `finding_count=0`；`tools/build_docs.py --check-sync` 退出码 `0`；`git diff --check` 退出码 `0`。
+   - **未验证**：Linux 平台、`cpu-search` 等其余预设及 WP2–WP6 对应范围。
+4. **下一步**　按 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) 顺序进入 **WP2（P1）**：修复 `TaskStream` 并发关闭、取消状态机、准入克隆与图库快照固定（`GAP-02` / `GAP-03` / `GAP-06` / `GAP-11` / `GAP-12`）。
+
 ### 2026-12-15 — 按重构方案完成 M0-M4 与非破坏性 M5 重构、优化及文档对齐
 
 1. **目标**　对照 [docs/重构方案.md](docs/重构方案.md) 与 [docs/architecture-review.md](docs/architecture-review.md) 完成 M0–M4 缺陷修复、架构分层解耦（新增 `InferRT::task` 与纯 CPU 引擎支持）、C++/Python 统一图库与半开矩形契约对齐、实证性能优化、8 组统一基准入口 `inferrt-benchmark`、非破坏性 M5 清理及文档/AOCI 对齐。

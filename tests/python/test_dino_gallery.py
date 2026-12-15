@@ -96,3 +96,75 @@ def test_patch_gallery_preserves_query_rows(repo_root, build_dir, model_root, tm
     restored = irt.PatchGallery(weights, "stretch")
     restored.load(path)
     assert [row[0].roi_id for row in restored.search(query, top_k=1)] == [101, 100]
+
+
+@pytest.mark.integration
+def test_region_gallery_failed_rebuild_preserves_previous_generation_across_process(
+    repo_root, build_dir, model_root, tmp_path
+):
+    import subprocess
+    import sys
+    import cv2
+    from helpers.vision import ensure_module_path
+    ensure_module_path(build_dir)
+    import inferrt as irt
+
+    weights = require_file(model_root / "dinov3/dinov3_vits16.wts", "DINOv3 S16")
+    profile = (repo_root / "samples/features/dino_region_search/profiles/dinov3_vits16.json").read_text("utf8")
+    shape2 = repo_root / "assets/pics/shape2.jpg"
+    bus = repo_root / "assets/pics/bus.jpg"
+    index = tmp_path / "gallery"
+
+    frame = cv2.imread(str(shape2))
+    gallery = irt.RegionGallery.build(weights, profile, {1: shape2, 2: bus}, index)
+    query = gallery.encode(frame, roi=(949, 75, 460, 163))
+    baseline = gallery.find(query, top_k=5)
+    assert baseline.status == irt.RegionStatus.Completed and baseline.results
+    baseline_hits = [[int(r.image_id), [float(v) for v in r.bbox], float(r.score)] for r in baseline.results]
+    bus_frame = cv2.imread(str(bus))
+    bus_query = gallery.encode(bus_frame, roi=(50, 200, 300, 300))
+    bus_baseline = gallery.find(bus_query, top_k=5)
+    assert bus_baseline.status == irt.RegionStatus.Completed
+    assert any(r.image_id == 2 for r in bus_baseline.results)
+    current_before = (index / "CURRENT").read_text("utf8")
+    del gallery, frame, query, bus_frame, bus_query
+
+    corrupt = tmp_path / "corrupt.jpg"
+    corrupt.write_bytes(b"corrupt-non-image-payload")
+    with pytest.raises(Exception):
+        irt.RegionGallery.build(weights, profile, {1: shape2, 2: corrupt}, index)
+
+    child_script = f"""
+import json
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(repo_root / 'tests' / 'python')!r})
+from helpers.vision import ensure_module_path
+ensure_module_path(Path({str(build_dir)!r}))
+import cv2
+import inferrt as irt
+
+index = Path({str(index)!r})
+assert (index / "CURRENT").read_text("utf8") == {current_before!r}, "CURRENT changed after failed strict build"
+reopened = irt.RegionGallery.open(
+    Path({str(weights)!r}),
+    {profile!r},
+    {{1: Path({str(shape2)!r}), 2: Path({str(bus)!r})}},
+    index,
+)
+assert len(reopened) == 2
+frame = cv2.imread({str(shape2)!r})
+q = reopened.encode(frame, roi=(949, 75, 460, 163))
+res = reopened.find(q, top_k=5)
+assert res.status == irt.RegionStatus.Completed
+hits = [[int(r.image_id), [float(v) for v in r.bbox], float(r.score)] for r in res.results]
+expected = json.loads({json.dumps(baseline_hits)!r})
+assert hits == expected, f"{{hits}} != {{expected}}"
+bus_frame = cv2.imread({str(bus)!r})
+bus_q = reopened.encode(bus_frame, roi=(50, 200, 300, 300))
+bus_res = reopened.find(bus_q, top_k=5)
+assert bus_res.status == irt.RegionStatus.Completed
+assert any(r.image_id == 2 for r in bus_res.results)
+"""
+    proc = subprocess.run([sys.executable, "-c", child_script], capture_output=True, text=True)
+    assert proc.returncode == 0, f"subprocess failed:\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
