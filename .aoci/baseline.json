@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-02T01:06:15Z",
-  "updated_at": "2026-12-16T07:15:52Z",
+  "updated_at": "2026-12-16T07:29:05Z",
   "files": {
     ".clang-format": {
       "role": "index",
@@ -335,15 +335,15 @@
     },
     "WORKLOG.md": {
       "role": "index",
-      "sha256": "3f0c9614924ab087cd8cceeb43873b096a6709338d9405119ad10a083ffc860a",
-      "size": 379788,
-      "normalized_sha256": "3f0c9614924ab087cd8cceeb43873b096a6709338d9405119ad10a083ffc860a"
+      "sha256": "d86f449957ffe6928e7939fc82dd46adaac5e3f7a592595fc6749476c5725d40",
+      "size": 383426,
+      "normalized_sha256": "d86f449957ffe6928e7939fc82dd46adaac5e3f7a592595fc6749476c5725d40"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "ac7cc0c10cceb051e0b0efaf413da4491f8339712699b6f4080f534177ae42cc",
-      "size": 263144,
-      "normalized_sha256": "ac7cc0c10cceb051e0b0efaf413da4491f8339712699b6f4080f534177ae42cc"
+      "sha256": "96c4afc5def46d48209040479a8d7857506bba414f836e7e30eb53d33f10acab",
+      "size": 263173,
+      "normalized_sha256": "96c4afc5def46d48209040479a8d7857506bba414f836e7e30eb53d33f10acab"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -4457,9 +4457,9 @@
     },
     "src/search/priv/ImageSearchImpl.cpp": {
       "role": "index",
-      "sha256": "2738dd4b29e7be8b36a0b3a584ef1f8fb6bcc803ede8204d0fa92aa28e89492b",
-      "size": 25026,
-      "normalized_sha256": "2738dd4b29e7be8b36a0b3a584ef1f8fb6bcc803ede8204d0fa92aa28e89492b"
+      "sha256": "0d694824541e282b98d50ed7891e5d2aa4e9690172d3804a97ca038ed18f0e84",
+      "size": 24868,
+      "normalized_sha256": "0d694824541e282b98d50ed7891e5d2aa4e9690172d3804a97ca038ed18f0e84"
     },
     "src/search/priv/ImageSearchImpl.hpp": {
       "role": "index",
@@ -4469,9 +4469,9 @@
     },
     "src/search/priv/RoiSearchImpl.cpp": {
       "role": "index",
-      "sha256": "00f10ce82288c86d902c39fea841439e75068b011cf7960c2de2b9e5c176d5e6",
-      "size": 25344,
-      "normalized_sha256": "00f10ce82288c86d902c39fea841439e75068b011cf7960c2de2b9e5c176d5e6"
+      "sha256": "1fc9e4b1c32dc33c31897af9d9429ef19dc69475c38ef0246cd1488382a2aa77",
+      "size": 25253,
+      "normalized_sha256": "1fc9e4b1c32dc33c31897af9d9429ef19dc69475c38ef0246cd1488382a2aa77"
     },
     "src/search/priv/RoiSearchImpl.hpp": {
       "role": "index",
