@@ -92,7 +92,11 @@ inline void bindEngineStreamTypes(py::module_ &m)
         .def_readonly("cancelled_requests", &Metrics::cancelled_requests)
         .def_readonly("timed_out_requests", &Metrics::timed_out_requests)
         .def_readonly("queued_requests", &Metrics::queued_requests)
-        .def_readonly("inflight_batches", &Metrics::inflight_batches);
+        .def_readonly("inflight_batches", &Metrics::inflight_batches)
+        .def_readonly("pinned_memory_capacity_bytes", &Metrics::pinned_memory_capacity_bytes)
+        .def_readonly("device_arena_bytes", &Metrics::device_arena_bytes)
+        .def_readonly("d2h_bytes", &Metrics::d2h_bytes)
+        .def_readonly("materialized_bytes", &Metrics::materialized_bytes);
     bindImageStream<Classifications>(m, "ClassificationStream", "ClassificationRequest");
     bindImageStream<Detections>(m, "DetectionStream", "DetectionRequest");
     bindImageStream<Instances>(m, "InstanceStream", "InstanceRequest");

@@ -54,6 +54,27 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — B2：修正 CPU 锁页容量语义、暴露 `EngineMetrics` 资源字段并接入 `benchmark_suites.py`
+
+1. **目标**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) **Step 2（B2）** 修正 [InferenceEngine.cpp](src/engine/InferenceEngine.cpp) 在 CPU 普通内存路径误将 `TicketPool::capacityBytes()` 记为 `pinned_memory_capacity_bytes` 的问题，补齐 [PyImageStream.hpp](src/python/PyImageStream.hpp) 与 [_streams.pyi](src/python/_streams.pyi) 中 `EngineMetrics` 缺失的 4 个已有 C++ 资源字节字段，并在 [benchmark_suites.py](tools/benchmark_suites.py) `run_runtime` `stream` 路径退出 `with` 块前采样真实 `pinned_memory_mb` 等指标，按 TDD 先红后绿在 [test_image_stream.py](tests/python/test_image_stream.py) 与 [test_benchmark_suites.py](tests/tools/test_benchmark_suites.py) 固化回归。
+2. **当前状态**
+   - **已完成**：
+     - [InferenceEngine.cpp](src/engine/InferenceEngine.cpp)（L446）：将 `resources.pinned_memory_capacity_bytes` 修正为 `use_pinned_memory ? resources.ticket_pool->capacityBytes() : 0U`。
+     - [PyImageStream.hpp](src/python/PyImageStream.hpp)（L87–99）与 [_streams.pyi](src/python/_streams.pyi)（L23–36）：为 `EngineMetrics` 补齐 `pinned_memory_capacity_bytes`、`device_arena_bytes`、`d2h_bytes`、`materialized_bytes` 只读绑定及类型存根。
+     - [benchmark_suites.py](tools/benchmark_suites.py)（`run_runtime`）：在退出 `with task_obj.stream(...) as stream:` 之前读取 `stream.metrics()`，报告 `pinned_memory_mb`、`device_arena_mb`、`d2h_bytes`、`materialized_bytes` 并把 `pinned_memory_mb` 加入 `cols`（`direct`/`batch`/`engine-cpp` 保持 `None`）。
+     - [test_image_stream.py](tests/python/test_image_stream.py) 与 [test_benchmark_suites.py](tests/tools/test_benchmark_suites.py)：补充 `EngineMetrics` 资源字节断言（区分 CUDA `> 0` 与 CPU `== 0`）与 `test_runtime_stream_records_pinned_memory_and_copy_bytes` 回归，完成先红后绿验证。
+   - **未完成**：C1–C4 冗余 I/O 清理尚未在本轮实施。
+3. **验证证据**（2026-12-16，Windows x64 + RTX 4060 + MSVC Release + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - TDD 红灯复现：改动生产代码前运行 `test_detector_and_segmenter_streams_on_external_graphs` → `AttributeError: 'inferrt_model_py.EngineMetrics' object has no attribute 'pinned_memory_capacity_bytes'`；`test_runtime_stream_records_pinned_memory_and_copy_bytes` → `assert None == 2.0`。
+   - `build/full`：`cmake --build build/full --config Release --target inferrt_engine inferrt_task inferrt_test_engine inferrt_test_task inferrt_model_py inferrt_search_py --parallel` 编译通过（`build/full/bin/inferrt/_streams.pyi` 已同步）；`inferrt_test_engine.exe` → `175 Passed, 1 Skipped`（`UsesMultipleDevicesWhenAvailable`，单卡跳过）；`inferrt_test_task.exe` → `9/9 Passed`；`pytest -p no:cacheprovider tests/python/test_image_stream.py tests/python/test_engine_cache.py --inferrt-build-dir=build/full --inferrt-strict-skips -v` → `14 passed in 37.23s (0 skipped)`；`pytest -p no:cacheprovider tests/tools/ -v` → `137 passed, 1 skipped, 6 subtests passed in 46.79s`。
+   - `build/cpu-search`：`cmake --build build/cpu-search --config Release --target inferrt_engine inferrt_task inferrt_test_engine inferrt_test_task inferrt_image_py inferrt_search_py --parallel` 编译通过；`ctest --test-dir build/cpu-search -C Release --output-on-failure` → `13/13 Passed (92.08s，含 inferrt_package_relocation)`；`pytest -p no:cacheprovider tests/python/test_image_stream.py --inferrt-build-dir=build/cpu-search --inferrt-strict-skips -v` → `9 passed in 0.69s (0 skipped)`（验证 CPU 路径 `pinned_memory_capacity_bytes == 0`）。
+   - 真机 `runtime` CLI 验证（`build/full`）：
+     - `encoder`（`dinov3_vits16.wts`, `--batch-size 4`）：`stream` 报告 `pinned_memory_mb=4.60546875`, `device_arena_mb=2.302734375`, `d2h_bytes=141312`, `materialized_bytes=141312`, `parity_ok=True`。
+     - `detector`（`yolov8n.engine`, `--batch-size 1`；注：静态 batch=1 裸 `.engine` 不接受 `--batch-size 4`）：`stream` 报告 `pinned_memory_mb=14.75830078125`, `device_arena_mb=7.379150390625`, `d2h_bytes=64915200`, `materialized_bytes=64915200`, `parity_ok=True`。
+   - 门禁与格式：`tools/quality_gates.py` → `finding_count: 0`；`tools/build_docs.py --check-sync` 与 `git diff --check` 均通过（退出码 `0`），`CMakeLists.txt` 保持 `VERSION 0.4.0`。
+   - **未验证**：多卡 GPU 与 Linux CI 环境未在本机运行。
+4. **下一步**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) 继续执行 **Step 3（C1）**。
+
 ### 2026-12-16 — B1：修复 `index` 基准 `Recall@K` 退化、Faiss `-1` 负下标陷阱与计时边界
 
 1. **目标**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) **Step 1（B1）** 修复 [benchmark_suites.py](tools/benchmark_suites.py) `run_index` 中 `top_k >= gallery_size` 静默截断导致的 `Recall@K` 退化、Faiss `-1` 缺失占位导致的 Python 负下标误判，以及 `exact-numpy`/`faiss` 与 `gallery-cpu`/`gallery-gpu` 输入、查询模式和原始结果停表边界不对齐的问题；通过 TDD 先红后绿在 [test_benchmark_suites.py](tests/tools/test_benchmark_suites.py) 固化回归。

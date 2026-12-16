@@ -972,3 +972,73 @@ def test_index_quality_metrics_treats_faiss_minus_one_as_miss() -> None:
         suites._index_quality_metrics(exact_scores, [[-2]], top_k=1)
     with pytest.raises(ValueError, match="Out-of-range ID"):
         suites._index_quality_metrics(exact_scores, [[3]], top_k=1)
+
+
+def test_runtime_stream_records_pinned_memory_and_copy_bytes(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+
+    suites = _import_benchmark_suites()
+
+    class FakeMetrics:
+        pinned_memory_capacity_bytes = 2 * 1024 * 1024
+        device_arena_bytes = 4 * 1024 * 1024
+        d2h_bytes = 1024
+        materialized_bytes = 512
+
+    class FakeRequest:
+        def __init__(self, value) -> None:
+            self._value = value
+
+        def result(self):
+            return self._value
+
+    class FakeStream:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.closed = True
+
+        def submit(self, frame):
+            return FakeRequest(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+
+        def metrics(self):
+            assert not self.closed, "metrics() must be sampled before exiting with-block/close()"
+            return FakeMetrics()
+
+    class FakeEncoder:
+        @staticmethod
+        def load(*args, **kwargs):
+            return FakeEncoder()
+
+        def __call__(self, frame):
+            return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+        def stream(self, **kwargs):
+            return FakeStream()
+
+    monkeypatch.setitem(sys.modules, "inferrt", type("FakeSdk", (), {"__file__": __file__, "Encoder": FakeEncoder}))
+    out_dir = tmp_path / "runtime_pinned"
+    rc = suites.run_group(
+        "runtime",
+        [
+            "--task", "encoder",
+            "--model", "dinov3_vits16",
+            "--weights", str(tmp_path / "w.wts"),
+            "--methods", "stream",
+            "--batch-size", "2",
+            "--warmup", "1",
+            "--repeats", "1",
+            "--image-size", "32",
+            "--output", str(out_dir),
+        ],
+    )
+    assert rc == 0
+    entry = json.loads((out_dir / "runtime.json").read_text(encoding="utf-8"))["methods"]["stream"]
+    assert entry["pinned_memory_mb"] == pytest.approx(2.0)
+    assert entry["device_arena_mb"] == pytest.approx(4.0)
+    assert entry["d2h_bytes"] == 1024
+    assert entry["materialized_bytes"] == 512

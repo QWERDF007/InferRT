@@ -443,7 +443,7 @@ void InferenceEngine::Impl::start()
         resources.ticket_pool = std::make_unique<TicketPool>(
             config_, pipeline_, resources.slots.front()->output_host_capacity_bytes, use_pinned_memory,
             input_batch_capacity);
-        resources.pinned_memory_capacity_bytes = resources.ticket_pool->capacityBytes();
+        resources.pinned_memory_capacity_bytes = use_pinned_memory ? resources.ticket_pool->capacityBytes() : 0U;
         resources.max_inflight_batches
             = config_.execution_slots + config_.cpu_preprocess_workers + config_.cpu_postprocess_workers;
         resources.stage_workers = std::make_unique<EngineStageWorkers>(

@@ -29,6 +29,10 @@ class EngineMetrics:
     timed_out_requests: Final[int]
     queued_requests: Final[int]
     inflight_batches: Final[int]
+    pinned_memory_capacity_bytes: Final[int]
+    device_arena_bytes: Final[int]
+    d2h_bytes: Final[int]
+    materialized_bytes: Final[int]
 
 class _Request(Generic[_T]):
     @property

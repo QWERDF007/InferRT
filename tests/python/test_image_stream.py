@@ -264,6 +264,15 @@ def test_detector_and_segmenter_streams_on_external_graphs(sdk, tmp_path):
 
     metrics = asyncio.run(run_seg())
     assert metrics.completed_requests == 1
+    is_cuda = segmenter.execution_summary["device"].startswith("cuda")
+    assert isinstance(metrics.pinned_memory_capacity_bytes, int)
+    if is_cuda:
+        assert metrics.pinned_memory_capacity_bytes > 0
+    else:
+        assert metrics.pinned_memory_capacity_bytes == 0
+    assert isinstance(metrics.device_arena_bytes, int) and metrics.device_arena_bytes >= 0
+    assert isinstance(metrics.d2h_bytes, int) and metrics.d2h_bytes >= 0
+    assert isinstance(metrics.materialized_bytes, int) and metrics.materialized_bytes > 0
 
 
 @pytest.mark.integration

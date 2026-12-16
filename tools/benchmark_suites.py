@@ -800,6 +800,7 @@ def run_features(argv: list[str]) -> int:
         "requested_precision",
         "compute_precision",
         "workspace_bytes",
+        "pinned_memory_mb",
         "timing_boundary",
     ]
     return write_report(args.output, "features", [n for n, _ in specs], results, failures, cols)
@@ -1263,6 +1264,10 @@ def run_runtime(argv: list[str]) -> int:
                 continue
 
             task_obj, load_ms = _load_task()
+            pinned_memory_mb: float | None = None
+            device_arena_mb: float | None = None
+            d2h_bytes: int | None = None
+            materialized_bytes: int | None = None
             times: list[float] = []
             parity_ok = True
             parity_reason: str | None = None
@@ -1323,6 +1328,20 @@ def run_runtime(argv: list[str]) -> int:
                         else:
                             for sample_out in outs:
                                 _record_compare(sample_out)
+                    if hasattr(stream, "metrics"):
+                        m = stream.metrics()
+                        pinned_cap = getattr(m, "pinned_memory_capacity_bytes", None)
+                        if isinstance(pinned_cap, int) and not isinstance(pinned_cap, bool):
+                            pinned_memory_mb = float(pinned_cap) / (1024.0 * 1024.0)
+                        arena_cap = getattr(m, "device_arena_bytes", None)
+                        if isinstance(arena_cap, int) and not isinstance(arena_cap, bool):
+                            device_arena_mb = float(arena_cap) / (1024.0 * 1024.0)
+                        d2h_val = getattr(m, "d2h_bytes", None)
+                        if isinstance(d2h_val, int) and not isinstance(d2h_val, bool):
+                            d2h_bytes = int(d2h_val)
+                        mat_val = getattr(m, "materialized_bytes", None)
+                        if isinstance(mat_val, int) and not isinstance(mat_val, bool):
+                            materialized_bytes = int(mat_val)
 
             stats = latency_stats(times)
             parity_status: Literal["passed", "failed", "not_verified"] = "passed" if parity_ok else "failed"
@@ -1337,11 +1356,15 @@ def run_runtime(argv: list[str]) -> int:
                 "parity_reason": parity_reason,
                 "max_abs_diff": None if has_uncomparable else max_abs_diff,
                 "throughput_img_s": float(items_per_iter * 1000.0 / stats["mean_ms"]) if stats["mean_ms"] > 0 else 0.0,
+                "device_arena_mb": device_arena_mb,
+                "d2h_bytes": d2h_bytes,
+                "materialized_bytes": materialized_bytes,
                 **_resource_fields(
                     dev_str,
                     req_prec_str,
                     comp_prec_str,
                     "host_e2e",
+                    pinned_memory_mb=pinned_memory_mb,
                     vram_device_id=_parse_device_id(dev_str),
                     workspace_bytes=workspace_bytes,
                 ),
@@ -1363,6 +1386,7 @@ def run_runtime(argv: list[str]) -> int:
         "requested_precision",
         "compute_precision",
         "workspace_bytes",
+        "pinned_memory_mb",
         "timing_boundary",
     ]
     return write_report(args.output, "runtime", methods, results, failures, cols)
