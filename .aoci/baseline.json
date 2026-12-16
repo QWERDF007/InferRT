@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-02T01:06:15Z",
-  "updated_at": "2026-12-16T01:10:18Z",
+  "updated_at": "2026-12-16T02:15:49Z",
   "files": {
     ".clang-format": {
       "role": "index",
@@ -335,15 +335,15 @@
     },
     "WORKLOG.md": {
       "role": "index",
-      "sha256": "1674d43ef807ba2d4aed1fbab173ed22b5edb0e3b57ebf330ec545a8e4a73c82",
-      "size": 334237,
-      "normalized_sha256": "1674d43ef807ba2d4aed1fbab173ed22b5edb0e3b57ebf330ec545a8e4a73c82"
+      "sha256": "e960e1221a2665eb3c036825bd71fe7074bed41e08bdfbfb29cd79d4bf61aa66",
+      "size": 338545,
+      "normalized_sha256": "e960e1221a2665eb3c036825bd71fe7074bed41e08bdfbfb29cd79d4bf61aa66"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "7394dbf843942d96d85018ae6182b8a256a487a00f308676a09f91f704674a80",
-      "size": 261636,
-      "normalized_sha256": "7394dbf843942d96d85018ae6182b8a256a487a00f308676a09f91f704674a80"
+      "sha256": "09ddf29b1a3f86aea9671fccab69a964088be5dfd8d5f5911e70ddfb9951d458",
+      "size": 261704,
+      "normalized_sha256": "09ddf29b1a3f86aea9671fccab69a964088be5dfd8d5f5911e70ddfb9951d458"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -2549,9 +2549,9 @@
     },
     "src/features/RoiFeatureEncoder.cpp": {
       "role": "index",
-      "sha256": "ce7b08c631aa4d29d2ffa354f40af1a497cfefbfbfa37fc0b5350e3802758243",
-      "size": 20368,
-      "normalized_sha256": "ce7b08c631aa4d29d2ffa354f40af1a497cfefbfbfa37fc0b5350e3802758243"
+      "sha256": "91544aef4ff3d647a727b0c7bcc33421f08df2f81c359772e9ea25c18c9fe39b",
+      "size": 20640,
+      "normalized_sha256": "91544aef4ff3d647a727b0c7bcc33421f08df2f81c359772e9ea25c18c9fe39b"
     },
     "src/features/RoiSearch.cpp": {
       "role": "index",
@@ -3749,9 +3749,9 @@
     },
     "src/model/priv/ImageSession.cpp": {
       "role": "index",
-      "sha256": "1bd2b97b85382299d074dad9bfff2136e52b208d5bbf7d1c2967cd78962bb94b",
-      "size": 10712,
-      "normalized_sha256": "1bd2b97b85382299d074dad9bfff2136e52b208d5bbf7d1c2967cd78962bb94b"
+      "sha256": "86a13ad00fab60795701b1a150c3b93c19fb9c50d26386a57bf78c0a7afd6dbb",
+      "size": 10918,
+      "normalized_sha256": "86a13ad00fab60795701b1a150c3b93c19fb9c50d26386a57bf78c0a7afd6dbb"
     },
     "src/model/priv/ImageSession.hpp": {
       "role": "index",
@@ -5135,9 +5135,9 @@
     },
     "tests/features/TestImageFeatureEncoder.cpp": {
       "role": "observe",
-      "sha256": "464b1fbbb5dd0d29e1ffdee065e079649e6db713a2b9191474a8404047e2c3df",
-      "size": 10905,
-      "normalized_sha256": "464b1fbbb5dd0d29e1ffdee065e079649e6db713a2b9191474a8404047e2c3df"
+      "sha256": "f131a45a0a3b6530a5a91b8c195874208e95e64fb691b047722e68c05f81bf21",
+      "size": 14944,
+      "normalized_sha256": "f131a45a0a3b6530a5a91b8c195874208e95e64fb691b047722e68c05f81bf21"
     },
     "tests/features/TestPatchIndexIntegrity.cpp": {
       "role": "observe",
@@ -5207,9 +5207,9 @@
     },
     "tests/model/TestImageSession.cpp": {
       "role": "observe",
-      "sha256": "3a0b757fa0d60923ed2c4d1cf5d4e46d3d2aaef5d3205db195c43c45839a67f5",
-      "size": 8186,
-      "normalized_sha256": "3a0b757fa0d60923ed2c4d1cf5d4e46d3d2aaef5d3205db195c43c45839a67f5"
+      "sha256": "5d72e96a2aca2133ef2bf334e873411323488625fdad18c1dbd31c7b58cb0d5a",
+      "size": 12014,
+      "normalized_sha256": "5d72e96a2aca2133ef2bf334e873411323488625fdad18c1dbd31c7b58cb0d5a"
     },
     "tests/model/TestInstances.cpp": {
       "role": "observe",
