@@ -54,6 +54,21 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — D4：补齐 3 项历史优化同条件前后实测对照并归档 §7.1
+
+1. **目标**　按 [docs/0.4.0-M4验收收口与基准补齐方案.md](docs/0.4.0-M4验收收口与基准补齐方案.md) **Step 4（D4）** 在不修改主工作树生产代码的前提下，基于隔离克隆回溯 `PoseSearch` 粗层掩膜缩窗（`6797ea9` vs `6af798a`）、`ClusteringDistanceAvx2` 四路 AVX2 核（`HEAD` 纯标量 vs `HEAD` AVX2）与 `BezierFit`/`BSplineInterp` 分块 Householder QR（`9e3ab4c` vs `7d013d4`）的同硬件、同输入、同精度前后实测对照，并同步归档至 [architecture-review.md](docs/architecture-review.md) §7.1；至此 [docs/0.4.0-M4验收收口与基准补齐方案.md](docs/0.4.0-M4验收收口与基准补齐方案.md) **D1–D4** 在 Windows 单卡全部闭环。
+2. **当前状态**
+   - **已完成**：
+     - 分别构建 `6af798a`（`cpu-vision + py312`）、`7d013d4`（`cuda + py312`）与 `HEAD` 关闭 AVX2（`hasRuntimeAvx2 -> false`，`cpu-vision + py312`）最小库并在独立子进程中连续对比 `HEAD` 对应版本，测量后已全部清理临时目录与 `git worktree list` 归零。
+     - 更新 [architecture-review.md](docs/architecture-review.md) §7.1「RF6 / D4 性能优化前后对照口径校准」，完整记录三项优化的全部 P50、加速比、峰值 RSS 差与精度/分区等价性结果（如实披露矩形框 `NccMatcher 0.89x` 与 `fit_bezier N=10k 0.95x` 边界权衡）。
+   - **未完成**：D4 文档更新与本条目尚未提交；Linux CI / 多卡（门禁 5）、下游迁移回滚（门禁 6）与 D5/M5 仍维持 0.4.0 延后边界。
+3. **验证证据**（2026-12-16，`12th Gen Intel(R) Core(TM) i7-12700K` + Windows x64 + MSVC 19.29 Release）
+   - **优化 1（`PoseSearch` + `6797ea9`，`6af798a` vs `HEAD`，`1280×960` / `64×64` / `angle_extent=0.6`，`max_pos_diff_px=0.0` / `max_score_diff=0.0`）**：`320×240` 矩形掩膜 `ShapeMatcher` `12.1660 -> 2.9007 ms`（`4.19x`）、`NccMatcher` `4.8846 -> 5.5054 ms`（`0.89x`，无孔矩形由 `boundingRect` 已框选）；`10%` 含孔/分散掩膜 `ShapeMatcher` `12.0444 -> 3.9445 ms`（`3.05x`）、`NccMatcher` `17.1641 -> 11.0891 ms`（`1.55x`）。
+   - **优化 2（`ClusteringDistanceAvx2`，`HEAD` 标量 vs AVX2，`N=1000` `Brute`，8 组 `partitions_equal=True`）**：`D=32` 加速 `1.83x–2.94x`（`dbscan` `euclidean 2.86x` / `manhattan 2.04x` / `cosine 1.83x`，`hdbscan 2.94x`）；`D=256` 加速 `3.33x–5.76x`（`dbscan` `euclidean 5.76x` / `manhattan 4.02x` / `cosine 3.33x`，`hdbscan 5.62x`）。
+   - **优化 3（`BezierFit`/`BSplineInterp` 分块 QR，`7d013d4` vs `HEAD`，3D `[N, 3]` `degree=3`）**：`N=10,000` `fit_bezier` `0.2996 -> 0.3152 ms`（`0.95x`, `max_abs_diff=6.58e-15`, `rss=-0.25 MiB`）、`make_interp_spline` `1.0573 -> 1.0170 ms`（`1.04x`, `diff=0.0`）；`N=100,000` `fit_bezier` `3.8234 -> 3.1539 ms`（`1.21x`, `rss 40.535 -> 39.023 MiB / -1.512 MiB`, `diff=7.41e-14`）、`make_interp_spline` `11.3214 -> 10.6214 ms`（`1.07x`, `rss 47.926 -> 47.398 MiB / -0.528 MiB`, `diff=0.0`）。
+   - 清理与门禁：`git worktree list` 仅余主仓库；`tools/quality_gates.py` → `finding_count: 0`、`tools/build_docs.py --check-sync` 与 `git diff --check` 退出码 `0`。
+4. **下一步**　按用户指令提交 D4 归档与账本变更；`docs/0.4.0-M4验收收口与基准补齐方案.md` D1–D4 已全部完成。
+
 ### 2026-12-16 — D3：补齐有标签图像特征模型检索质量横向对比
 
 1. **目标**　按 [docs/0.4.0-M4验收收口与基准补齐方案.md](docs/0.4.0-M4验收收口与基准补齐方案.md) **Step 3（D3）** 为 [benchmark_suites.py](tools/benchmark_suites.py) `run_features()` 增加可选 `--labeled-dataset` 与 `--top-k`（复用 `benchmark_match` / `benchmark_retrieval` 并拦截常量退化向量），并为 [benchmark_retrieval.py](tools/benchmark_retrieval.py) 增加 `--model` 参数，完成真实 GPU 多模型同条件有标签 ROI 检索对比。
