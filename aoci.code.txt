@@ -10,7 +10,7 @@ CMakeLists.txt[FV9S]: F:选择模型、视觉与检索能力，校验工具链�
 CMakePresets.json[FV7S]: F:为 core-only、CPU 视觉/ONNX/OpenVINO/检索、CUDA 与完整能力预设独立配置目录和 Release 构建 | R:code:CMakeLists.txt,code:.github/workflows/ci.yml | A:core-only,cpu-vision,cpu-ort,cpu-openvino,cpu-search,full | S:构建树按配置预设名隔离，cpu-vision 默认关闭 Python，cpu-ort/openvino/search 默认开启 Python
 LICENSE[SM3M]: F:项目 Apache License 2.0 开源许可证全文 | R:- | A:- | S:-
 README.md[SG5T]: F:索引项目组件、工程规范以及完整预设的构建、安装与部署验证命令 | R:code:docs/README.md,code:CMakePresets.json,code:tools/README.md | A:- | S:-
-WORKLOG.md[SG6L]: F:记录项目重构、WP1-WP6 闭环与 RF1-RF5 收口修复、视觉重放及性能基线的唯一任务账本 | R:code:AGENTS.md,code:docs/neon-分析和方案.md,code:docs/architecture-review.md,code:docs/0.4.0-收口修复方案.md | A:- | S:固定示例后按最新在前倒序登记，独立安装与下游验收分开记录，严禁删改示例与待裁决区
+WORKLOG.md[SG6L]: F:记录项目重构、WP1-WP6 闭环与 RF1-RF6 收口修复、视觉重放及性能基线的唯一任务账本 | R:code:AGENTS.md,code:docs/neon-分析和方案.md,code:docs/architecture-review.md,code:docs/0.4.0-收口修复方案.md | A:- | S:固定示例后按最新在前倒序登记，独立安装与下游验收分开记录，严禁删改示例与待裁决区
 启动mcp.bat[XG3T]: F:调用外部 PowerShell 脚本为当前工程启动本地 MCP 并暂停窗口 | R:- | A:- | S:脚本和工程目录均硬编码为本机绝对路径
 
 ===/<repository>/.codex/===
@@ -102,8 +102,8 @@ VersionUtils.h.in[CV3T]: F:内部版本辅助头文件模板，注入仓库 Git 
 ===/<repository>/docs/===
 0.4.0-收口修复方案.md[SG7L]: F:制定 InferRT 0.4.0 复审 8 项发现收敛后的 RF1-RF6 收口修复方案与 TDD 验证门槛 | R:code:docs/architecture-review.md,code:docs/neon-分析和方案.md,code:WORKLOG.md,code:CMakePresets.json | A:- | S:暂不执行 Linux CI/多卡、下游迁移回滚与 M5 删类升版；维持 0.4.0 并在公共头与文档禁含隐私宏或 U+00B7 中点
 README.md[SG7T]: F:作为 InferRT 工程文档唯一真相索引，串联门禁、任务入口、十个组件、构建打包、基准与离线手册 | R:code:WORKLOG.md,code:AGENTS.md,code:tools/quality_gates.py,code:docs/manual/index.md | A:- | S:只保留指针表与边界引用，严禁复述源码或构建脚本实现逻辑
-architecture-review.md[SG6L]: F:以量孔和运行时反例审计全库 95 项风险，汇总 §7 95 项逐号闭环核销台账与 §7.1 1.0.0 放行总检 | R:code:src/vision/Metrology.cpp,code:src/model/priv/Weights.hpp,code:AGENTS.md,code:docs/neon-分析和方案.md | A:- | S:保留原始审计基线与拟议接口；M0-M4 共 91 项已 Passed（Open=0），门禁 5-6 未过暂缓 1.0.0
-neon-分析和方案.md[SG7L]: F:汇总 InferRT 0.4.0 架构与前期 6.3 审查、13 项缺口总账及 WP1-WP6 实施闭环与 1.0.0 放行总检 | R:code:docs/重构方案.md,code:docs/architecture-review.md,code:WORKLOG.md | A:- | S:WP1-WP6 及 M0-M4 在 Windows 单卡已闭环，已清理 6.3-分析.md 断链；门禁 5-6 未满足前暂缓升版 1.0.0
+architecture-review.md[SG6L]: F:以量孔和运行时反例审计全库 95 项风险，汇总 §7 95 项逐号闭环台账与 §7.1 放行总检及 RF6 加速口径校准 | R:code:src/vision/Metrology.cpp,code:src/model/priv/Weights.hpp,code:AGENTS.md,code:docs/neon-分析和方案.md | A:- | S:M0-M4 共 91 项已 Passed（Open=0）并分列前后实测对照与仅等价性回归；门禁 5-6 未过暂缓 1.0.0
+neon-分析和方案.md[SG7L]: F:汇总 InferRT 0.4.0 架构与前期 6.3 审查、13 项缺口总账及 WP1-WP6 与 RF1-RF6 补充收口闭环 | R:code:docs/重构方案.md,code:docs/architecture-review.md,code:docs/0.4.0-收口修复方案.md,code:WORKLOG.md | A:- | S:WP1-WP6 与 RF1-RF6 在 Windows 单卡已闭环，Python faiss IVF/PQ 记 Skipped-Env；门禁 5-6 未满足暂缓 1.0.0
 requirements.txt[FS5T]: F:锁定离线 SDK HTML 手册构建所需的 Sphinx、myst-parser、furo 与 jieba 精确版本 | R:code:docs/manual/conf.py,code:tools/docs_runtime.py | A:Sphinx,myst-parser,furo,jieba | S:resolve_docs_python 通过导入四项依赖探测可用的文档 Python 解释器
 重构方案.md[SG7L]: F:规划原生视觉、模型执行、检索、可恢复产物与独立消费的分阶段迁移方案及可执行 8 组基准交付命令 | R:code:docs/architecture-review.md,code:docs/manual/components/python.md,code:AGENTS.md | A:- | S:以已交付组件手册区分目标与实况，基准命令区分无权重 CPU 与显式权重 GPU 且严禁自动调参推荐
 

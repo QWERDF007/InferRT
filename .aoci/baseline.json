@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-02T01:06:15Z",
-  "updated_at": "2026-12-16T03:21:01Z",
+  "updated_at": "2026-12-16T03:37:11Z",
   "files": {
     ".clang-format": {
       "role": "index",
@@ -335,15 +335,15 @@
     },
     "WORKLOG.md": {
       "role": "index",
-      "sha256": "542f97f71cf6cf02c0771ad809f4b9b687373a565538aa127f64c8f4b44f2cc2",
-      "size": 351272,
-      "normalized_sha256": "542f97f71cf6cf02c0771ad809f4b9b687373a565538aa127f64c8f4b44f2cc2"
+      "sha256": "2721744b528aaba82efb1cb51e719e4bb45ccae165b391e5ab88302c5f13e215",
+      "size": 355626,
+      "normalized_sha256": "2721744b528aaba82efb1cb51e719e4bb45ccae165b391e5ab88302c5f13e215"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "91e9be140ce72c3112a7a4b3478f77a9c2918736824b0943d52dd3cd3ae6c7eb",
-      "size": 261756,
-      "normalized_sha256": "91e9be140ce72c3112a7a4b3478f77a9c2918736824b0943d52dd3cd3ae6c7eb"
+      "sha256": "0a63083801b5d1d983c52ed5608d0423a0fbbf129b85bdcfe6e67702af0182de",
+      "size": 261808,
+      "normalized_sha256": "0a63083801b5d1d983c52ed5608d0423a0fbbf129b85bdcfe6e67702af0182de"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -803,9 +803,9 @@
     },
     "docs/architecture-review.md": {
       "role": "index",
-      "sha256": "b63e3edd2a8729db254069aeb2b04eaf40801f1cbeaa306297bdd981ec083df8",
-      "size": 127140,
-      "normalized_sha256": "b63e3edd2a8729db254069aeb2b04eaf40801f1cbeaa306297bdd981ec083df8"
+      "sha256": "46fcd13c14b77c53aee348d61e9ffc4ce3a4fe59c3cd2e9e88d173498f9d8898",
+      "size": 129610,
+      "normalized_sha256": "46fcd13c14b77c53aee348d61e9ffc4ce3a4fe59c3cd2e9e88d173498f9d8898"
     },
     "docs/cuda_preprocess_alignment_plan.md": {
       "role": "index",
@@ -1109,9 +1109,9 @@
     },
     "docs/neon-分析和方案.md": {
       "role": "index",
-      "sha256": "f3155da68bd822de1ab379c881b9c90fd4cc5d525ff22094eec03cdff860f341",
-      "size": 63849,
-      "normalized_sha256": "f3155da68bd822de1ab379c881b9c90fd4cc5d525ff22094eec03cdff860f341"
+      "sha256": "9d0952b69ec997ae2a72f9f44d7c3fd9f9f521cc18bb8577d276b67f0e8b18cd",
+      "size": 66575,
+      "normalized_sha256": "9d0952b69ec997ae2a72f9f44d7c3fd9f9f521cc18bb8577d276b67f0e8b18cd"
     },
     "docs/requirements.txt": {
       "role": "index",
