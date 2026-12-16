@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-02T01:06:15Z",
-  "updated_at": "2026-12-16T08:47:05Z",
+  "updated_at": "2026-12-16T09:18:27Z",
   "files": {
     ".clang-format": {
       "role": "index",
@@ -335,15 +335,15 @@
     },
     "WORKLOG.md": {
       "role": "index",
-      "sha256": "389bad6b4c2323bf24773f389ca3e142fb662ee6dca5d26402724e22670b48b0",
-      "size": 393319,
-      "normalized_sha256": "389bad6b4c2323bf24773f389ca3e142fb662ee6dca5d26402724e22670b48b0"
+      "sha256": "5a8ddae7d7f71dab09297547c9bddd1d17d40eb389f68164a93fe34bd7a9dde6",
+      "size": 396768,
+      "normalized_sha256": "5a8ddae7d7f71dab09297547c9bddd1d17d40eb389f68164a93fe34bd7a9dde6"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "d0ecbbd1776d5a4d2b507033ad8897d1e78021f6ce06cdcc9f19936e7117794e",
-      "size": 264688,
-      "normalized_sha256": "d0ecbbd1776d5a4d2b507033ad8897d1e78021f6ce06cdcc9f19936e7117794e"
+      "sha256": "3b7f17adf79340335bf378215d3539332a36cb4176cdd6cfc37089866f7af24c",
+      "size": 264780,
+      "normalized_sha256": "3b7f17adf79340335bf378215d3539332a36cb4176cdd6cfc37089866f7af24c"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -833,9 +833,9 @@
     },
     "docs/architecture-review.md": {
       "role": "index",
-      "sha256": "46fcd13c14b77c53aee348d61e9ffc4ce3a4fe59c3cd2e9e88d173498f9d8898",
-      "size": 129610,
-      "normalized_sha256": "46fcd13c14b77c53aee348d61e9ffc4ce3a4fe59c3cd2e9e88d173498f9d8898"
+      "sha256": "3268fba51f300b4a791bc6830961986f047f2d262501de1ff6c6740ecf982607",
+      "size": 132323,
+      "normalized_sha256": "3268fba51f300b4a791bc6830961986f047f2d262501de1ff6c6740ecf982607"
     },
     "docs/cuda_preprocess_alignment_plan.md": {
       "role": "index",
