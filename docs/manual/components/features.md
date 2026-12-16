@@ -29,7 +29,7 @@ auto embedding = encoder.extract(image);
 | --- | --- | --- |
 | `FeatureExtractionConfig` (`FeatureConfig.hpp`) | 整图与 ROI 特征抽取共用参数 | 统一模型名（默认 `resnet18`）、特征名（`layer4`）、`ModelRuntime`、`ModelPrecision`（默认 `FP16`）、`PreprocessBackend`、`PreprocessSpec`、`FeatureNorm::L2` 与 `model_batch_size`；提供 `collectGalleryImages` 等图库工具。 |
 | `ImageFeatureEncoder` (`ImageFeatureEncoder.hpp`) | 整图或裁剪视图编码 | `extract` 和 `extractBatch` 逐图展平并按配置归一化，`extractTensorBatch` 保留原始值和样本布局。 |
-| `RoiFeatureEncoder` (`RoiFeatureEncoder.hpp` / `RoiFeature.hpp`) | `CropMaskedMean` ROI 语义编码 | 统一按 `CropMaskedMean` 提取（已移除 `LegacyRoiAlign` 与逐图 PCA）；同图只解码一次并跨图合批；非空 `polygon` 优先于矩形 `roi`；`extractTo` 流式回调携带原始下标。 |
+| `RoiFeatureEncoder` (`RoiFeatureEncoder.hpp` / `RoiFeature.hpp`) | `CropMaskedMean` ROI 语义编码 | 统一按 `CropMaskedMean` 提取（已移除 `LegacyRoiAlign` 与逐图 PCA）；同图只解码一次并跨图合批；非空 `polygon` 优先于矩形 `roi`；提供 `executionSummary()` 与 `explain()` 内省；`extractTo` 流式回调携带原始下标。 |
 | `ImageCluster` (`ImageCluster.hpp`) | 整图无监督聚类 | 抽取整图特征（支持可选局部 PCA）后直接运行 `ops::hdbscan`，输出 `cluster_id`（`-1` 噪声）与置信度。 |
 | `RoiCluster` (`RoiCluster.hpp`) | ROI 语义聚类 | 基于 `RoiFeatureEncoder`（默认 `dinov3_vits16` / `x_norm_patchtokens`）与无距离矩阵 `ops::hdbscan`（`Brute` + `Euclidean`）返回分组与概率。 |
 | `RoiPatchLibrary` (`RoiPatchLibrary.hpp`) | 驻显存 FP16 / FP8 ROI 库 | 支持 `.engine` 或权重直载（`.wts`/`.safetensors`/`.pt`/`.pth` 方形引擎使用用户缓存）；支持 `RoiFeatureItem` 及半开 `cv::Rect2f` 重载（`append` / `encode` / `encodeRects`）；提供 `search(top_k=1..50)` / `cluster` / `saveIndex` / `loadIndex`。 |

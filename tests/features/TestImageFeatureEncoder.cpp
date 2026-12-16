@@ -88,7 +88,15 @@ TEST(ImageFeatureEncoderTest, SelectsExportedGraphOutputAndUsesGraphGeometry)
     RoiFeatureConfig roi;
     roi.model_precision = config.model_precision;
     const RoiFrame frame{blue, {{{4, 4, 36, 36}, {}}}};
-    const auto trace = RoiFeatureEncoder(roi, graph).trace(std::span(&frame, 1));
+    RoiFeatureEncoder roi_encoder(roi, graph);
+    const auto roi_summary = roi_encoder.executionSummary();
+    EXPECT_FALSE(roi_summary.model_name.empty());
+    EXPECT_FALSE(roi_summary.runtime.empty());
+    EXPECT_EQ(roi_summary.requested_precision, "FP32");
+    EXPECT_EQ(roi_summary.input_width, 32);
+    EXPECT_EQ(roi_summary.input_height, 32);
+    EXPECT_FALSE(roi_summary.cache_identity.empty());
+    const auto trace = roi_encoder.trace(std::span(&frame, 1));
     EXPECT_NE(trace.plan.find("input=32x32"), std::string::npos);
     EXPECT_NE(trace.plan.find("grid=2x2"), std::string::npos);
     ASSERT_EQ(trace.batches.size(), 1u);

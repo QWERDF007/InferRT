@@ -165,3 +165,73 @@ def test_retrieval_ids_do_not_credit_self_or_duplicate_matches(monkeypatch):
     assert row["effective_ranking"] == ["c", "b"]
     with pytest.raises(ValueError):
         score(ids, labels, 0, [0, 1, 1], 2)
+
+
+def test_retrieval_measure_reads_execution_summary_without_unknown(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
+    import benchmark_retrieval
+
+    class FakeRoiEncoder:
+        execution_summary = {
+            "device": "cuda:0",
+            "requested_precision": "FP32",
+            "verified_precision": "FP32",
+            "workspace_bytes": 123456,
+        }
+
+        @staticmethod
+        def load(*args, **kwargs):
+            return FakeRoiEncoder()
+
+        def explain(self):
+            return "dinov3_vits16 / tensorrt:0"
+
+        def __call__(self, frame, boxes):
+            return np.repeat(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), len(boxes), axis=0)
+
+    class FakeHit:
+        def __init__(self, roi_id: int) -> None:
+            self.roi_id = roi_id
+
+    class FakePatchGallery:
+        def __init__(self, weights, mode) -> None:
+            self.mode = mode
+            self.ids: list[int] = []
+
+        def add(self, frame, boxes, ids) -> None:
+            self.ids.extend(ids)
+
+        def encode(self, frame, boxes):
+            return np.ones((len(boxes), 4), dtype=np.float32)
+
+        def search(self, query, top_k: int):
+            return [[FakeHit(idx) for idx in self.ids[:top_k]]]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "inferrt",
+        type("FakeSdk", (), {"__file__": __file__, "RoiEncoder": FakeRoiEncoder, "PatchGallery": FakePatchGallery}),
+    )
+
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+    frames = {"a.png": frame}
+    cases = [
+        {"request_id": "q0", "source_path": "a.png", "roi": (0, 0, 16, 16), "tags": ["part"]},
+        {"request_id": "q1", "source_path": "a.png", "roi": (16, 0, 16, 16), "tags": ["part"]},
+    ]
+    weights = tmp_path / "dinov3.wts"
+    weights.write_bytes(b"stub")
+
+    roi_record = benchmark_retrieval.measure("roi", weights, frames, cases, 1)
+    assert roi_record["device"] == "cuda:0"
+    assert roi_record["requested_precision"] == "FP32"
+    assert roi_record["compute_precision"] == "FP32"
+    assert roi_record["workspace_bytes"] == 123456
+    assert roi_record["compute_precision"] != "unknown"
+
+    patch_record = benchmark_retrieval.measure("patch-stretch", weights, frames, cases, 1)
+    assert patch_record["device"] == "cuda:0"
+    assert patch_record["requested_precision"] == "FP16"
+    assert patch_record["compute_precision"] == "unverified"
+    assert patch_record["workspace_bytes"] is None
+    assert patch_record["compute_precision"] != "unknown"

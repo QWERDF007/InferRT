@@ -91,11 +91,24 @@ def measure(method, weights, frames, cases, k):
 
     groups = {label: summary([r for r in results if r["label"] == label]) for label in sorted(set(labels))}
     recalls = [r["effective_recall"] for r in groups.values() if r["pairs"]]
+    if patch:
+        device = "cuda:0"
+        requested_precision = "FP16"
+        compute_precision = "unverified"
+        workspace_bytes = None
+    else:
+        exec_summary = getattr(encoder, "execution_summary", None) or {}
+        device = str(exec_summary.get("device") or "cuda:0")
+        requested_precision = str(exec_summary.get("requested_precision") or "FP16")
+        compute_precision = str(exec_summary.get("verified_precision") or "unverified")
+        ws = exec_summary.get("workspace_bytes")
+        workspace_bytes = int(ws) if isinstance(ws, (int, np.integer)) and not isinstance(ws, bool) else None
     return dict(load_ms=(loaded-start)*1000, build_ms=(built-loaded)*1000, overall=summary(results),
                 macro_recall=sum(recalls)/len(recalls) if recalls else None, by_label=groups, results=results,
                 plan=method if patch else encoder.explain(),
-                search="native patch" if patch else "exact NumPy inner product", requested_precision="FP16",
-                compute_precision="unknown")
+                search="native patch" if patch else "exact NumPy inner product",
+                device=device, requested_precision=requested_precision,
+                compute_precision=compute_precision, workspace_bytes=workspace_bytes)
 
 
 def main():

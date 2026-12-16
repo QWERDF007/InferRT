@@ -191,7 +191,7 @@ full, cropped = detector.batch([image, image[:, 100:600]], copy=False)
 
 需要含模型扩展的构建。已有引擎可直接用 `irt.Detector.load("yolov8n.engine", labels=labels)`。输入为 OpenCV 的 BGR `uint8` 数组。默认仅在像素步长不兼容时复制，`copy=False` 拒绝翻转等需要复制的视图。调用返回前请保持原数组内容不变。
 
-`obj.box` 为该输入图像内的半开矩形 `(x, y, width, height)`。没有标签时可读 `obj.class_id`，名称回退为 `class_<编号>`。单次传入的 `min_score` 只影响本次调用。默认分数阈值 0.25、同类 NMS 阈值 0.45、每图上限 300。已加载的 `Classifier`、`Detector`、`InstanceSegmenter` 与 `Encoder` 均提供只读 `execution_summary`（`dict`）与 `explain()`，供程序与 `inferrt-benchmark` 读取实际设备、请求/已验证精度及会话工作区字节。批次与输出格式见 [model 组件](model.md)。
+`obj.box` 为该输入图像内的半开矩形 `(x, y, width, height)`。没有标签时可读 `obj.class_id`，名称回退为 `class_<编号>`。单次传入的 `min_score` 只影响本次调用。默认分数阈值 0.25、同类 NMS 阈值 0.45、每图上限 300。已加载的 `Classifier`、`Detector`、`InstanceSegmenter`、`Encoder` 与 `RoiEncoder` 均提供只读 `execution_summary`（`dict`）与 `explain()`，供程序与 `inferrt-benchmark` 读取实际设备、请求/已验证精度及会话工作区字节。批次与输出格式见 [model 组件](model.md)。
 
 ## 连续收帧，按需取结果
 

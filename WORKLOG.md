@@ -54,6 +54,43 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — RF4：打通 `RoiFeatureEncoder` 执行摘要、消除 `benchmark_retrieval.py` `"unknown"` 并补齐 `Task::explain()` `[encode]` `transfer=`
+
+1. **目标**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) **RF4（P1）** 为 `RoiFeatureEncoder` 补齐 `ExecutionSummary` 查询与 Python `RoiEncoder.execution_summary` 只读属性，让 `tools/benchmark_retrieval.py` 真实读取编码器执行摘要替代 `"unknown"` 硬编码（用 `exec_summary` 避免遮蔽局部 `def summary(rows):`），补齐 `Task::explain()` `[encode]` 段的 `transfer=` 输出，并同步 `task`、`python`、`features` 三份组件手册（严禁 `U+00B7`）。
+2. **当前状态**
+   - **已完成**：
+     - [RoiFeatureEncoder.hpp](src/features/include/inferrt/features/RoiFeatureEncoder.hpp) / [RoiFeatureEncoder.cpp](src/features/RoiFeatureEncoder.cpp)：新增 `[[nodiscard]] ExecutionSummary executionSummary() const;`，在 `Impl` 构造期按 `ImageFeatureExtractor` 冻结计划、运行时目标、`resolveVerifiedComputePrecision`、复检权重 `digest.substr(0, 12)` 与 `requested_input_shape` 填充 `ExecutionSummary`。
+     - [PyRoiEncoder.cpp](src/python/PyRoiEncoder.cpp) / [_image_tasks.pyi](src/python/_image_tasks.pyi)：接入 `PyExecutionSummary.hpp`，在 `RoiEncoder` 绑定只读属性 `execution_summary` 与类型存根。
+     - [benchmark_retrieval.py](tools/benchmark_retrieval.py)：在 `measure()` 使用 `exec_summary = getattr(encoder, "execution_summary", None)` 读取 `device`、`requested_precision`、`compute_precision`、`workspace_bytes`（`patch-*` 使用 `device="cuda:0"`、`requested_precision="FP16"`、`compute_precision="unverified"`、`workspace_bytes=None`），消除 `"unknown"`。
+     - [Task.cpp](src/task/Task.cpp)：`Task::explain()` 的 `[encode]` 段改传 `enc_transfer`（`enc_sum.input_memory == "device" ? "host->device" : "host"`），四段 `explain()` 输出完整对齐。
+     - [task.md](docs/manual/components/task.md)、[python.md](docs/manual/components/python.md)、[features.md](docs/manual/components/features.md)：同步 `[encode]` `transfer=` 与同步/异步分层说明、`RoiEncoder.execution_summary` 与 `RoiFeatureEncoder::executionSummary()`，零 `U+00B7`。
+     - [TestImageFeatureEncoder.cpp](tests/features/TestImageFeatureEncoder.cpp)、[TestTask.cpp](tests/task/TestTask.cpp)、[test_classifier.py](tests/python/test_classifier.py)、[test_match_benchmark.py](tests/tools/test_match_benchmark.py)：补齐对应 C++、Python 与基准报告回归测试，完成先红后绿验证。
+   - **未完成**：RF5–RF6 尚未在本轮实施（本轮任务范围为 RF4）。
+3. **验证证据**（2026-12-16，Windows x64 + RTX 4060 + MSVC Release + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - TDD 红灯复现：改动生产代码前，`pytest` 复现 `test_retrieval_measure_reads_execution_summary_without_unknown`（`KeyError: 'device'`）与 `test_external_graph_roi_tokens`（`AttributeError: 'inferrt_image_py.RoiEncoder' object has no attribute 'execution_summary'`）失败（2 failed, 1 passed）；`build/cpu-search/bin/inferrt_test_task.exe --gtest_filter="TaskPipelineTest.*"` 失败（`encode_line.find("transfer=") == npos`）。
+   - `build/cpu-search`：`inferrt_test_task.exe` → `9/9 tests passed (798 ms total)`；`pytest -p no:cacheprovider tests/python/test_classifier.py -k "roi_tokens or execution_summary" --inferrt-build-dir=build/cpu-search --inferrt-strict-skips -v` → `2 passed, 7 deselected in 0.28s`。
+   - `build/full`：`inferrt_test_task.exe` → `9/9 tests passed (917 ms total)`；`inferrt_test_features.exe --gtest_filter="ImageFeatureEncoderTest.*"` 无 `ROI_DINO_WEIGHTS` 时 `4 passed, 1 skipped`（`IndexedBatchFollowsRequestedImageOrder`），设置 `ROI_DINO_WEIGHTS=F:/models/dinov3/dinov3_vits16.wts` 时 `5/5 tests passed (9895 ms total)`；`pytest -p no:cacheprovider tests/tools/test_match_benchmark.py tests/python/test_classifier.py tests/python/test_detector.py -k "roi_tokens or execution_summary or detection_gallery_task or retrieval" --inferrt-build-dir=build/full --inferrt-strict-skips -v` → `5 passed, 20 deselected in 10.08s`。
+   - 真机模型 CLI 实测：`PYTHONPATH=build/full/bin inferrt-benchmark retrieval --dataset "assets/数据/标注数据" --methods roi,patch-stretch --weights F:/models/dinov3/dinov3_vits16.wts --output "$env:TEMP/inferrt-rf4-retrieval"` → 退出码 `0`、`failures == {}`，`retrieval.json` 输出 `roi`（`device="cuda:0"`, `requested_precision="FP16"`, `compute_precision="unverified"`, `workspace_bytes=34725888`）与 `patch-stretch`（`device="cuda:0"`, `requested_precision="FP16"`, `compute_precision="unverified"`, `workspace_bytes=None`），无 `"unknown"`。
+   - 文档与门禁：`tools/build_docs.py --check-sync`、`tools/quality_gates.py`（`finding_count: 0`）、`pytest -p no:cacheprovider -v tests/tools/test_docs_build.py tests/tools/test_quality_gates.py tests/docs/test_docs_sphinx.py`（`17 passed, 6 subtests passed in 20.44s`）与 `git diff --check` 均通过。
+   - **未验证**：`patch-letterbox` / `patch-crop` 及 `cpu-ort` / `cpu-openvino` 预设 CLI 未在本轮逐项跑全（`patch-*` 共享分支已由 `patch-stretch` 与单测覆盖）。
+4. **下一步**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) 继续执行 **RF5**（收口 `model.md`/`build_and_install.md`/`public_contracts.md` 等离线手册与脚本一致性），或按用户指令提交 RF3 + RF4。
+
+### 2026-12-16 — RF3：拆分 `features` 基准批一致性与检索质量验证字段并补常量特征反例
+
+1. **目标**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) **RF3（P0）** 修复 [tools/benchmark_suites.py](tools/benchmark_suites.py) 将无标签图像单条/批一致性（`consistency_max_abs_diff <= 1e-2`）误标为 `retrieval_quality_verified=True` 的口径失真问题，并新增常量特征编码器反例回归。
+2. **当前状态**
+   - **已完成**：
+     - [benchmark_suites.py](tools/benchmark_suites.py)（`run_features` L576–L645）：拆出 `batch_consistency_verified` 专门表示单条/批一致性验证结果；新增 `retrieval_quality_reason`（`"unlabeled_dataset_consistency_only"` / `"synthetic_throughput_only"`），并将无标签吞吐基准的 `retrieval_quality_verified` 恒置为 `False`（同类检索召回仅由带标注的 `retrieval` 组判定）；同步调整 JSON 与表格列输出。
+     - [test_benchmark_suites.py](tests/tools/test_benchmark_suites.py)：更新 `test_features_reports_synthetic_vs_dataset_consistency` 断言新字段契约，并新增 `test_features_constant_encoder_cannot_pass_retrieval_quality` 常量特征反例测试（先红后绿）。
+   - **未完成**：RF4–RF6 尚未在本轮实施（本轮任务范围为 RF3）。
+3. **验证证据**（2026-12-16，Windows x64 + RTX 4060 + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - TDD 红灯复现：改动 `tools/benchmark_suites.py` 前运行 `pytest -p no:cacheprovider -v tests/tools/test_benchmark_suites.py` → `test_features_reports_synthetic_vs_dataset_consistency` 与 `test_features_constant_encoder_cannot_pass_retrieval_quality` 均因缺少 `batch_consistency_verified` 失败（2 failed, 15 passed）。
+   - 转绿复测：`pytest -p no:cacheprovider -v tests/tools/test_benchmark_suites.py` → `17 passed in 5.30s`（0 failed / 0 skipped）。
+   - 真机模型 CLI 实测：`inferrt-benchmark features --inferrt-build-dir build/full --models "dinov3_vits16=F:/models/dinov3/dinov3_vits16.wts" --dataset assets/pics --warmup 1 --repeats 3 --output "$env:TEMP/inferrt-rf3-features"` → 退出码 `0`、`failures == {}`，报告输出 `data_kind="dataset"`, `batch_consistency_verified=true`, `retrieval_quality_verified=false`, `retrieval_quality_reason="unlabeled_dataset_consistency_only"`, `consistency_max_abs_diff=0.0`, `workspace_bytes=1385472`。
+   - 门禁与格式：`tools/quality_gates.py`、`tools/build_docs.py --check-sync` 与 `git diff --check` 均通过。
+   - **未验证**：`tools/benchmark_suites.py` 无 `--dataset` 真实模型 CLI 本轮未重跑（仅通过 `test_features_reports_synthetic_vs_dataset_consistency` 假编码器单测覆盖合成路径）。
+4. **下一步**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) 继续执行 **RF4**（打通 `RoiFeatureEncoder` 执行摘要、消除 `benchmark_retrieval.py` `"unknown"` 并补齐 `Task::explain()` `[encode]` `transfer=`），或按用户指令提交 RF3。
+
 ### 2026-12-16 — RF2：补齐 `ImageSession` 与 `RoiFeatureEncoder` 加载前后内容摘要双检
 
 1. **目标**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) **RF2（P0）** 修复 `ImageSession` 先加载模型后再首次读取 `util::fileChecksum(path)` 及 `RoiFeatureEncoder` 构造期缺少权重摘要双检的窗口漏洞，并建立确定性文件替换红→绿回归。

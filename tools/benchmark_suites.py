@@ -574,13 +574,19 @@ def run_features(argv: list[str]) -> int:
                 norms.append(float(np.linalg.norm(vec)))
 
             consistency_max_abs_diff = None
+            batch_consistency_verified = False
             retrieval_quality_verified = False
+            retrieval_quality_reason = (
+                "unlabeled_dataset_consistency_only"
+                if args.dataset is not None
+                else "synthetic_throughput_only"
+            )
             if args.dataset is not None:
                 sample_frames = frames[: min(4, len(frames))]
                 single_vecs = np.stack([np.asarray(enc(img), dtype=np.float32) for img in sample_frames], axis=0)
                 batch_vecs = np.asarray(enc.batch(sample_frames), dtype=np.float32)
                 consistency_max_abs_diff = float(np.max(np.abs(batch_vecs - single_vecs)))
-                retrieval_quality_verified = bool(
+                batch_consistency_verified = bool(
                     all_finite and np.isfinite(consistency_max_abs_diff) and consistency_max_abs_diff <= 1e-2
                 )
 
@@ -597,7 +603,9 @@ def run_features(argv: list[str]) -> int:
                 "mean_l2_norm": float(np.mean(norms)),
                 "throughput_img_s": float(1000.0 / stats["mean_ms"]) if stats["mean_ms"] > 0 else 0.0,
                 "data_kind": data_kind,
+                "batch_consistency_verified": batch_consistency_verified,
                 "retrieval_quality_verified": retrieval_quality_verified,
+                "retrieval_quality_reason": retrieval_quality_reason,
                 "consistency_max_abs_diff": consistency_max_abs_diff,
                 "plan": enc_desc,
                 **_resource_fields(
@@ -618,7 +626,9 @@ def run_features(argv: list[str]) -> int:
         "dim",
         "all_finite",
         "data_kind",
+        "batch_consistency_verified",
         "retrieval_quality_verified",
+        "retrieval_quality_reason",
         "consistency_max_abs_diff",
         "mean_l2_norm",
         "p50_ms",

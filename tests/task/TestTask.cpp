@@ -296,7 +296,12 @@ TEST(TaskPipelineTest, BuilderValidationExplainEmptyAndBoundaryRetrieve)
     const auto explanation = task.explain();
     EXPECT_NE(explanation.find("[detect]"), std::string::npos);
     EXPECT_NE(explanation.find("[crop]"), std::string::npos);
-    EXPECT_NE(explanation.find("[encode]"), std::string::npos);
+    const auto encode_pos = explanation.find("[encode]");
+    ASSERT_NE(encode_pos, std::string::npos);
+    const auto encode_end = explanation.find('\n', encode_pos);
+    const auto encode_line =
+        explanation.substr(encode_pos, encode_end == std::string::npos ? encode_end : encode_end - encode_pos);
+    EXPECT_NE(encode_line.find("transfer="), std::string::npos);
     EXPECT_NE(explanation.find("[search]"), std::string::npos);
     EXPECT_NE(explanation.find("runtime=" + activeCpuOrGpuRuntime()), std::string::npos);
     EXPECT_NE(explanation.find("device="), std::string::npos);

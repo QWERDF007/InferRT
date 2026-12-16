@@ -39,6 +39,15 @@ def test_external_graph_roi_tokens(sdk, tmp_path):
     path = tmp_path / "tokens.onnx"
     onnx.save(h.make_model(graph, opset_imports=[h.make_opsetid("", 17)], ir_version=8), path)
     encoder = sdk.RoiEncoder.load(path, patch_size=16, max_batch=1)
+    roi_summary = encoder.execution_summary
+    assert set(roi_summary.keys()) == {
+        "model_name", "runtime", "device", "requested_precision", "verified_precision",
+        "preprocess_backend", "input_memory", "input_width", "input_height",
+        "max_batch", "cache_identity", "workspace_bytes",
+    }
+    assert roi_summary["input_width"] == 32
+    assert roi_summary["input_height"] == 32
+    assert roi_summary["verified_precision"] == "unverified"
     frame = np.zeros((48, 64, 3), np.uint8)
     frame[:, :32, 2] = 255
     frame[:, 32:, 0] = 255

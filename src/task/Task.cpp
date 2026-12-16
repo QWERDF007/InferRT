@@ -103,10 +103,11 @@ std::string Task::explain() const
     const auto  enc_sum      = enc.executionSummary();
     const auto  snap         = gallerySnapshot();
     const char *det_transfer = det.input_memory == "device" ? "host->device" : "host";
+    const char *enc_transfer = enc_sum.input_memory == "device" ? "host->device" : "host";
     const char *idx_backend  = state_->gallery->backend() == search::FaissBackend::GPU ? "gpu" : "cpu";
     return "[detect] " + formatExecutionSummary(det, {}, det_transfer, "cache") + "\n"
          + "[crop] format=BGR clamp=half_open_bounds\n"
-         + "[encode] " + formatExecutionSummary(enc_sum, enc.featureName(), {}, "repr") + "\n"
+         + "[encode] " + formatExecutionSummary(enc_sum, enc.featureName(), enc_transfer, "repr") + "\n"
          + "[search] index=flat_ip backend=" + idx_backend
          + " gallery_items=" + std::to_string(snap.size())
          + " top_k=" + std::to_string(state_->k);

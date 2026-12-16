@@ -113,6 +113,8 @@ class RoiEncodingTrace:
 
 class RoiEncoder:
     feature_dim: Final[int]
+    @property
+    def execution_summary(self) -> dict[str, Any]: ...
     @staticmethod
     def load(weights: PathLike[str] | str, *, model: str = ..., runtime: str = ..., max_batch: int = ...,
              preprocess: str = ..., max_detail_views: int = ..., patch_size: int = ...) -> RoiEncoder: ...

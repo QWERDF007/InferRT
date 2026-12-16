@@ -426,7 +426,9 @@ def test_features_reports_synthetic_vs_dataset_consistency(tmp_path: Path, monke
     synth_payload = json.loads((out_synth / "features.json").read_text(encoding="utf-8"))
     synth_entry = synth_payload["methods"]["dinov3_vits16"]
     assert synth_entry["data_kind"] == "synthetic_throughput_only"
+    assert synth_entry["batch_consistency_verified"] is False
     assert synth_entry["retrieval_quality_verified"] is False
+    assert synth_entry["retrieval_quality_reason"] == "synthetic_throughput_only"
     assert synth_entry["compute_precision"] == "unverified"
 
     dataset_dir = tmp_path / "dataset"
@@ -449,9 +451,56 @@ def test_features_reports_synthetic_vs_dataset_consistency(tmp_path: Path, monke
     real_payload = json.loads((out_real / "features.json").read_text(encoding="utf-8"))
     real_entry = real_payload["methods"]["dinov3_vits16"]
     assert real_entry["data_kind"] == "dataset"
-    assert real_entry["retrieval_quality_verified"] is True
+    assert real_entry["batch_consistency_verified"] is True
+    assert real_entry["retrieval_quality_verified"] is False
+    assert real_entry["retrieval_quality_reason"] == "unlabeled_dataset_consistency_only"
     assert real_entry["consistency_max_abs_diff"] == pytest.approx(0.0)
     assert real_entry["compute_precision"] == "unverified"
+
+
+def test_features_constant_encoder_cannot_pass_retrieval_quality(tmp_path: Path, monkeypatch) -> None:
+    import cv2
+    import numpy as np
+
+    suites = _import_benchmark_suites()
+
+    class ConstantEncoder:
+        feature = "x_norm_clstoken"
+        feature_dim = 4
+
+        @staticmethod
+        def load(*args, **kwargs):
+            return ConstantEncoder()
+
+        def __call__(self, img):
+            return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+        def batch(self, frames):
+            return np.repeat(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), len(frames), axis=0)
+
+    monkeypatch.setitem(sys.modules, "inferrt", type("FakeSdk", (), {"__file__": __file__, "Encoder": ConstantEncoder}))
+    dataset_dir = tmp_path / "pics"
+    dataset_dir.mkdir()
+    for idx in range(3):
+        img = np.full((32, 32, 3), 10 + idx * 80, dtype=np.uint8)
+        assert cv2.imwrite(str(dataset_dir / f"p_{idx}.png"), img)
+
+    out_dir = tmp_path / "out"
+    rc = suites.run_group(
+        "features",
+        [
+            "--models", f"const_enc={tmp_path / 'w.wts'}",
+            "--dataset", str(dataset_dir),
+            "--warmup", "1",
+            "--repeats", "3",
+            "--output", str(out_dir),
+        ],
+    )
+    assert rc == 0
+    entry = json.loads((out_dir / "features.json").read_text(encoding="utf-8"))["methods"]["const_enc"]
+    assert entry["batch_consistency_verified"] is True
+    assert entry["retrieval_quality_verified"] is False
+    assert entry["retrieval_quality_reason"] == "unlabeled_dataset_consistency_only"
 
 
 def test_runtime_checks_all_batch_and_stream_samples_for_classifier(tmp_path: Path, monkeypatch) -> None:

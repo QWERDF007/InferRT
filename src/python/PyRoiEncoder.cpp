@@ -1,3 +1,4 @@
+#include "PyExecutionSummary.hpp"
 #include "PyImageView.hpp"
 
 #include <inferrt/features/RoiFeatureEncoder.hpp>
@@ -96,6 +97,12 @@ public:
         return encoder_.explain();
     }
 
+    irt::ExecutionSummary executionSummary()
+    {
+        std::lock_guard lock(mutex_);
+        return encoder_.executionSummary();
+    }
+
     py::list batch(std::vector<Frame> inputs, bool return_details, bool copy)
     {
         auto frames = prepare(inputs, copy);
@@ -192,6 +199,9 @@ void bindRoiEncoder(py::module_ &m)
                     py::arg("patch_size") = 0,
                     py::call_guard<py::gil_scoped_release>())
         .def_property_readonly("feature_dim", &Encoder::dimension)
+        .def_property_readonly("execution_summary", [](Encoder &self) {
+            return irt::python::executionSummaryToDict(self.executionSummary());
+        })
         .def("explain", &Encoder::explain, py::call_guard<py::gil_scoped_release>())
         .def("trace", &Encoder::trace, py::arg("frames"), py::kw_only(), py::arg("copy") = true)
         .def("stats", &Encoder::stats, py::call_guard<py::gil_scoped_release>())

@@ -5,6 +5,7 @@
  * @brief 按输入顺序返回 ROI 特征矩阵，或按批次交付特征与对应的输入下标。
  */
 
+#include <inferrt/core/ExecutionContract.hpp>
 #include <inferrt/features/RoiFeature.hpp>
 #include <opencv2/core/mat.hpp>
 
@@ -70,6 +71,7 @@ public:
     int                           featureDim() const;
     RoiFeatureWorkStats           workStats() const noexcept;
     size_t                        maxBatchSize() const noexcept;
+    [[nodiscard]] ExecutionSummary executionSummary() const;
     std::string                   explain() const;
     /// Same extraction as extractFrames, with ordered view-to-batch assignments for this call.
     RoiEncodingTrace              trace(std::span<const RoiFrame> frames);

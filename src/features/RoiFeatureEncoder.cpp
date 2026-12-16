@@ -137,6 +137,28 @@ public:
         embedding::require(pre.input_channels == 3
                                && (pre.dst_color == irt::ColorFormat::RGB || pre.dst_color == irt::ColorFormat::BGR),
                            "Semantic crop path requires three-channel RGB or BGR model input");
+
+#if INFERRT_BUILD_TENSORRT
+        const bool is_native_weights = model::isModelWeightsFile(weights);
+#else
+        const bool is_native_weights = false;
+#endif
+        const auto plan             = image_->executionPlan();
+        const auto input_ports      = plan->inputs();
+        summary_.model_name         = image_->modelName();
+        summary_.runtime            = image_->runtime().toString();
+        summary_.device             = model::modelRuntimeDeviceString(image_->runtime());
+        summary_.requested_precision = model::modelPrecisionName(config_.model_precision);
+        summary_.verified_precision = model::resolveVerifiedComputePrecision(
+            image_->runtime().backend(), is_native_weights, config_.model_precision);
+        summary_.preprocess_backend = preprocessBackendName(config_.preprocess_backend);
+        summary_.input_memory =
+            (!input_ports.empty() && input_ports.front().desc.memory_kind == MemoryKind::DEVICE) ? "device" : "host";
+        summary_.input_width     = w_;
+        summary_.input_height    = h_;
+        summary_.max_batch       = checkedSizeToInt(maxBatchSize(), "ROI feature encoder max batch");
+        summary_.cache_identity  = digest.substr(0, 12);
+        summary_.workspace_bytes = plan->capabilities().session_device_memory_bytes;
     }
 
     ~Impl()
@@ -158,6 +180,11 @@ public:
     size_t maxBatchSize() const noexcept
     {
         return image_->maxBatchSize();
+    }
+
+    const ExecutionSummary &executionSummary() const noexcept
+    {
+        return summary_;
     }
 
     std::vector<float> extract(const RoiFeatureItem &item)
@@ -438,6 +465,7 @@ private:
 
     RoiFeatureConfig                             config_;
     RoiFeatureWorkStats                          stats_;
+    ExecutionSummary                             summary_;
     std::unique_ptr<priv::ImageFeatureExtractor> image_;
     int                                          w_{}, h_{}, gh_{}, gw_{}, d_{};
 };
@@ -459,6 +487,11 @@ std::vector<RoiFrameFeatures> RoiFeatureEncoder::extractFrames(std::span<const R
 std::string RoiFeatureEncoder::explain() const
 {
     return impl_->explain();
+}
+
+ExecutionSummary RoiFeatureEncoder::executionSummary() const
+{
+    return impl_->executionSummary();
 }
 
 RoiEncodingTrace RoiFeatureEncoder::trace(std::span<const RoiFrame> frames)
