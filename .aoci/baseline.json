@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-02T01:06:15Z",
-  "updated_at": "2026-12-16T06:59:23Z",
+  "updated_at": "2026-12-16T07:15:52Z",
   "files": {
     ".clang-format": {
       "role": "index",
@@ -335,15 +335,15 @@
     },
     "WORKLOG.md": {
       "role": "index",
-      "sha256": "76c4ee422b7b09b38434a8095a93476498747b46fd8926713e771dea261613e1",
-      "size": 376333,
-      "normalized_sha256": "76c4ee422b7b09b38434a8095a93476498747b46fd8926713e771dea261613e1"
+      "sha256": "3f0c9614924ab087cd8cceeb43873b096a6709338d9405119ad10a083ffc860a",
+      "size": 379788,
+      "normalized_sha256": "3f0c9614924ab087cd8cceeb43873b096a6709338d9405119ad10a083ffc860a"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "7867e868c59e004cb116a6de4ef0bf3204acfdbf687dc10780061ac45d978967",
-      "size": 263107,
-      "normalized_sha256": "7867e868c59e004cb116a6de4ef0bf3204acfdbf687dc10780061ac45d978967"
+      "sha256": "ac7cc0c10cceb051e0b0efaf413da4491f8339712699b6f4080f534177ae42cc",
+      "size": 263144,
+      "normalized_sha256": "ac7cc0c10cceb051e0b0efaf413da4491f8339712699b6f4080f534177ae42cc"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -3389,9 +3389,9 @@
     },
     "src/internal/BuildCache.hpp": {
       "role": "index",
-      "sha256": "004f4106ae6383f6a2a521e60055e5dc054a808de6777b0e28eb2872bd95b25f",
-      "size": 6341,
-      "normalized_sha256": "004f4106ae6383f6a2a521e60055e5dc054a808de6777b0e28eb2872bd95b25f"
+      "sha256": "90b44391a393df3d3fb0575e2981ec366c108cf9f016a8b540bb0a307127749f",
+      "size": 6047,
+      "normalized_sha256": "90b44391a393df3d3fb0575e2981ec366c108cf9f016a8b540bb0a307127749f"
     },
     "src/internal/CudaDeviceScope.hpp": {
       "role": "index",
@@ -3749,9 +3749,9 @@
     },
     "src/model/priv/IModelImpl.cpp": {
       "role": "index",
-      "sha256": "51a9b53374f246125428752281eed92e6a63ad00c2ba76c668b2426b455f2f35",
-      "size": 47399,
-      "normalized_sha256": "51a9b53374f246125428752281eed92e6a63ad00c2ba76c668b2426b455f2f35"
+      "sha256": "36d852fb68a4c1b35177779b8e2f61a82e9c5347fc4b3370c207d498f80ec6d7",
+      "size": 47075,
+      "normalized_sha256": "36d852fb68a4c1b35177779b8e2f61a82e9c5347fc4b3370c207d498f80ec6d7"
     },
     "src/model/priv/IModelImpl.hpp": {
       "role": "index",
