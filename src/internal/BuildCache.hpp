@@ -76,14 +76,11 @@ public:
         return generation_->payload();
     }
 
-    template<class Verify>
-    void publish(Verify verify)
+    void publish()
     {
         if (std::filesystem::file_size(payload()) > budget_)
             return;
         generation_->seal();
-        if (!verify())
-            throw std::runtime_error("Incomplete build cache");
         generation_->publish();
         used();
     }
@@ -137,10 +134,7 @@ public:
             entries.emplace_back("payload_bytes", std::to_string(data.size()));
             const auto sidecar = util::manifestPathForDataFile(path);
             util::writeJsonManifest(sidecar, entries);
-            publish([&] {
-                return util::fileChecksum(path) == checksum
-                    && util::manifestMatches(util::loadJsonManifest(sidecar), entries);
-            });
+            publish();
         }
         catch (const std::exception &e)
         {

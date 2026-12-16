@@ -1111,9 +1111,6 @@ void IModelImpl::save(const std::string &engine_file)
         auto entries = onnx_manifest_;
         entries.emplace_back("graph_fnv1a64", std::to_string(digest.value()));
         util::writeJsonManifest(stage.manifest, entries);
-        if (util::fileChecksum(stage.data) != std::to_string(digest.value())
-            || !util::manifestMatches(util::loadJsonManifest(stage.manifest), entries))
-            throw Exception(Status::INVALID_OPERATION, "Incomplete ONNX export manifest");
         stage.publish(stage.data, path);
         stage.publish(stage.manifest, sidecar);
         return;
@@ -1247,7 +1244,7 @@ void IModelImpl::buildOrLoad(const std::string &weights_file)
     {
         saveRuntimeToFile(engine_file);
         writeEngineManifest(*this, engine_file, requested);
-        cache.publish([&] { return engineManifestMatches(*this, engine_file, requested); });
+        cache.publish();
     }
     catch (const std::exception &e)
     {

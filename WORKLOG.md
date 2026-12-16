@@ -54,6 +54,22 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — C3：移除 `BuildCache` 与 `IModelImpl` 写后全量回读哈希校验
+
+1. **目标**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) **Step 5（C3）** 移除 [BuildCache.hpp](src/internal/BuildCache.hpp) `publish()` / `store()` 与 [IModelImpl.cpp](src/model/priv/IModelImpl.cpp) 导出 `.onnx` / 构建 `.engine` 写出后立刻全量重读算 `fileChecksum` 与回读 manifest 的二次盘扫描；完整保留 `BuildCache.hpp` 中的 `<inferrt/util/FileManifest.hpp>`、`IModelImpl.cpp` `Refusing to overwrite unowned ONNX` 保护及缓存命中路径 `engineManifestMatches()`。
+2. **当前状态**
+   - **已完成**：
+     - [BuildCache.hpp](src/internal/BuildCache.hpp)（L79–89、L138–143）：将 `publish` 简化为无回调版本（先检查预算再 `seal()`/`publish()`/`used()`），并在 `store()` 直接调用 `publish()`。
+     - [IModelImpl.cpp](src/model/priv/IModelImpl.cpp)（L1113–1118、L1248–1251）：移除 ONNX 导出 `stage.data` 写后回读校验（保留 `Refusing to overwrite unowned ONNX`）以及 `buildOrLoad()` 写出 `.engine` 后 `cache.publish()` 的回读比对（保留 L1214 缓存命中复核）。
+   - **未完成**：C4 尚未在本轮实施。
+3. **验证证据**（2026-12-16，Windows x64 + RTX 4060 + MSVC Release + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - 静态清理：`BuildCache.hpp` / `IModelImpl.cpp` `'Incomplete build cache|Incomplete ONNX export manifest'` 匹配 `0`；`IModelImpl.cpp` `'Refusing to overwrite unowned ONNX'` 保留匹配 `1`。
+   - `build/full`：`cmake --build build/full --config Release --target inferrt_model inferrt_features inferrt_test_model inferrt_test_features inferrt_model_py inferrt_search_py --parallel` 编译通过；`inferrt_test_model.exe` → `2073 Passed, 3 Skipped (242981 ms)`（`IModelConfigTest.CreateModelPreservesBackendAndDeviceFromConfig`、`PortableWeights.MissingWeightsAreReportedAsInvalidArgument`、`RFDETRModelConfigTest.PreservesExplicitNativeConfig` 因 `build/full` 未编入图后端跳过）；设置 `ROI_DINO_WEIGHTS` / `INFERRT_DINO_SESSION_WEIGHTS`（`F:/models/dinov3/dinov3_vits16.wts`）后 `inferrt_test_features.exe --gtest_filter="ImageFeatureEncoderTest.*:RoiPatchLibraryTest.*"` → `15 Passed, 2 Skipped (228357 ms)`；`pytest -p no:cacheprovider tests/python/test_engine_cache.py tests/python/test_portable_weights.py --inferrt-build-dir=build/full --inferrt-strict-skips -v` → `test_engine_cache.py` `5/5 passed`（`test_portable_weights.py` 9 项因 `build/full` 无图后端跳过）。
+   - `build/cpu-search`：`cmake --build build/cpu-search --config Release --target inferrt_model inferrt_features inferrt_image_py inferrt_search_py --parallel` 编译通过；`ctest --test-dir build/cpu-search -C Release --output-on-failure` → `13/13 Passed (120.90s)`（含 `inferrt_test_cpu_features` 与 `inferrt_package_relocation`）。
+   - 门禁与格式：`tools/quality_gates.py` → `finding_count: 0`；`tools/build_docs.py --check-sync` 与 `git diff --check` 均通过（退出码 `0`），`CMakeLists.txt` 保持 `VERSION 0.4.0`。
+   - **未验证**：Linux CI、`build/full` 图后端对照用例与多卡 GPU 环境未在本机运行。
+4. **下一步**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) 继续执行 **Step 6（C4）**。
+
 ### 2026-12-16 — C2：移除 `FlatGalleryStore::save()` 与 `DinoIndexWriter::finish()` 写后全量重读校验
 
 1. **目标**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) **Step 4（C2）** 移除 [FlatGalleryCore.hpp](src/search/priv/FlatGalleryCore.hpp) `save()` 写完 Faiss 索引与 manifest 后立即全量重读 `read(file)` 再丢弃的冗余反序列化，以及 [DinoIndexStore.cpp](src/features/priv/dino/DinoIndexStore.cpp) `DinoIndexWriter::finish()` 构造临时 `DinoIndexReader(generation_)` 全量重算 9 个 payload 校验和与解析数组的冗余 I/O，保持 `report.index_bytes` 口径与 `VERSION 0.4.0` 不变。
