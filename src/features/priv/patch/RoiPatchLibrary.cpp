@@ -592,11 +592,7 @@ struct RoiPatchLibrary::Impl
         auto bytes = cache.read<std::vector<char>>(expected);
         const bool miss = bytes.empty();
         if (miss)
-        {
             bytes = build();
-            if (!dino_weights && util::fileChecksum(source_path) != weights_checksum)
-                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Patch weights changed during build");
-        }
         deserializeSquareEngine(bytes);
         if (miss)
             cache.store({bytes.data(), bytes.size()}, expected);
@@ -629,8 +625,6 @@ struct RoiPatchLibrary::Impl
         {
             dino_weights = std::make_shared<model::internal::DinoV3Weights>(
                 model::internal::loadDinoV3Weights(model_file, config.model_name));
-            if (util::fileChecksum(model_file) != weights_checksum)
-                throw Exception(Status::ERROR_INVALID_ARGUMENT, "Patch weights changed during load");
             d = dino_weights->embed_dim;
         }
 

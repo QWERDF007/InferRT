@@ -328,8 +328,6 @@ void RoiSearch::Impl::buildOrLoad(const fs::path &weights, const std::vector<Roi
     priv::reportBuildProgress(callback, ImageSearchBuildStage::LoadingModel, 0, 0, 0, 1, 1);
     const auto &payload = stage->payload();
     writeIndex(payload, config_, *encoder, items, checksums, callback);
-    if (sources != roiSources(items) || checksum != util::fileChecksum(weights))
-        throw Exception(Status::ERROR_INVALID_ARGUMENT, "ROI inputs changed during extraction");
 
     expected.emplace_back("feature_dim", std::to_string(encoder->featureDim()));
     auto files = priv::payloadIdentity(payload, config_);

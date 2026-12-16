@@ -57,8 +57,6 @@ public:
         const auto precision          = config.model_precision;
         const auto preprocess_backend = config.preprocess_backend;
         extractor.emplace(std::move(config), weights, use_input_shape);
-        if (digest != util::fileChecksum(weights))
-            throw Exception(Status::INVALID_OPERATION, "Weights changed during encoder construction");
         auto append = [&](std::string_view part) {
             signature += std::to_string(part.size()) + ":";
             signature.append(part);

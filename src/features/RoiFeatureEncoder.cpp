@@ -5,7 +5,6 @@
 #include <CudaDeviceScope.hpp>
 #include <inferrt/core/Exception.hpp>
 #include <inferrt/features/RoiFeatureEncoder.hpp>
-#include <inferrt/util/FileManifest.hpp>
 #if INFERRT_BUILD_TENSORRT
 #    include <inferrt/model/ModelFactory.hpp>
 #endif
@@ -119,10 +118,7 @@ public:
             base.preprocess.input_height = default_edge;
         }
 #endif
-        const auto digest = util::fileChecksum(weights);
-        image_            = std::make_unique<priv::ImageFeatureExtractor>(std::move(base), weights, true);
-        if (digest != util::fileChecksum(weights))
-            throw Exception(Status::INVALID_OPERATION, "Weights changed during ROI feature encoder construction");
+        image_    = std::make_unique<priv::ImageFeatureExtractor>(std::move(base), weights, true);
         w_        = image_->inputWidth();
         h_        = image_->inputHeight();
         const auto &dims = image_->featureTensorShape();
@@ -154,10 +150,11 @@ public:
         summary_.preprocess_backend = preprocessBackendName(config_.preprocess_backend);
         summary_.input_memory =
             (!input_ports.empty() && input_ports.front().desc.memory_kind == MemoryKind::DEVICE) ? "device" : "host";
+        const auto file_name     = weights.filename().string();
         summary_.input_width     = w_;
         summary_.input_height    = h_;
         summary_.max_batch       = checkedSizeToInt(maxBatchSize(), "ROI feature encoder max batch");
-        summary_.cache_identity  = digest.substr(0, 12);
+        summary_.cache_identity  = file_name.empty() ? std::string("source") : file_name;
         summary_.workspace_bytes = plan->capabilities().session_device_memory_bytes;
     }
 

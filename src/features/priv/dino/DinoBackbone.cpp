@@ -126,8 +126,6 @@ DinoBackbone::DinoBackbone(const DinoRegionSearchConfig &config)
         std::lock_guard   lock(build_mutex);
         model_->buildOrLoad(config_.model.weights_file.string());
     }
-    if (signature_.weights_checksum != util::fileChecksum(config_.model.weights_file))
-        throw Exception(Status::NOT_READY, "DINO weights changed while loading the backbone");
 
     use_device_buffers_ = usesTensorRtRuntime(config_);
     if (use_device_buffers_ || config_.runtime.preprocess_backend == irt::PreprocessBackend::CUDA)

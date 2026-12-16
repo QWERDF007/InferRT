@@ -1,7 +1,6 @@
 #include "ImageSession.hpp"
 
 #include <CudaDeviceScope.hpp>
-#include <inferrt/util/FileManifest.hpp>
 #if INFERRT_BUILD_TENSORRT
 #    include <inferrt/model/ModelFactory.hpp>
 #    include <inferrt/model/Utils.hpp>
@@ -94,7 +93,6 @@ ImageSession::ImageSession(const std::string &path, const ImageSessionConfig &co
         cfg->setNumClasses(config.classes);
     auto model = CreateModel(native ? config.model : "onnx", std::move(cfg));
     validate(bool(model), "Unknown image model");
-    const auto digest = util::fileChecksum(path);
     if (ext == ".engine" || (!trt && !native))
         model->load(path);
     else
@@ -102,8 +100,7 @@ ImageSession::ImageSession(const std::string &path, const ImageSessionConfig &co
 #else
     validate(!config.precision && !config.strict_precision, "External CPU graphs determine precision");
     validate(runtime.isCpu(), "CPU graphs require a CPU runtime and use the graph batch range");
-    const auto digest = util::fileChecksum(path);
-    auto       model  = loadGraph(path, runtime);
+    auto model = loadGraph(path, runtime);
 #endif
     auto        plan   = std::make_shared<internal::ImagePlan>(std::move(model), device_);
     const auto &inputs = plan->input_ports;
@@ -152,8 +149,6 @@ ImageSession::ImageSession(const std::string &path, const ImageSessionConfig &co
     const bool is_native_weights = false;
 #endif
     const auto file_name = std::filesystem::path(path).filename().string();
-    if (digest != util::fileChecksum(path))
-        throw Exception(Status::INVALID_OPERATION, "Model file changed during image session construction");
     summary_.model_name  = !config.model.empty() ? config.model : (file_name.empty() ? std::string("external") : file_name);
     summary_.runtime     = runtime.toString();
     summary_.device      = modelRuntimeDeviceString(runtime);
@@ -166,7 +161,7 @@ ImageSession::ImageSession(const std::string &path, const ImageSessionConfig &co
     summary_.input_height       = size_.height;
     summary_.max_batch =
         plan->caps.fixed_batch_size > 0 ? plan->caps.fixed_batch_size : std::max(1, config.max_batch);
-    summary_.cache_identity  = (file_name.empty() ? std::string("source") : file_name) + "#" + digest.substr(0, 12);
+    summary_.cache_identity  = file_name.empty() ? std::string("source") : file_name;
     summary_.workspace_bytes = plan->caps.session_device_memory_bytes;
     plan_    = std::move(plan);
     runtime_ = runtime;

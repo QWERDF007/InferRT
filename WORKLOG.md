@@ -54,6 +54,23 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — 移除加载期冗余 `fileChecksum` 防替换双检（CL1–CL3，撤销 RF2 并清理历史 6 处二次复核）
+
+1. **目标**　按 [docs/0.4.0-移除冗余摘要双检方案.md](docs/0.4.0-移除冗余摘要双检方案.md) 一次性撤销 **RF2** 引入的整文件 `fileChecksum` 双检，并清理历史 6 处加载/构建完成后防磁盘原地替换的二次 `fileChecksum` 复核；同时完整保留 `BuildCache` 缓存键、表征签名、清单与懒加载校验（`FaissSearchCommon.hpp::loadEncoder`、`FeatureImage.hpp::decodeFile`、`IndexGeneration.cpp::publish`）所需的单次内容摘要。
+2. **当前状态**
+   - **已完成**：
+     - **CL1（撤销 RF2）**：清理 [ImageSession.cpp](src/model/priv/ImageSession.cpp) 与 [RoiFeatureEncoder.cpp](src/features/RoiFeatureEncoder.cpp) 中所有 `util::fileChecksum` 调用与 `<inferrt/util/FileManifest.hpp>`，将 `summary_.cache_identity` 改为零读盘记录文件名（空退化 `"source"`）；同步移除 [TestImageSession.cpp](tests/model/TestImageSession.cpp) `RejectsModelFileReplacementDuringConstruction` 与 [TestImageFeatureEncoder.cpp](tests/features/TestImageFeatureEncoder.cpp) `RoiEncoderRejectsWeightsReplacementDuringConstruction`（保留既有全部用例与 `executionSummary()` 断言）。
+     - **CL2（清理历史 6 处加载/构建后二次防替换校验）**：仅移除 [ImageFeatureEncoder.cpp](src/features/ImageFeatureEncoder.cpp)、[DinoBackbone.cpp](src/features/priv/dino/DinoBackbone.cpp)、[RoiPatchLibrary.cpp](src/features/priv/patch/RoiPatchLibrary.cpp)（2 处）、[IModelImpl.cpp](src/model/priv/IModelImpl.cpp)（2 处）、[ImageSearchImpl.cpp](src/search/priv/ImageSearchImpl.cpp) 与 [RoiSearchImpl.cpp](src/search/priv/RoiSearchImpl.cpp) 加载/构建/提取后的二次 `fileChecksum` 复核，完整保留各处首次摘要（`BuildCache`、`signature`、`manifest`）及 3 处禁止误删保留项。
+     - **CL3（方案文档口径同步）**：更新 [0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md)（顶部说明、§1 第 2 行、§2 RF2 状态）与 [neon-分析和方案.md](docs/neon-分析和方案.md)（摘要与 §4.1），未改动任何公共头文件或 `docs/manual/`。
+   - **未完成**：Linux CI（`core-only-linux`、`cuda-linux`）未在本机执行。
+3. **验证证据**（2026-12-16，Windows x64 + RTX 4060 + MSVC Release + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - §4.1 静态清理自检：`ImageSession.cpp` / `RoiFeatureEncoder.cpp` `fileChecksum` 匹配数为 `0`；8 处目标文件 `'changed during|changed while'` 匹配数为 `0`；`FaissSearchCommon.hpp`、`FeatureImage.hpp`、`IndexGeneration.cpp` 三处保留项匹配数均为 `1`。
+   - `build/full`：`cmake --build build/full --config Release --target inferrt_model inferrt_features inferrt_search inferrt_task inferrt_test_model inferrt_test_features inferrt_test_search inferrt_test_task inferrt_model_py inferrt_search_py --parallel` 编译通过；`inferrt_test_model.exe --gtest_filter="ImageSessionTest.*:ModelFactoryTest.*"` → `4/4 Passed (170 ms)`；`inferrt_test_task.exe` → `9/9 Passed (854 ms)`；设置 `ROI_DINO_WEIGHTS=F:/models/dinov3/dinov3_vits16.wts` 与 `INFERRT_DINO_SESSION_WEIGHTS=F:/models/dinov3/dinov3_vits16.wts` 后 `inferrt_test_features.exe --gtest_filter="ImageFeatureEncoderTest.*:RoiPatchLibraryTest.*:DinoRegionSearch*"` → `67 Passed, 2 Skipped`（`BatchesPreserveIdentityAndClusterIdenticalCrops` 与 `SelectsAcrossGalleryTilesAfterGrowth`，与基线一致）；同时设置 `INFERRT_TEST_RESNET18_WEIGHTS=F:/models/resnet/resnet18-f37072fd.pth` 后 `inferrt_test_search.exe` → `61/61 Passed (0 Skipped, 71601 ms)`（含 `ImageSearchTest.IdentityFollowsContentAcrossMovesAndRestoredTimestamps`）；Python `pytest -p no:cacheprovider tests/python/test_engine_cache.py tests/python/test_classifier.py tests/python/test_detector.py -k "same_path_replacement or execution_summary or roi_tokens or detection_gallery_task" --inferrt-build-dir=build/full --inferrt-strict-skips -v` → `4 passed, 17 deselected (0 skipped, 26.92s)`。
+   - `build/cpu-search`：`cmake --build build/cpu-search --config Release --target inferrt_model inferrt_features inferrt_search inferrt_task inferrt_test_task inferrt_image_py inferrt_search_py --parallel` 编译通过；`ctest --test-dir build/cpu-search -C Release --output-on-failure` → `13/13 Passed (96.67s，含 inferrt_package_relocation)`；`pytest -p no:cacheprovider tests/python/test_classifier.py -k "execution_summary or roi_tokens" --inferrt-build-dir=build/cpu-search --inferrt-strict-skips -v` → `2 passed, 7 deselected (0 skipped, 0.25s)`。
+   - 门禁与格式：`tools/quality_gates.py` → `finding_count: 0`；`tools/build_docs.py --check-sync`、`docs/manual/` 零 `U+00B7` 与 `git diff --check` 均通过，`CMakeLists.txt` 保持 `VERSION 0.4.0`。
+   - **未验证**：Linux 平台与多卡环境未运行。
+4. **下一步**　按用户指令提交 CL1–CL3 变更；后续继续保留 `0.4.0` 窗口直至门禁 5–6 就绪。
+
 ### 2026-12-16 — RF6：单卡洁净 Benchmark 横向补跑与 `0.4.0` 收口口径校准
 
 1. **目标**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) **RF6（P1）** 与 §4 `0.4.0` 冻结检查清单，在无并发 GPU 负载下补跑 `index` 与多模型 `features` 横向对照，诚实校准 [docs/architecture-review.md](docs/architecture-review.md)（§7 `P1-1`/`P1-34`/`P2-8`/`P2-14`/`P2-17` 及 §7.1）、[docs/neon-分析和方案.md](docs/neon-分析和方案.md) 与本账本的性能前后对照及未验证/跳过边界，保持 `CMakeLists.txt` 版本 `0.4.0`。

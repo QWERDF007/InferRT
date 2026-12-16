@@ -2,8 +2,6 @@
 #include <gtest/gtest.h>
 #include <inferrt/features/ImageFeatureEncoder.hpp>
 #include <inferrt/features/RoiFeatureEncoder.hpp>
-#include <inferrt/model/BackendRuntime.hpp>
-#include <inferrt/util/FileManifest.hpp>
 #include <opencv2/imgcodecs.hpp>
 
 #include <algorithm>
@@ -255,107 +253,4 @@ TEST(ImageFeatureEncoderTest, IndexedBatchFollowsRequestedImageOrder)
     EXPECT_TRUE(encoder.extractBatch(std::span<const cv::Mat>{}).empty());
     EXPECT_THROW(encoder.extract(cv::Mat{}), irt::Exception);
     EXPECT_THROW(encoder.extract(cv::Mat(5, 5, CV_32FC3)), irt::Exception);
-}
-
-namespace irt::model {
-INFERRT_MODEL_API void SetBackendRuntimeFactoryOverride(
-    std::unique_ptr<IBackendRuntime> (*factory)(ModelRuntime::Backend)) noexcept;
-} // namespace irt::model
-
-TEST(ImageFeatureEncoderTest, RoiEncoderRejectsWeightsReplacementDuringConstruction)
-{
-    using namespace irt::features;
-    namespace fs = std::filesystem;
-
-    struct FactoryOverrideGuard
-    {
-        explicit FactoryOverrideGuard(
-            std::unique_ptr<irt::model::IBackendRuntime> (*factory)(irt::model::ModelRuntime::Backend)) noexcept
-        {
-            irt::model::SetBackendRuntimeFactoryOverride(factory);
-        }
-        ~FactoryOverrideGuard() noexcept
-        {
-            irt::model::SetBackendRuntimeFactoryOverride(nullptr);
-        }
-    };
-
-    struct MutatingState
-    {
-        fs::path replacement;
-        bool     mutate{false};
-    };
-    static MutatingState *g_state = nullptr;
-
-    class StubRoiBackend final : public irt::model::IBackendRuntime
-    {
-    public:
-        irt::model::ModelRuntime::Backend backend() const noexcept override
-        {
-            return irt::model::ModelRuntime::Backend::ONNXRuntime;
-        }
-        void load(const std::string &path, const irt::model::IModelConfig &, const std::string &) override
-        {
-            if (g_state && g_state->mutate)
-                fs::copy_file(g_state->replacement, path, fs::copy_options::overwrite_existing);
-        }
-        std::vector<std::string> ioTensorNames(irt::TensorIOMode mode) const override
-        {
-            return mode == irt::TensorIOMode::Input ? std::vector<std::string>{"image"}
-                                                    : std::vector<std::string>{"x_norm_patchtokens"};
-        }
-        irt::Shape tensorShape(const std::string &name) const override
-        {
-            return name == "image" ? irt::Shape{1, 3, 32, 32} : irt::Shape{1, 4, 3};
-        }
-        irt::TensorDataType tensorDataType(const std::string &) const override { return irt::TensorDataType::F32; }
-        irt::MemoryKind     ioMemoryKind(irt::TensorIOMode) const noexcept override { return irt::MemoryKind::HOST; }
-        void                setTensorShape(const std::string &, const irt::Shape &) override {}
-
-    protected:
-        void executeNormalized(std::span<const irt::BufferView>, irt::ExecuteOptions) override {}
-    };
-
-    const auto dir = fs::path(testing::TempDir()) / ("roi-digest-" + std::to_string(std::random_device{}()));
-    ASSERT_TRUE(fs::create_directory(dir));
-    const auto graph_a = dir / "a.onnx";
-    const auto graph_b = dir / "b.onnx";
-    const auto target  = dir / "target.onnx";
-    writeRgbGraph(graph_a);
-    writeRgbGraph(graph_b);
-    {
-        std::ofstream append(graph_b, std::ios::binary | std::ios::app);
-        append << "mutated";
-    }
-    ASSERT_NE(irt::util::fileChecksum(graph_a), irt::util::fileChecksum(graph_b));
-
-    MutatingState state{graph_b, false};
-    g_state = &state;
-    FactoryOverrideGuard guard(
-        +[](irt::model::ModelRuntime::Backend) -> std::unique_ptr<irt::model::IBackendRuntime>
-        { return std::make_unique<StubRoiBackend>(); });
-
-    RoiFeatureConfig cfg;
-    cfg.model_runtime    = irt::model::ModelRuntime::parse("onnxruntime:cpu");
-    cfg.model_precision  = irt::model::ModelPrecision::FP32;
-    cfg.patch_size       = 16;
-
-    fs::copy_file(graph_a, target, fs::copy_options::overwrite_existing);
-    EXPECT_NO_THROW((void)RoiFeatureEncoder(cfg, target));
-
-    state.mutate = true;
-    try
-    {
-        (void)RoiFeatureEncoder(cfg, target);
-        g_state = nullptr;
-        fs::remove_all(dir);
-        FAIL() << "Expected RoiFeatureEncoder to reject weights replacement during construction";
-    }
-    catch (const irt::Exception &e)
-    {
-        g_state = nullptr;
-        fs::remove_all(dir);
-        EXPECT_EQ(e.code(), irt::Status::INVALID_OPERATION);
-        EXPECT_NE(std::string(e.what()).find("changed"), std::string::npos);
-    }
 }

@@ -503,10 +503,6 @@ void ImageSearch::Impl::buildOrLoadItems(const fs::path &weights_file, const fs:
     {
         priv::FeatureStore feature_store(priv::featureStorePath(staged), gallery_items.size(), extractor->featureDim());
         extractFeaturesToStore(gallery_paths, checksums, *extractor, feature_store, progress_callback);
-
-        if (gallery != galleryIdentity(gallery_items) || checksum != util::fileChecksum(weights_file))
-            throw Exception(Status::ERROR_INVALID_ARGUMENT, "ImageSearch inputs changed during extraction");
-
         buildIndexFromStore(gallery_items, staged, priv::faissBuildSettings(config_), feature_store, progress_callback);
     }
     expected.emplace_back("feature_dim", std::to_string(extractor->featureDim()));

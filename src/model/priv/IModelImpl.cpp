@@ -1001,11 +1001,6 @@ void IModelImpl::buildPortable(const std::string &weights_file, const std::files
         buildGraph(graph, weights.view());
         return std::make_shared<const std::string>(graph.serialize());
     }();
-    const auto digest = std::ranges::find_if(manifest, [](const auto &entry) {
-        return entry.first == "weights_fnv1a64";
-    });
-    if (digest == manifest.end() || digest->second != util::fileChecksum(std::filesystem::u8path(weights_file)))
-        throw Exception(Status::INVALID_OPERATION, "Model source changed during graph construction");
     loadPortable(program, cache_dir);
     onnx_program_  = std::move(program);
     onnx_manifest_ = std::move(manifest);
@@ -1250,8 +1245,6 @@ void IModelImpl::buildOrLoad(const std::string &weights_file)
 
     try
     {
-        if (irt::util::fileChecksum(source) != checksum)
-            throw Exception(Status::INVALID_OPERATION, "Model source changed during construction");
         saveRuntimeToFile(engine_file);
         writeEngineManifest(*this, engine_file, requested);
         cache.publish([&] { return engineManifestMatches(*this, engine_file, requested); });

@@ -1,9 +1,6 @@
-#include "priv/BackendRuntime.hpp"
-
 #include <gtest/gtest.h>
 #include <inferrt/model/Classifier.hpp>
 #include <inferrt/model/ModelFactory.h>
-#include <inferrt/util/FileManifest.hpp>
 #include <opencv2/core.hpp>
 
 #include <cstdint>
@@ -248,99 +245,4 @@ TEST(ModelFactoryTest, RejectsDuplicateRegistrationWithoutOverwriting)
     auto created = irt::model::CreateModel(key);
     ASSERT_NE(created, nullptr);
     EXPECT_TRUE(created->isValid());
-}
-
-namespace {
-struct FactoryOverrideGuard
-{
-    explicit FactoryOverrideGuard(
-        std::unique_ptr<irt::model::IBackendRuntime> (*factory)(irt::model::ModelRuntime::Backend)) noexcept
-    {
-        irt::model::SetBackendRuntimeFactoryOverride(factory);
-    }
-    ~FactoryOverrideGuard() noexcept
-    {
-        irt::model::SetBackendRuntimeFactoryOverride(nullptr);
-    }
-};
-
-struct FileMutatingLoadState
-{
-    std::filesystem::path replacement_source;
-    bool                  mutate_on_load{false};
-};
-
-FileMutatingLoadState *g_mutating_load_state = nullptr;
-
-class StubClassifierBackend final : public irt::model::IBackendRuntime
-{
-public:
-    irt::model::ModelRuntime::Backend backend() const noexcept override
-    {
-        return irt::model::ModelRuntime::Backend::ONNXRuntime;
-    }
-    void load(const std::string &path, const irt::model::IModelConfig &, const std::string &) override
-    {
-        if (g_mutating_load_state && g_mutating_load_state->mutate_on_load)
-        {
-            std::filesystem::copy_file(g_mutating_load_state->replacement_source, path,
-                                       std::filesystem::copy_options::overwrite_existing);
-        }
-    }
-    std::vector<std::string> ioTensorNames(irt::TensorIOMode mode) const override
-    {
-        return mode == irt::TensorIOMode::Input ? std::vector<std::string>{"images"}
-                                                : std::vector<std::string>{"logits"};
-    }
-    irt::Shape tensorShape(const std::string &name) const override
-    {
-        return name == "images" ? irt::Shape{1, 3, 16, 16} : irt::Shape{1, 2};
-    }
-    irt::TensorDataType tensorDataType(const std::string &) const override { return irt::TensorDataType::F32; }
-    irt::MemoryKind     ioMemoryKind(irt::TensorIOMode) const noexcept override { return irt::MemoryKind::HOST; }
-    void                setTensorShape(const std::string &, const irt::Shape &) override {}
-
-protected:
-    void executeNormalized(std::span<const irt::BufferView>, irt::ExecuteOptions) override {}
-};
-} // namespace
-
-TEST(ImageSessionTest, RejectsModelFileReplacementDuringConstruction)
-{
-    TempDirGuard tmp("inferrt_test_image_session_digest_guard");
-    const auto   model_a = tmp.dir / "a.onnx";
-    const auto   model_b = tmp.dir / "b.onnx";
-    const auto   target  = tmp.dir / "target.onnx";
-    onnxpb::writeClassifierOnnx(model_a, 3, false, false);
-    onnxpb::writeClassifierOnnx(model_b, 1, false, false);
-    ASSERT_NE(irt::util::fileChecksum(model_a), irt::util::fileChecksum(model_b));
-
-    FileMutatingLoadState state{model_b, false};
-    g_mutating_load_state = &state;
-    FactoryOverrideGuard guard(
-        +[](irt::model::ModelRuntime::Backend) -> std::unique_ptr<irt::model::IBackendRuntime>
-        { return std::make_unique<StubClassifierBackend>(); });
-
-    irt::ClassifierConfig cfg;
-    cfg.runtime = "onnxruntime:cpu";
-    cfg.labels  = {"dark", "bright"};
-
-    std::filesystem::copy_file(model_a, target, std::filesystem::copy_options::overwrite_existing);
-    const auto expected_prefix = "target.onnx#" + irt::util::fileChecksum(model_a).substr(0, 12);
-    auto       ok_cls          = irt::Classifier::load(target.string(), cfg);
-    EXPECT_EQ(ok_cls.executionSummary().cache_identity, expected_prefix);
-
-    state.mutate_on_load = true;
-    try
-    {
-        (void)irt::Classifier::load(target.string(), cfg);
-        g_mutating_load_state = nullptr;
-        FAIL() << "Expected Classifier::load to reject model file replacement during construction";
-    }
-    catch (const irt::Exception &e)
-    {
-        g_mutating_load_state = nullptr;
-        EXPECT_EQ(e.code(), irt::Status::INVALID_OPERATION);
-        EXPECT_NE(std::string(e.what()).find("changed"), std::string::npos);
-    }
 }
