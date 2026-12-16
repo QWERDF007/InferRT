@@ -1165,6 +1165,25 @@ def _parse_engine_cpp_metrics(stdout: str) -> tuple[float, float, float, float]:
     return float(p50), float(p95), float(p99), float(throughput)
 
 
+def _int_metric(metrics: Any, field: str) -> int | None:
+    val = getattr(metrics, field, None)
+    return int(val) if isinstance(val, int) and not isinstance(val, bool) else None
+
+
+def _sample_quiescent_stream_metrics(stream: Any, timeout_s: float = 2.0) -> Any:
+    """Wait briefly until in-flight batches finish updating cumulative metrics."""
+    metrics = stream.metrics()
+    deadline = time.perf_counter() + timeout_s
+    while True:
+        inflight = getattr(metrics, "inflight_batches", 0)
+        if not isinstance(inflight, int) or isinstance(inflight, bool) or inflight <= 0:
+            return metrics
+        if time.perf_counter() >= deadline:
+            return metrics
+        time.sleep(0.001)
+        metrics = stream.metrics()
+
+
 def run_runtime(argv: list[str]) -> int:
     allowed = ("direct", "batch", "stream", "engine-cpp")
     parser = _common_parser("Benchmark model execution paths (direct / batch / stream / engine-cpp).", "direct,batch,stream")
@@ -1315,6 +1334,14 @@ def run_runtime(argv: list[str]) -> int:
                     for _ in range(args.warmup):
                         reqs = [stream.submit(frame) for _ in range(args.batch_size)]
                         _ = [r.result() for r in reqs]
+
+                    before_d2h: int | None = None
+                    before_mat: int | None = None
+                    if hasattr(stream, "metrics"):
+                        before_m = _sample_quiescent_stream_metrics(stream)
+                        before_d2h = _int_metric(before_m, "d2h_bytes")
+                        before_mat = _int_metric(before_m, "materialized_bytes")
+
                     for _ in range(args.repeats):
                         t0 = time.perf_counter()
                         reqs = [stream.submit(frame) for _ in range(args.batch_size)]
@@ -1328,20 +1355,21 @@ def run_runtime(argv: list[str]) -> int:
                         else:
                             for sample_out in outs:
                                 _record_compare(sample_out)
+
                     if hasattr(stream, "metrics"):
-                        m = stream.metrics()
-                        pinned_cap = getattr(m, "pinned_memory_capacity_bytes", None)
-                        if isinstance(pinned_cap, int) and not isinstance(pinned_cap, bool):
+                        after_m = _sample_quiescent_stream_metrics(stream)
+                        pinned_cap = _int_metric(after_m, "pinned_memory_capacity_bytes")
+                        if pinned_cap is not None:
                             pinned_memory_mb = float(pinned_cap) / (1024.0 * 1024.0)
-                        arena_cap = getattr(m, "device_arena_bytes", None)
-                        if isinstance(arena_cap, int) and not isinstance(arena_cap, bool):
+                        arena_cap = _int_metric(after_m, "device_arena_bytes")
+                        if arena_cap is not None:
                             device_arena_mb = float(arena_cap) / (1024.0 * 1024.0)
-                        d2h_val = getattr(m, "d2h_bytes", None)
-                        if isinstance(d2h_val, int) and not isinstance(d2h_val, bool):
-                            d2h_bytes = int(d2h_val)
-                        mat_val = getattr(m, "materialized_bytes", None)
-                        if isinstance(mat_val, int) and not isinstance(mat_val, bool):
-                            materialized_bytes = int(mat_val)
+                        after_d2h = _int_metric(after_m, "d2h_bytes")
+                        if after_d2h is not None:
+                            d2h_bytes = max(0, after_d2h - (before_d2h or 0))
+                        after_mat = _int_metric(after_m, "materialized_bytes")
+                        if after_mat is not None:
+                            materialized_bytes = max(0, after_mat - (before_mat or 0))
 
             stats = latency_stats(times)
             parity_status: Literal["passed", "failed", "not_verified"] = "passed" if parity_ok else "failed"

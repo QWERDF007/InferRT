@@ -979,12 +979,6 @@ def test_runtime_stream_records_pinned_memory_and_copy_bytes(tmp_path: Path, mon
 
     suites = _import_benchmark_suites()
 
-    class FakeMetrics:
-        pinned_memory_capacity_bytes = 2 * 1024 * 1024
-        device_arena_bytes = 4 * 1024 * 1024
-        d2h_bytes = 1024
-        materialized_bytes = 512
-
     class FakeRequest:
         def __init__(self, value) -> None:
             self._value = value
@@ -995,6 +989,8 @@ def test_runtime_stream_records_pinned_memory_and_copy_bytes(tmp_path: Path, mon
     class FakeStream:
         def __init__(self) -> None:
             self.closed = False
+            self.d2h_total = 0
+            self.mat_total = 0
 
         def __enter__(self):
             return self
@@ -1003,11 +999,23 @@ def test_runtime_stream_records_pinned_memory_and_copy_bytes(tmp_path: Path, mon
             self.closed = True
 
         def submit(self, frame):
+            self.d2h_total += 512
+            self.mat_total += 256
             return FakeRequest(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
 
         def metrics(self):
             assert not self.closed, "metrics() must be sampled before exiting with-block/close()"
-            return FakeMetrics()
+            return type(
+                "FakeMetrics",
+                (),
+                {
+                    "pinned_memory_capacity_bytes": 2 * 1024 * 1024,
+                    "device_arena_bytes": 4 * 1024 * 1024,
+                    "d2h_bytes": self.d2h_total,
+                    "materialized_bytes": self.mat_total,
+                    "inflight_batches": 0,
+                },
+            )()
 
     class FakeEncoder:
         @staticmethod
@@ -1042,3 +1050,110 @@ def test_runtime_stream_records_pinned_memory_and_copy_bytes(tmp_path: Path, mon
     assert entry["device_arena_mb"] == pytest.approx(4.0)
     assert entry["d2h_bytes"] == 1024
     assert entry["materialized_bytes"] == 512
+
+
+def test_runtime_stream_excludes_warmup_from_copy_bytes(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+
+    suites = _import_benchmark_suites()
+
+    class FakeRequest:
+        def __init__(self, value) -> None:
+            self._value = value
+
+        def result(self):
+            return self._value
+
+    class CountingStream:
+        def __init__(self) -> None:
+            self.closed = False
+            self.d2h_total = 0
+            self.mat_total = 0
+            self._pending_d2h = 0
+            self._pending_mat = 0
+            self._inflight = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.closed = True
+
+        def submit(self, frame):
+            # Simulate finishBatch() completing asynchronously one beat after r.result().
+            self._pending_d2h += 256
+            self._pending_mat += 128
+            self._inflight = 1
+            return FakeRequest(np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32))
+
+        def metrics(self):
+            assert not self.closed
+            if self._inflight > 0:
+                snap = type(
+                    "MetricsSnap",
+                    (),
+                    {
+                        "pinned_memory_capacity_bytes": 2 * 1024 * 1024,
+                        "device_arena_bytes": 1024 * 1024,
+                        "d2h_bytes": self.d2h_total,
+                        "materialized_bytes": self.mat_total,
+                        "inflight_batches": self._inflight,
+                    },
+                )()
+                self.d2h_total += self._pending_d2h
+                self.mat_total += self._pending_mat
+                self._pending_d2h = 0
+                self._pending_mat = 0
+                self._inflight = 0
+                return snap
+            return type(
+                "MetricsSnap",
+                (),
+                {
+                    "pinned_memory_capacity_bytes": 2 * 1024 * 1024,
+                    "device_arena_bytes": 1024 * 1024,
+                    "d2h_bytes": self.d2h_total,
+                    "materialized_bytes": self.mat_total,
+                    "inflight_batches": 0,
+                },
+            )()
+
+    class FakeEncoder:
+        @staticmethod
+        def load(*args, **kwargs):
+            return FakeEncoder()
+
+        def __call__(self, frame):
+            return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+        def stream(self, **kwargs):
+            return CountingStream()
+
+    monkeypatch.setitem(sys.modules, "inferrt", type("FakeSdk", (), {"__file__": __file__, "Encoder": FakeEncoder}))
+
+    entries = {}
+    for warmup in (0, 3):
+        out_dir = tmp_path / f"rt_w{warmup}"
+        rc = suites.run_group(
+            "runtime",
+            [
+                "--task", "encoder",
+                "--model", "dinov3_vits16",
+                "--weights", str(tmp_path / "w.wts"),
+                "--methods", "stream",
+                "--batch-size", "4",
+                "--warmup", str(warmup),
+                "--repeats", "2",
+                "--image-size", "32",
+                "--output", str(out_dir),
+            ],
+        )
+        assert rc == 0
+        entries[warmup] = json.loads((out_dir / "runtime.json").read_text(encoding="utf-8"))["methods"]["stream"]
+
+    assert entries[0]["d2h_bytes"] == 2048
+    assert entries[3]["d2h_bytes"] == 2048
+    assert entries[0]["materialized_bytes"] == 1024
+    assert entries[3]["materialized_bytes"] == 1024
+    assert entries[0]["pinned_memory_mb"] == pytest.approx(2.0)
+    assert entries[3]["pinned_memory_mb"] == pytest.approx(2.0)

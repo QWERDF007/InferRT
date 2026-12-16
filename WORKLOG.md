@@ -54,6 +54,21 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — D1：修复 `run_runtime` `stream` 路径复制量包含预热阶段
+
+1. **目标**　按 [docs/0.4.0-M4验收收口与基准补齐方案.md](docs/0.4.0-M4验收收口与基准补齐方案.md) **Step 1（D1）** 修复 [benchmark_suites.py](tools/benchmark_suites.py) `run_runtime()` `stream` 分支将预热批计入 `d2h_bytes` / `materialized_bytes` 以及预热后异步 `finishBatch()` 未落账的竞态问题。
+2. **当前状态**
+   - **已完成**：
+     - [benchmark_suites.py](tools/benchmark_suites.py)：新增 `_int_metric()` 与 `_sample_quiescent_stream_metrics()`（在 `with task_obj.stream(...) as stream:` 内轮询等待 `inflight_batches <= 0`），并在预热循环后、测量循环前后分别采样 `before_d2h`/`before_mat` 与 `after_d2h`/`after_mat` 做差值核算，同时保留 `pinned_memory_capacity_bytes` / `device_arena_bytes` 采样在 `with` 块内执行。
+     - [test_benchmark_suites.py](tests/tools/test_benchmark_suites.py)：将 `test_runtime_stream_records_pinned_memory_and_copy_bytes` 改为真实累计模型，并新增 `test_runtime_stream_excludes_warmup_from_copy_bytes`（模拟 `finishBatch` 异步延迟落账 + `--warmup 0` 与 `--warmup 3` 对照），先跑确认双红灯再转绿。
+   - **未完成**：`docs/0.4.0-M4验收收口与基准补齐方案.md` 的 D2–D4 尚未实施；本次改动尚未提交。
+3. **验证证据**（2026-12-16，Windows x64 + RTX 4060 + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - TDD 红灯：`pytest -p no:cacheprovider tests/tools/test_benchmark_suites.py -k "test_runtime_stream_" -v` → 2 failed（`2048 != 1024` 与 `0 != 2048`）。
+   - TDD 绿灯与完整单测：`pytest -p no:cacheprovider tests/tools/test_benchmark_suites.py -v` → `23 passed in 19.22s`。
+   - 真机 GPU 对照：`tools/inferrt-benchmark runtime --inferrt-build-dir build/full --task encoder --model dinov3_vits16 --weights F:/models/dinov3/dinov3_vits16.wts --methods stream --batch-size 4 --repeats 2` 在 `--warmup 0` 与 `--warmup 3` 下均实测 `d2h_bytes = 12288`、`materialized_bytes = 12288`、`pinned_memory_mb = 4.60546875`、`device_arena_mb = 2.302734375`。
+   - 门禁与格式：`tools/quality_gates.py` → `finding_count: 0`；`tools/build_docs.py --check-sync` 与 `git diff --check` 均退出码 `0`；`CMakeLists.txt` 保持 `VERSION 0.4.0`。
+4. **下一步**　按用户后续指令决定是否提交 D1，或继续实施 `docs/0.4.0-M4验收收口与基准补齐方案.md` Step 2（D2）。
+
 ### 2026-12-16 — C4：移除 `ImageSearchImpl` / `RoiSearchImpl` 写完 manifest 后的冗余回读比对
 
 1. **目标**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) **Step 6（C4）** 移除 [ImageSearchImpl.cpp](src/search/priv/ImageSearchImpl.cpp)（`saveImageSearchManifest` 与 `buildOrLoadItems`）与 [RoiSearchImpl.cpp](src/search/priv/RoiSearchImpl.cpp)（`build`）写出 JSON manifest 后立刻 `loadJsonManifest` 回读比对的冗余盘 I/O，直接由内存条目构造 `util::ManifestMap` 传递给索引加载路径；至本轮为止，方案 6 个工作包（`B1–B2` + `C1–C4`）已在 Windows 单卡与 `build/full` / `build/cpu-search` 双预设全部闭环。
