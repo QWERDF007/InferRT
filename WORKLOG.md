@@ -54,6 +54,23 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — RF6：单卡洁净 Benchmark 横向补跑与 `0.4.0` 收口口径校准
+
+1. **目标**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) **RF6（P1）** 与 §4 `0.4.0` 冻结检查清单，在无并发 GPU 负载下补跑 `index` 与多模型 `features` 横向对照，诚实校准 [docs/architecture-review.md](docs/architecture-review.md)（§7 `P1-1`/`P1-34`/`P2-8`/`P2-14`/`P2-17` 及 §7.1）、[docs/neon-分析和方案.md](docs/neon-分析和方案.md) 与本账本的性能前后对照及未验证/跳过边界，保持 `CMakeLists.txt` 版本 `0.4.0`。
+2. **当前状态**
+   - **已完成**：
+     - 单卡洁净补跑 `index` 与双模型 `features`（`dinov2_vits14` + `dinov3_vits16`），实测记录 `py312` Python `faiss` 因 `_swigfaiss` DLL 缺失无法导入并单列 `Skipped-Env`。
+     - [architecture-review.md](docs/architecture-review.md)：更新 §7 `P1-1`/`P1-34`/`P2-8`/`P2-14`/`P2-17` 与 §7.1 门禁 4 备注，并在 §7.1 新增「性能优化前后对照口径校准」，区分“已具同条件前后实测对照”（CPU `ops::RoIAlign` 9.58x/9.80x、`irt.NMS()` 1.19x / `alloc_delta=0`、`PyModel.infer` 1.24x / `alloc_delta=0`、`DinoRegionSearch` 查询路径优化 `wall 2877.6 -> 2069.7 ms`）与“仅具等价性回归与现态基准”（模板粗层掩膜收缩、聚类 AVX2 4 路核、曲线 Householder QR 分块求解）。
+     - [neon-分析和方案.md](docs/neon-分析和方案.md)：同步 WP6 与新增 §4.1 `RF1–RF6` 补充收口记录。
+   - **明确延后至 M5 / `1.0.0` 门禁（未实施）**：`CMakeLists.txt` 保持 `VERSION 0.4.0`；门禁 5（Linux CI 与双卡/多 GPU `UsesMultipleDevicesWhenAvailable`）与门禁 6（`VisionTools`/`VisionRT`/`DeepLearningTool` 独立下游工程去兼容迁移与 `0.4.0` 回滚演练）；暂不删除旧底层类，保留 `assets/数据/形状匹配/` 与 `启动mcp.bat` 未跟踪。
+3. **验证证据**（2026-12-16，Windows x64 + RTX 4060 + MSVC Release + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - `faiss` 探测：`python.exe -c "import faiss; print(faiss.__file__)"` → `ImportError: DLL load failed while importing _swigfaiss: 找不到指定的模块`；故 `index` 组 `flat-cpu`、`flat-gpu`、`ivf-cpu`、`ivf-pq-cpu` 计为 **`Skipped-Env`**。
+   - 单卡洁净 `index` 实测：`inferrt-benchmark index --inferrt-build-dir build/full --methods exact-numpy,gallery-cpu,gallery-gpu --weights F:/models/dinov3/dinov3_vits16.wts --dataset assets/pics --output "$env:TEMP/inferrt-rf6-index"` → 退出码 `0`、`failures == {}`：`exact-numpy`（`recall_at_k=1.0`, `p50=6.1570 ms`, `qps=9054.15`, `cpu`, `FP32`）、`gallery-cpu`（`recall_at_k=1.0`, `search_p50=0.0030 ms`, `qps=305188.13`, `cpu`, `FP32`）、`gallery-gpu`（`recall_at_k=1.0`, `search_p50=0.3461 ms`, `qps=1720.41`, `cuda:0`, `FP32`）。
+   - 单卡洁净多模型 `features` 实测：`inferrt-benchmark features --inferrt-build-dir build/full --models "dinov2_vits14=samples/model/classification/dinov2_vits14.wts,dinov3_vits16=F:/models/dinov3/dinov3_vits16.wts" --dataset assets/pics --output "$env:TEMP/inferrt-rf6-features"` → 退出码 `0`、`failures == {}`：`dinov2_vits14`（`p50=6.6981 ms`, `batch_consistency_verified=true`, `retrieval_quality_verified=false`, `retrieval_quality_reason="unlabeled_dataset_consistency_only"`, `consistency_max_abs_diff=0.0`, `workspace_bytes=9468928`）与 `dinov3_vits16`（`p50=3.4544 ms`, `batch_consistency_verified=true`, `retrieval_quality_verified=false`, `retrieval_quality_reason="unlabeled_dataset_consistency_only"`, `consistency_max_abs_diff=0.0`, `workspace_bytes=1385472`）。
+   - 工具、文档与门禁复核：`pytest -p no:cacheprovider tests/tools/ tests/docs/test_docs_sphinx.py -v`（`133 passed, 1 skipped`）、`tools/quality_gates.py`（`finding_count: 0`）、`tools/build_docs.py --check-sync`、`git diff --check` 均通过，`CMakeLists.txt` 保持 `VERSION 0.4.0`。
+   - **未验证**：Linux CI（`core-only-linux`、`cuda-linux`、`check_disk_full.sh`/`check_ext4_recovery.sh`）、双卡调度、Python `faiss` IVF/PQ 与真实下游迁移/回滚演练。
+4. **下一步**　按用户指令提交 RF6 文档与账本收口改动；后续待 Linux/多卡环境与下游工程就绪后，按门禁 5–6 推进 M5。
+
 ### 2026-12-16 — RF5：修复 Benchmark CLI 默认输出路径、可执行示例命令及文档断链
 
 1. **目标**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) **RF5（P1）** 为 `tools/benchmark_match.py` 与 `tools/benchmark_retrieval.py` 提供默认 `--output` 目录（同时保留 `retrieval` `--weights` 必填），补齐 [docs/重构方案.md](docs/重构方案.md) 与 [docs/manual/samples/benchmarks.md](docs/manual/samples/benchmarks.md) 中可直接运行的 CPU/GPU 命令示例，并消除 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) 第 3 行失效相对链接 `[6.3-分析.md](6.3-分析.md)`。

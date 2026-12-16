@@ -9,6 +9,7 @@
 > - **WP4（`GAP-04/05/09`，P1/P2）**：✅ **已闭环并通过单测、真机模型与 C++ 基准复测**（2026-12-15）：已修复 `tools/benchmark_suites.py` 顺序依赖与仅查首项的 Parity 伪通过、空检测与 `--warmup 0` 崩溃、`cuda-ops-cpp` 折叠与伪误差、`gallery-cpu/gpu` 自查召回、`features` 合成/数据集失真，以及 Windows `peak_rss_mb` 截断与资源/精度解耦字段。
 > - **WP5（`GAP-08/13`，P2）**：✅ **已闭环并通过 `cpu-search` / `full` 双预设与真机模型复测**（2026-12-15）：新增零第三方依赖 `irt::ExecutionSummary` 与 `formatExecutionSummary()`，`Detector`/`Classifier`/`InstanceSegmenter`/`ImageFeatureEncoder` 及 Python 暴露 `execution_summary` / `explain()`，`Task::explain()` 升级为四阶段 `[detect]`/`[crop]`/`[encode]`/`[search]` 诊断格式，并完成 `tools/benchmark_suites.py` 真值接入。
 > - **WP6（`GAP-07`，P1）**：✅ **已闭环（M0–M4 Windows 单卡全绿，`1.0.0` 暂缓维持 `0.4.0`）**（2026-12-15）：已在 [architecture-review.md](architecture-review.md#ch7) §7 建账 `P0-1..P2-26` 共 95 项逐号闭环台账与 §7.1 放行总检（92 项 `代码修复`、3 项 `延后M5(0.4.0兼容期)`；M0–M4 91 项全部 `Passed`、`Open = 0`），完成 6 预设全量 CTest、8 组无并发 `inferrt-benchmark` 与两处条件测试漂移修复；因门禁 5（Linux CI / 多 GPU）与门禁 6（下游应用迁移与回滚演练）未满足，维持 `CMakeLists.txt` 版本 `0.4.0` 与旧底层类兼容窗口。
+> - **RF1–RF6 收口修复（P0/P1，2026-12-16）**：✅ **已在 Windows 单卡闭环**（详见 [0.4.0-收口修复方案.md](0.4.0-收口修复方案.md) 与 [WORKLOG.md](../WORKLOG.md)）：完成 `TaskStream::close()` `CloseCoordinator` 并发收口（RF1）、`ImageSession` / `RoiFeatureEncoder` 构造期校验和双检（RF2）、`features` `batch_consistency_verified` 与恒置 `False` 的 `retrieval_quality_verified` 拆清（RF3）、`RoiFeatureEncoder::executionSummary()` / `benchmark_retrieval.py` 消除 `"unknown"` / `Task::explain()` `[encode]` `transfer=`（RF4）、Benchmark CLI 默认 `--output` 与文档可执行命令及断链清理（RF5），以及单卡 `index`/`features` 横向补跑与加速口径诚实校准（RF6）；仍维持 `0.4.0`，Linux CI/多卡与下游迁移/回滚继续留待门禁 5–6。
 
 ---
 
@@ -715,4 +716,13 @@ cmake --build --preset full-release --parallel
 | **Step 4** | **WP4（P1/P2）** | ✅ 已闭环 | 无 | `tools/benchmark_suites.py` + `tests/tools/test_benchmark_suites.py` | 消除基准伪通过与崩溃，恢复 M2/M4 验收数据可信度 |
 | **Step 5** | **WP5（P2）** | ✅ 已闭环 | 无 | `core` + `model` + `features` + `search` + `task` + `python` + `benchmark_suites.py` | 补齐四阶段 `Task::explain()` 与真实精度/设备/工作区内省 |
 | **Step 6** | **WP6（P1）** | ✅ **已闭环（维持 `0.4.0`）** | WP1–WP5 全部完成 | `docs/architecture-review.md` + `WORKLOG.md` + 2 处条件测试修复 | 完成 95 项逐号闭环审计、全矩阵复测与 8 组洁净基准；因门禁 5–6 未满足裁决暂缓 `1.0.0` |
+
+### 4.1 `0.4.0` 补充收口记录（RF1–RF6，2026-12-16）
+
+按 [0.4.0-收口修复方案.md](0.4.0-收口修复方案.md) 对复审提出的 8 项隐患完成 P0/P1 逐包闭环（详细验证命令与数据见 [WORKLOG.md](../WORKLOG.md) 与 [architecture-review.md](architecture-review.md#ch7) §7 / §7.1）：
+
+- **RF1–RF2（P0 并发与摘要边界）**：引入 [CloseCoordinator.hpp](../src/task/priv/CloseCoordinator.hpp) 消除 `TaskStream::close()` 并发读写 `worker.get_id()` UB 与异常滞留 `Closing` 死等；补齐 `ImageSession` 与 `RoiFeatureEncoder` 加载前后 `util::fileChecksum()` 摘要双检。
+- **RF3–RF4（P0/P1 基准真实性与内省贯通）**：`benchmark_suites.py` 拆出 `batch_consistency_verified` 并将无标签数据集/合成吞吐 `retrieval_quality_verified` 恒置为 `False`；`RoiFeatureEncoder`、`PyRoiEncoder` 与 `_image_tasks.pyi` 暴露 `executionSummary` / `execution_summary` 消除 `benchmark_retrieval.py` `"unknown"`；`Task::explain()` `[encode]` 段补齐 `transfer=`。
+- **RF5–RF6（P1 文档可执行性与单卡横向校准）**：`benchmark_match.py` / `benchmark_retrieval.py` 补充默认 `--output`，补齐可执行命令并移除本文第 3 行失效相对链接；单卡补跑 `index`（`exact-numpy`/`gallery-cpu`/`gallery-gpu` `recall_at_k=1.0`，`py312` Python `faiss` 因 `_swigfaiss` DLL 缺失无法导入故 `flat-cpu`/`flat-gpu`/`ivf-cpu`/`ivf-pq-cpu` 记 `Skipped-Env`）与 `features`（`dinov2_vits14` + `dinov3_vits16`）；诚实分列“已具同条件前后实测对照”与“仅具等价性回归与现态基准”。
+- **继续延后至 M5 / `1.0.0` 门禁**：`CMakeLists.txt` 保持 `0.4.0`，门禁 5（Linux CI 与多 GPU）与门禁 6（独立下游工程去兼容迁移与 0.4.0 回滚演练）未在当前仓库外执行前，不删除旧底层类或升版 `1.0.0`。
 
