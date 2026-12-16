@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-02T01:06:15Z",
-  "updated_at": "2026-12-16T06:37:52Z",
+  "updated_at": "2026-12-16T06:59:23Z",
   "files": {
     ".clang-format": {
       "role": "index",
@@ -335,15 +335,15 @@
     },
     "WORKLOG.md": {
       "role": "index",
-      "sha256": "9d8f5acd24e20af5b1d4a639561013861b586792ad9fb00219096ca2670f4dab",
-      "size": 373099,
-      "normalized_sha256": "9d8f5acd24e20af5b1d4a639561013861b586792ad9fb00219096ca2670f4dab"
+      "sha256": "76c4ee422b7b09b38434a8095a93476498747b46fd8926713e771dea261613e1",
+      "size": 376333,
+      "normalized_sha256": "76c4ee422b7b09b38434a8095a93476498747b46fd8926713e771dea261613e1"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "571de669f6667358e8dcbdfb887932c449799943d931894cdbb323bd851b5fc5",
-      "size": 263078,
-      "normalized_sha256": "571de669f6667358e8dcbdfb887932c449799943d931894cdbb323bd851b5fc5"
+      "sha256": "7867e868c59e004cb116a6de4ef0bf3204acfdbf687dc10780061ac45d978967",
+      "size": 263107,
+      "normalized_sha256": "7867e868c59e004cb116a6de4ef0bf3204acfdbf687dc10780061ac45d978967"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -3077,9 +3077,9 @@
     },
     "src/features/priv/dino/DinoIndexStore.cpp": {
       "role": "index",
-      "sha256": "282efafea4239d367a266804af4ea6f1a6f957142d75d32ccc37b9164900c543",
-      "size": 45711,
-      "normalized_sha256": "282efafea4239d367a266804af4ea6f1a6f957142d75d32ccc37b9164900c543"
+      "sha256": "322ab4856114122680510a46d3d8322d20c4e8c57919a4dbac6ee82653318fcc",
+      "size": 45819,
+      "normalized_sha256": "322ab4856114122680510a46d3d8322d20c4e8c57919a4dbac6ee82653318fcc"
     },
     "src/features/priv/dino/DinoIndexStore.hpp": {
       "role": "index",
@@ -4427,9 +4427,9 @@
     },
     "src/search/priv/FlatGalleryCore.hpp": {
       "role": "index",
-      "sha256": "6dcfa69562e2ab3c647a9992807ace4835c4ba673ee2863ec9ab8fbefa120dd3",
-      "size": 12569,
-      "normalized_sha256": "6dcfa69562e2ab3c647a9992807ace4835c4ba673ee2863ec9ab8fbefa120dd3"
+      "sha256": "d236b9799987d099f96af5d9eb41b63ec52c4e1342ef6baac93ab243e1422563",
+      "size": 12445,
+      "normalized_sha256": "d236b9799987d099f96af5d9eb41b63ec52c4e1342ef6baac93ab243e1422563"
     },
     "src/search/priv/ImageIndexGeneration.cpp": {
       "role": "index",
