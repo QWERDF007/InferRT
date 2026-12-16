@@ -54,6 +54,44 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — D3：补齐有标签图像特征模型检索质量横向对比
+
+1. **目标**　按 [docs/0.4.0-M4验收收口与基准补齐方案.md](docs/0.4.0-M4验收收口与基准补齐方案.md) **Step 3（D3）** 为 [benchmark_suites.py](tools/benchmark_suites.py) `run_features()` 增加可选 `--labeled-dataset` 与 `--top-k`（复用 `benchmark_match` / `benchmark_retrieval` 并拦截常量退化向量），并为 [benchmark_retrieval.py](tools/benchmark_retrieval.py) 增加 `--model` 参数，完成真实 GPU 多模型同条件有标签 ROI 检索对比。
+2. **当前状态**
+   - **已完成**：
+     - [benchmark_suites.py](tools/benchmark_suites.py)：新增 `_load_labeled_roi_crops()` 与 `_evaluate_labeled_roi_retrieval()`，为 `run_features()` 增加 `--labeled-dataset` 与 `--top-k`，输出 `labeled_effective_recall`、`labeled_macro_recall`、`labeled_hit_at_1`、`labeled_mrr_at_k`、`labeled_positive_pairs` 与 `embedding_sim_std`，当非对角相似度标准差 `<= 1e-4` 时标 `retrieval_quality_verified=False`（`degenerate_constant_embeddings`），未传 `--labeled-dataset` 时保持原判定行为。
+     - [benchmark_retrieval.py](tools/benchmark_retrieval.py)：为 `measure()` 与 `main()` CLI 新增 `--model`（默认 `"dinov3_vits16"`），透传至 `sdk.RoiEncoder.load(..., model=model)` 并写入报告。
+     - [test_benchmark_suites.py](tests/tools/test_benchmark_suites.py) 与 [test_match_benchmark.py](tests/tools/test_match_benchmark.py)：新增 `test_features_labeled_dataset_verifies_real_retrieval_quality`、`test_features_labeled_dataset_rejects_constant_encoder`，扩展 `test_retrieval_measure_reads_execution_summary_without_unknown` 校验 `model="dinov2_vits14"` 透传，均先红后绿。
+   - **未完成**：`docs/0.4.0-M4验收收口与基准补齐方案.md` 的 D4 尚未实施；工作区 D2 与 D3 均尚未提交。
+3. **验证证据**（2026-12-16，Windows x64 + RTX 4060 + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - TDD 红灯 → 绿灯：3 项新增/扩展测试先跑全红（`unrecognized arguments: --labeled-dataset` / `TypeError: unexpected keyword argument 'model'`），修改后全量工具与文档 pytest（`test_benchmark_suites.py` + `test_match_benchmark.py` + `test_docs_build.py` + `test_quality_gates.py` + `test_docs_sphinx.py`）→ `54 passed, 6 subtests passed in 22.65s`。
+   - 真机 GPU 多模型同条件对比（`build/full`，`assets/pics` 吞吐一致性 + `assets/数据/标注数据` 50 查询 / 716 正例对，`--top-k 20`，`failures={}`）：
+     - `dinov2_vits14`：`p50=5.321ms`, `throughput=186.67 img/s`, `eff_recall=1.0`, `macro_recall=1.0`, `hit@1=1.0`, `mrr@20=1.0`, `sim_std=0.2800`
+     - `dinov2_vitb14`：`p50=10.335ms`, `throughput=97.65 img/s`, `eff_recall=0.998603`, `macro_recall=0.999561`, `hit@1=1.0`, `mrr@20=1.0`, `sim_std=0.2677`
+     - `dinov3_vits16`：`p50=1.381ms`, `throughput=690.48 img/s`, `eff_recall=1.0`, `macro_recall=1.0`, `hit@1=1.0`, `mrr@20=1.0`, `sim_std=0.2894`
+     - `lingbot_vision_vits16`（直载 `F:/models/lingbot-vision/lingbot-vision-vit-small.pt`）：`p50=4.976ms`, `throughput=196.94 img/s`, `eff_recall=1.0`, `macro_recall=1.0`, `hit@1=1.0`, `mrr@20=1.0`, `sim_std=0.2998`
+   - `benchmark_retrieval --model dinov2_vits14`（`build/full`，`--methods roi --top-k 20`）：`rc=0`, `failures={}`, `queries=50`, `pairs=716`, `effective_recall=1.0`, `macro_recall=1.0`, `wall_p50=7.067ms`。
+   - 门禁与格式：`tools/quality_gates.py` → `finding_count: 0`；`tools/build_docs.py --check-sync` 与 `git diff --check` 均退出码 `0`。
+4. **下一步**　按用户后续指令决定是否提交（含 D2/D3），或继续实施 `docs/0.4.0-M4验收收口与基准补齐方案.md` Step 4（D4）。
+
+### 2026-12-16 — D2：补齐原生 C++ Faiss 索引基准并打通 `index` 全方法矩阵
+
+1. **目标**　按 [docs/0.4.0-M4验收收口与基准补齐方案.md](docs/0.4.0-M4验收收口与基准补齐方案.md) **Step 2（D2）** 基于仓内 `inferrt_faiss_internal` 新增原生 C++ Faiss 基准可执行目标 `inferrt_benchmark_index`（覆盖 `flat-cpu`、`flat-gpu`、`ivf-cpu`、`ivf-pq-cpu`），并在 [benchmark_suites.py](tools/benchmark_suites.py) `run_index()` 捕获 `import faiss` 失败后自动回退调用原生二进制与同一 `_index_quality_metrics` 评估链路。
+2. **当前状态**
+   - **已完成**：
+     - [benchmark/CMakeLists.txt](benchmark/CMakeLists.txt)（`if(TARGET inferrt_search)` 挂载 `index`）、新建 [benchmark/index/CMakeLists.txt](benchmark/index/CMakeLists.txt) 与 [BenchmarkFaissIndex.cpp](benchmark/index/BenchmarkFaissIndex.cpp)（实现 `buildFaissIndex` / `printJsonReport`、小样本 `N < 256` 退用 `PQ4`、`N < 16` 显式抛错、条件 `CUDA::cudart` 同步及 `batch`/`single` 两种查询路径）。
+     - [benchmark_suites.py](tools/benchmark_suites.py)：`run_index()` 保存 `bin_dir = configure_build_dir(...)`，Python `faiss` 路径同步适配小样本 `PQ4/PQ8` 保护，新增 `_run_cpp_faiss_index()` 在 `(ImportError, OSError)` 时回退执行 `inferrt_benchmark_index` 并接入 `_index_quality_metrics`、`cpp_faiss_{query_mode}` 与 `unavailable_subprocess` 边界上报。
+     - [test_benchmark_suites.py](tests/tools/test_benchmark_suites.py)：新增 `test_index_faiss_falls_back_to_cpp_benchmark_binary`（模拟 `faiss` 缺失、`ivf-cpu` 注入 `-1` 占位并验证回退口径与召回计算），先红后绿。
+   - **未完成**：`docs/0.4.0-M4验收收口与基准补齐方案.md` 的 D3–D4 尚未实施；本次改动尚未提交。
+3. **验证证据**（2026-12-16，Windows x64 + RTX 4060 + MSVC Release + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - TDD 红灯 → 绿灯：`pytest -p no:cacheprovider tests/tools/test_benchmark_suites.py -k "test_index_faiss_falls_back_to_cpp_benchmark_binary" -v` 先红（`assert 1 == 0`），改动后全量 `tests/tools/test_benchmark_suites.py` → `24 passed in 24.05s`。
+   - 双预设编译：`cmake --build build/full --config Release --target inferrt_benchmark_index --parallel` 与 `cmake --build build/cpu-search --config Release --target inferrt_benchmark_index --parallel` 均编译通过。
+   - 真机 `build/full` 大规模对照（`N=2000, D=128, Q=64, K=10`，`_failures={}`）：`exact-numpy` `p50=6.331ms / QPS=9201.94 / R@1=1.0`；`flat-cpu` `p50=0.4401ms / QPS=139587.13 / R@1=1.0`；`flat-gpu` `p50=0.1514ms / QPS=309231.03 / R@1=1.0`；`ivf-cpu` `p50=0.1159ms / QPS=536215.49 / R@1=0.734375 / R@K=0.578125`；`ivf-pq-cpu (PQ8)` `p50=0.1968ms / QPS=312981.39 / R@1=0.125 / R@K=0.1984375`。
+   - 真机 `build/full` DINOv3 `assets/pics` 6 图同向量对照（`K=3`，`_failures={}`）：`exact-numpy` / `flat-cpu` / `flat-gpu` / `gallery-cpu` / `gallery-gpu` 全数 `R@1=1.0 / R@3=1.0 / R@K=1.0 / order_match_rate=1.0 / mrr_at_k=1.0`。
+   - 真机 `build/cpu-search` 冒烟（`N=256, D=64, Q=16, K=5`，`_failures={}`）：`exact-numpy`、`flat-cpu`、`ivf-cpu`、`ivf-pq-cpu` 全部成功。
+   - 门禁与格式：`tools/quality_gates.py` → `finding_count: 0`；`tools/build_docs.py --check-sync` 与 `git diff --check` 均退出码 `0`。
+4. **下一步**　按用户后续指令决定是否提交 D2，或继续实施 `docs/0.4.0-M4验收收口与基准补齐方案.md` Step 3（D3）。
+
 ### 2026-12-16 — D1：修复 `run_runtime` `stream` 路径复制量包含预热阶段
 
 1. **目标**　按 [docs/0.4.0-M4验收收口与基准补齐方案.md](docs/0.4.0-M4验收收口与基准补齐方案.md) **Step 1（D1）** 修复 [benchmark_suites.py](tools/benchmark_suites.py) `run_runtime()` `stream` 分支将预热批计入 `d2h_bytes` / `materialized_bytes` 以及预热后异步 `finishBatch()` 未落账的竞态问题。

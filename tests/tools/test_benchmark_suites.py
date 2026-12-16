@@ -1157,3 +1157,196 @@ def test_runtime_stream_excludes_warmup_from_copy_bytes(tmp_path: Path, monkeypa
     assert entries[3]["materialized_bytes"] == 1024
     assert entries[0]["pinned_memory_mb"] == pytest.approx(2.0)
     assert entries[3]["pinned_memory_mb"] == pytest.approx(2.0)
+
+
+def test_index_faiss_falls_back_to_cpp_benchmark_binary(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+
+    suites = _import_benchmark_suites()
+
+    build_dir = tmp_path / "build"
+    bin_dir = build_dir / "bin"
+    bin_dir.mkdir(parents=True)
+    exe_name = "inferrt_benchmark_index.exe" if sys.platform == "win32" else "inferrt_benchmark_index"
+    exe_path = bin_dir / exe_name
+    exe_path.write_text("", encoding="utf-8")
+
+    monkeypatch.setitem(sys.modules, "faiss", None)
+    real_check_output = suites.subprocess.check_output
+
+    def fake_check_output(cmd, *args, **kwargs):
+        if Path(cmd[0]) != exe_path:
+            return real_check_output(cmd, *args, **kwargs)
+        opts = {cmd[i]: cmd[i + 1] for i in range(1, len(cmd), 2)}
+        method = opts["--method"]
+        n_vec = int(opts["--num-vectors"])
+        dim = int(opts["--dim"])
+        n_q = int(opts["--num-queries"])
+        top_k = int(opts["--top-k"])
+        db_mat = np.fromfile(opts["--db"], dtype=np.float32).reshape(n_vec, dim)
+        q_mat = np.fromfile(opts["--queries"], dtype=np.float32).reshape(n_q, dim)
+        scores = q_mat @ db_mat.T
+        ranked_ids = np.argsort(-scores, axis=1, kind="stable")[:, :top_k].astype(int).tolist()
+        if method == "ivf-cpu" and ranked_ids and ranked_ids[0]:
+            # Inject -1 miss sentinel to verify cross-boundary missing-ID penalty.
+            ranked_ids[0][0] = -1
+        return json.dumps(
+            {
+                "method": method,
+                "device": "cpu",
+                "precision": "PQ4" if method == "ivf-pq-cpu" else "FP32",
+                "build_ms": 1.25,
+                "times_ms": [0.4, 0.5],
+                "ranked_ids": ranked_ids,
+            }
+        )
+
+    monkeypatch.setattr(suites.subprocess, "check_output", fake_check_output)
+
+    out_dir = tmp_path / "index_fallback"
+    rc = suites.run_group(
+        "index",
+        [
+            "--inferrt-build-dir", str(build_dir),
+            "--methods", "flat-cpu,ivf-cpu,ivf-pq-cpu",
+            "--num-vectors", "32",
+            "--dim", "16",
+            "--num-queries", "4",
+            "--top-k", "3",
+            "--warmup", "1",
+            "--repeats", "2",
+            "--output", str(out_dir),
+        ],
+    )
+    assert rc == 0
+    payload = json.loads((out_dir / "index.json").read_text(encoding="utf-8"))
+    assert payload["failures"] == {}
+    for method in ("flat-cpu", "ivf-cpu", "ivf-pq-cpu"):
+        entry = payload["methods"][method]
+        assert entry["timing_boundary"] == "cpp_faiss_batch"
+        assert entry["vram_scope"] == "unavailable_subprocess"
+    assert payload["methods"]["flat-cpu"]["recall_at_1"] == pytest.approx(1.0)
+    assert payload["methods"]["flat-cpu"]["order_match_rate"] == pytest.approx(1.0)
+    assert payload["methods"]["ivf-pq-cpu"]["compute_precision"] == "PQ4"
+    assert payload["methods"]["ivf-cpu"]["recall_at_1"] == pytest.approx(0.75)
+
+
+def _create_labeled_roi_dataset(root: Path) -> Path:
+    import cv2
+    import numpy as np
+
+    images = root / "images"
+    annotations = root / "annotations"
+    images.mkdir(parents=True)
+    annotations.mkdir(parents=True)
+    canvas = np.zeros((32, 32, 3), dtype=np.uint8)
+    canvas[0:16, 0:16] = (10, 10, 240)
+    canvas[0:16, 16:32] = (12, 12, 235)
+    canvas[16:32, 0:16] = (240, 10, 10)
+    canvas[16:32, 16:32] = (235, 12, 12)
+    cv2.imwrite(str(images / "samples.png"), canvas)
+    shapes = [
+        {"label": "red", "shape_type": "rectangle", "points": [[0, 0], [16, 16]]},
+        {"label": "red", "shape_type": "rectangle", "points": [[16, 0], [32, 16]]},
+        {"label": "blue", "shape_type": "rectangle", "points": [[0, 16], [16, 32]]},
+        {"label": "blue", "shape_type": "rectangle", "points": [[16, 16], [32, 32]]},
+    ]
+    (annotations / "samples.json").write_text(
+        json.dumps({"imagePath": "samples.png", "shapes": shapes}),
+        encoding="utf-8",
+    )
+    return root
+
+
+def test_features_labeled_dataset_verifies_real_retrieval_quality(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+
+    suites = _import_benchmark_suites()
+    labeled_dir = _create_labeled_roi_dataset(tmp_path / "labeled")
+
+    class ColorEncoder:
+        feature_dim = 4
+        feature = "cls"
+
+        @staticmethod
+        def load(*args, **kwargs):
+            return ColorEncoder()
+
+        def __call__(self, frame):
+            vec = np.array([frame[..., 0].mean(), frame[..., 1].mean(), frame[..., 2].mean(), 0.0], dtype=np.float32)
+            return vec / (float(np.linalg.norm(vec)) + 1e-12)
+
+        def batch(self, frames):
+            return np.stack([self(frame) for frame in frames], axis=0)
+
+        def explain(self):
+            return "color_encoder"
+
+    monkeypatch.setitem(sys.modules, "inferrt", type("FakeSdk", (), {"__file__": __file__, "Encoder": ColorEncoder}))
+    out_dir = tmp_path / "features_labeled_ok"
+    rc = suites.run_group(
+        "features",
+        [
+            "--models", f"color={tmp_path / 'w.wts'}",
+            "--labeled-dataset", str(labeled_dir),
+            "--top-k", "1",
+            "--warmup", "0",
+            "--repeats", "2",
+            "--image-size", "32",
+            "--output", str(out_dir),
+        ],
+    )
+    assert rc == 0
+    entry = json.loads((out_dir / "features.json").read_text(encoding="utf-8"))["methods"]["color"]
+    assert entry["retrieval_quality_verified"] is True
+    assert entry["retrieval_quality_reason"] == "labeled_roi_crop_retrieval"
+    assert entry["labeled_effective_recall"] == pytest.approx(1.0)
+    assert entry["labeled_macro_recall"] == pytest.approx(1.0)
+    assert entry["labeled_hit_at_1"] == pytest.approx(1.0)
+    assert entry["labeled_mrr_at_k"] == pytest.approx(1.0)
+    assert entry["labeled_positive_pairs"] == 4
+    assert entry["embedding_sim_std"] > 1e-4
+
+
+def test_features_labeled_dataset_rejects_constant_encoder(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+
+    suites = _import_benchmark_suites()
+    labeled_dir = _create_labeled_roi_dataset(tmp_path / "labeled_const")
+
+    class ConstantEncoder:
+        feature_dim = 4
+        feature = "cls"
+
+        @staticmethod
+        def load(*args, **kwargs):
+            return ConstantEncoder()
+
+        def __call__(self, frame):
+            return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+
+        def batch(self, frames):
+            return np.stack([self(frame) for frame in frames], axis=0)
+
+        def explain(self):
+            return "constant_encoder"
+
+    monkeypatch.setitem(sys.modules, "inferrt", type("FakeSdk", (), {"__file__": __file__, "Encoder": ConstantEncoder}))
+    out_dir = tmp_path / "features_labeled_const"
+    rc = suites.run_group(
+        "features",
+        [
+            "--models", f"const={tmp_path / 'w.wts'}",
+            "--labeled-dataset", str(labeled_dir),
+            "--top-k", "1",
+            "--warmup", "0",
+            "--repeats", "2",
+            "--image-size", "32",
+            "--output", str(out_dir),
+        ],
+    )
+    assert rc == 0
+    entry = json.loads((out_dir / "features.json").read_text(encoding="utf-8"))["methods"]["const"]
+    assert entry["retrieval_quality_verified"] is False
+    assert entry["retrieval_quality_reason"] == "degenerate_constant_embeddings"
+    assert entry["embedding_sim_std"] == pytest.approx(0.0)

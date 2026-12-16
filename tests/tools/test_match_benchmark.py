@@ -171,6 +171,8 @@ def test_retrieval_measure_reads_execution_summary_without_unknown(tmp_path, mon
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
     import benchmark_retrieval
 
+    load_calls = []
+
     class FakeRoiEncoder:
         execution_summary = {
             "device": "cuda:0",
@@ -181,6 +183,7 @@ def test_retrieval_measure_reads_execution_summary_without_unknown(tmp_path, mon
 
         @staticmethod
         def load(*args, **kwargs):
+            load_calls.append((args, kwargs))
             return FakeRoiEncoder()
 
         def explain(self):
@@ -235,6 +238,9 @@ def test_retrieval_measure_reads_execution_summary_without_unknown(tmp_path, mon
     assert patch_record["compute_precision"] == "unverified"
     assert patch_record["workspace_bytes"] is None
     assert patch_record["compute_precision"] != "unknown"
+
+    benchmark_retrieval.measure("roi", weights, frames, cases, 1, model="dinov2_vits14")
+    assert load_calls[-1][1]["model"] == "dinov2_vits14"
 
 
 def test_match_cli_default_output_runs_without_output_flag(tmp_path):

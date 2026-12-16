@@ -37,7 +37,7 @@ def score(ids, labels, query, ranking, k):
                 ranking=[ids[i] for i in ranking])
 
 
-def measure(method, weights, frames, cases, k):
+def measure(method, weights, frames, cases, k, model="dinov3_vits16"):
     import inferrt as sdk
     ids = [q["request_id"] for q in cases]
     labels = [q["tags"][0] for q in cases]
@@ -46,7 +46,7 @@ def measure(method, weights, frames, cases, k):
     if patch:
         gallery = sdk.PatchGallery(weights, method.removeprefix("patch-"))
     else:
-        encoder = sdk.RoiEncoder.load(weights, model="dinov3_vits16")
+        encoder = sdk.RoiEncoder.load(weights, model=model)
     loaded = time.perf_counter()
     bank = None
     for name, frame in frames.items():
@@ -115,6 +115,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", required=True, type=Path)
     parser.add_argument("--weights", required=True, type=Path)
+    parser.add_argument("--model", default="dinov3_vits16")
     parser.add_argument("--methods", required=True)
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument("--output", type=Path, default=Path("benchmark_output/retrieval"))
@@ -130,13 +131,13 @@ def main():
         if q["source_path"] not in frames:
             data = read_source(args.dataset, q)
             frames[q["source_path"]] = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-    report = dict(platform=platform.platform(), cpu=platform.processor(), model="dinov3_vits16",
+    report = dict(platform=platform.platform(), cpu=platform.processor(), model=args.model,
                   gpu_inventory=gpu_inventory(), numpy=np.__version__, opencv=cv2.__version__,
                   inputs=[{key: q[key] for key in ("request_id", "source_path", "roi", "tags")} for q in cases],
                   weights_sha256=file_digest(args.weights), k=args.top_k, methods={}, failures={})
     for method in methods:
         try:
-            report["methods"][method] = measure(method, args.weights, frames, cases, args.top_k)
+            report["methods"][method] = measure(method, args.weights, frames, cases, args.top_k, model=args.model)
         except Exception as exc:
             report["failures"][method] = str(exc)
     args.output.mkdir(parents=True, exist_ok=True)

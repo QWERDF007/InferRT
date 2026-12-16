@@ -391,6 +391,80 @@ def _validate_index_top_k(top_k: int, gallery_size: int) -> None:
         )
 
 
+def _run_cpp_faiss_index(
+    bin_dir: Path | None,
+    py_faiss_exc: Exception,
+    method: str,
+    db: np.ndarray,
+    queries: np.ndarray,
+    top_k: int,
+    warmup: int,
+    repeats: int,
+    query_mode: str,
+    exact_scores: np.ndarray,
+    common_contract: dict[str, Any],
+) -> dict[str, Any]:
+    """Run native inferrt_benchmark_index executable when Python faiss is unavailable."""
+    exe = None
+    if bin_dir is not None:
+        cand = bin_dir / ("inferrt_benchmark_index.exe" if sys.platform == "win32" else "inferrt_benchmark_index")
+        if cand.is_file():
+            exe = cand
+    if exe is None:
+        raise RuntimeError(
+            f"Python faiss unavailable ({py_faiss_exc}) and native inferrt_benchmark_index not found; "
+            "build inferrt_benchmark_index and pass --inferrt-build-dir"
+        ) from py_faiss_exc
+    gallery_size, vector_dim = int(db.shape[0]), int(db.shape[1])
+    num_queries_eval = int(queries.shape[0])
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        db_file = Path(tmp_dir) / "db.f32"
+        q_file = Path(tmp_dir) / "queries.f32"
+        np.ascontiguousarray(db, dtype=np.float32).tofile(db_file)
+        np.ascontiguousarray(queries, dtype=np.float32).tofile(q_file)
+        raw_json = subprocess.check_output(
+            [
+                str(exe),
+                "--method", method,
+                "--db", str(db_file),
+                "--queries", str(q_file),
+                "--num-vectors", str(gallery_size),
+                "--dim", str(vector_dim),
+                "--num-queries", str(num_queries_eval),
+                "--top-k", str(top_k),
+                "--warmup", str(warmup),
+                "--repeats", str(repeats),
+                "--query-mode", query_mode,
+            ],
+            text=True,
+            timeout=120,
+        )
+    cpp_res = json.loads(raw_json)
+    stats = latency_stats([float(x) for x in cpp_res["times_ms"]])
+    if query_mode == "batch":
+        stats["qps"] = float(num_queries_eval * 1000.0 / stats["mean_ms"]) if stats["mean_ms"] > 0 else 0.0
+    else:
+        stats["qps"] = float(1000.0 / stats["mean_ms"]) if stats["mean_ms"] > 0 else 0.0
+    stats["search_p50_ms"] = stats["p50_ms"]
+    stats["encode_p50_ms"] = None
+    stats.update(_index_quality_metrics(exact_scores, cpp_res["ranked_ids"], top_k))
+    dev = str(cpp_res["device"])
+    prec = str(cpp_res["precision"])
+    return {
+        **stats,
+        **common_contract,
+        "build_ms": float(cpp_res["build_ms"]),
+        **_resource_fields(
+            dev,
+            prec,
+            prec,
+            f"cpp_faiss_{query_mode}",
+            vram_device_id=0 if dev.startswith("cuda") else None,
+            subprocess_scope=True,
+        ),
+    }
+
+
 def run_index(argv: list[str]) -> int:
     allowed = ("exact-numpy", "flat-cpu", "flat-gpu", "ivf-cpu", "ivf-pq-cpu", "gallery-cpu", "gallery-gpu")
     parser = _common_parser("Benchmark vector indexing (Faiss Flat / IVF / PQ / InferRT gallery).", "exact-numpy")
@@ -403,7 +477,7 @@ def run_index(argv: list[str]) -> int:
     parser.add_argument("--model", default="dinov3_vits16")
     parser.add_argument("--dataset", type=Path, default=None)
     args = parser.parse_args(argv)
-    configure_build_dir(args.inferrt_build_dir)
+    bin_dir = configure_build_dir(args.inferrt_build_dir)
     methods = _parse_methods(args.methods, allowed)
 
     cols = [
@@ -581,7 +655,23 @@ def run_index(argv: list[str]) -> int:
                     **_resource_fields("cpu", "FP32", "FP32", timing_boundary),
                 }
             elif method in ("flat-cpu", "flat-gpu", "ivf-cpu", "ivf-pq-cpu"):
-                import faiss
+                try:
+                    import faiss
+                except (ImportError, OSError) as py_faiss_exc:
+                    results[method] = _run_cpp_faiss_index(
+                        bin_dir,
+                        py_faiss_exc,
+                        method,
+                        db,
+                        queries,
+                        top_k,
+                        args.warmup,
+                        args.repeats,
+                        query_mode,
+                        exact_scores,
+                        common_contract,
+                    )
+                    continue
 
                 t0 = time.perf_counter()
                 if method == "flat-cpu":
@@ -604,12 +694,15 @@ def run_index(argv: list[str]) -> int:
                 else:
                     nlist = max(1, min(64, gallery_size // 16))
                     m = next((d for d in (8, 4, 2, 1) if vector_dim % d == 0), 1)
+                    nbits = 8 if gallery_size >= 256 else 4
+                    if gallery_size < (1 << nbits):
+                        raise RuntimeError("ivf-pq-cpu requires at least 16 training vectors")
                     quantizer = faiss.IndexFlatIP(vector_dim)
-                    index = faiss.IndexIVFPQ(quantizer, vector_dim, nlist, m, 8, faiss.METRIC_INNER_PRODUCT)
+                    index = faiss.IndexIVFPQ(quantizer, vector_dim, nlist, m, nbits, faiss.METRIC_INNER_PRODUCT)
                     index.train(db)
                     index.add(db)
                     index.nprobe = max(1, nlist // 4)
-                    precision = "PQ8"
+                    precision = "PQ8" if nbits == 8 else "PQ4"
                 build_ms = (time.perf_counter() - t0) * 1000.0
                 if query_mode == "single":
                     stats = _bench_single_search(
@@ -681,6 +774,104 @@ def run_index(argv: list[str]) -> int:
 # ---------------------------------------------------------------------------
 # 2. features: DINOv2 / DINOv3 / LingBot-Vision encoders
 # ---------------------------------------------------------------------------
+def _load_labeled_roi_crops(dataset_dir: Path) -> tuple[list[np.ndarray], list[str], list[str]]:
+    """Load and decode labeled LabelMe ROI crops using benchmark_match helpers."""
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from benchmark_match import dataset as load_labelme_dataset, read_source
+
+    cases = [q for _, q in load_labelme_dataset(dataset_dir)]
+    if len(cases) < 2:
+        raise ValueError(f"Labeled dataset needs at least 2 annotated rectangles: {dataset_dir}")
+    frames: dict[str, np.ndarray] = {}
+    crops: list[np.ndarray] = []
+    ids: list[str] = []
+    labels: list[str] = []
+    for q in cases:
+        src = q["source_path"]
+        if src not in frames:
+            raw = read_source(dataset_dir, q)
+            img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+            if img is None or img.size == 0:
+                raise ValueError(f"Cannot decode labeled dataset image: {src}")
+            frames[src] = img
+        frame = frames[src]
+        x, y, w, h = (int(v) for v in q["roi"])
+        crop = np.ascontiguousarray(frame[y : y + h, x : x + w])
+        if crop.size == 0:
+            raise ValueError(f"Empty ROI crop for {q['request_id']}: {q['roi']}")
+        crops.append(crop)
+        ids.append(str(q["request_id"]))
+        labels.append(str(q["tags"][0]))
+    return crops, ids, labels
+
+
+def _evaluate_labeled_roi_retrieval(
+    enc: Any,
+    crops: list[np.ndarray],
+    ids: list[str],
+    labels: list[str],
+    top_k: int,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Score normalized encoder embeddings on labeled ROI crops and reject degenerate constants."""
+    tools_dir = str(Path(__file__).resolve().parent)
+    if tools_dir not in sys.path:
+        sys.path.insert(0, tools_dir)
+    from benchmark_retrieval import score as score_retrieval
+
+    labeled_vecs = np.asarray(enc.batch(crops), dtype=np.float32)
+    finite_ok = bool(labeled_vecs.ndim == 2 and len(labeled_vecs) == len(crops) and np.isfinite(labeled_vecs).all())
+    norms_arr = np.linalg.norm(labeled_vecs, axis=1, keepdims=True) if finite_ok else np.zeros((0, 1), dtype=np.float32)
+    non_zero_ok = bool(finite_ok and np.all(norms_arr > 1e-8))
+    if non_zero_ok:
+        unit_vecs = labeled_vecs / norms_arr
+        sim_mat = unit_vecs @ unit_vecs.T
+        offdiag = sim_mat[~np.eye(len(unit_vecs), dtype=bool)]
+        embedding_sim_std = float(np.std(offdiag)) if offdiag.size > 0 else 0.0
+    else:
+        sim_mat = None
+        embedding_sim_std = 0.0
+
+    metrics: dict[str, Any] = {
+        "labeled_effective_recall": None,
+        "labeled_macro_recall": None,
+        "labeled_hit_at_1": None,
+        "labeled_mrr_at_k": None,
+        "labeled_positive_pairs": None,
+        "embedding_sim_std": embedding_sim_std,
+    }
+    if not non_zero_ok or sim_mat is None or embedding_sim_std <= 1e-4:
+        return False, "degenerate_constant_embeddings", metrics
+
+    eff_k = min(max(1, top_k), len(ids) - 1)
+    depth = min(eff_k + 1, len(ids))
+    rows = []
+    for q_idx in range(len(ids)):
+        ranking = np.argsort(-sim_mat[q_idx], kind="stable")[:depth].tolist()
+        rows.append(score_retrieval(ids, labels, q_idx, ranking, eff_k))
+    total_pairs = sum(r["pairs"] for r in rows)
+    total_hits = sum(r["effective_hits"] for r in rows)
+    metrics["labeled_positive_pairs"] = int(total_pairs)
+    pos_rows = [r for r in rows if r["pairs"] > 0]
+    if total_pairs > 0 and pos_rows:
+        metrics["labeled_effective_recall"] = float(total_hits / total_pairs)
+        by_label: dict[str, list[dict[str, Any]]] = {}
+        for r in pos_rows:
+            by_label.setdefault(r["label"], []).append(r)
+        per_label_recalls = [
+            sum(x["effective_hits"] for x in grp) / sum(x["pairs"] for x in grp)
+            for grp in by_label.values()
+        ]
+        metrics["labeled_macro_recall"] = float(sum(per_label_recalls) / len(per_label_recalls))
+        metrics["labeled_hit_at_1"] = float(sum(1 for r in pos_rows if r["first_rank"] == 1) / len(pos_rows))
+        metrics["labeled_mrr_at_k"] = float(
+            sum((1.0 / r["first_rank"]) if r["first_rank"] else 0.0 for r in pos_rows) / len(pos_rows)
+        )
+        return True, "labeled_roi_crop_retrieval", metrics
+    return False, "no_labeled_positive_pairs", metrics
+
+
 def run_features(argv: list[str]) -> int:
     parser = _common_parser("Benchmark image feature encoders (explicit name=weights list).")
     parser.add_argument("--models", required=True, help="Comma-separated model_name=weights_path entries")
@@ -688,6 +879,18 @@ def run_features(argv: list[str]) -> int:
     parser.add_argument("--num-images", type=int, default=8)
     parser.add_argument("--image-size", type=int, default=512)
     parser.add_argument("--dataset", type=Path, default=None)
+    parser.add_argument(
+        "--labeled-dataset",
+        type=Path,
+        default=None,
+        help="Optional LabelMe dataset directory for labeled ROI crop retrieval quality evaluation",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=20,
+        help="Top-K used with --labeled-dataset retrieval quality evaluation",
+    )
     args = parser.parse_args(argv)
     configure_build_dir(args.inferrt_build_dir)
 
@@ -707,6 +910,12 @@ def run_features(argv: list[str]) -> int:
         rng = np.random.default_rng(42)
         frames = [rng.integers(0, 255, size=(args.image_size, args.image_size, 3), dtype=np.uint8) for _ in range(args.num_images)]
         data_kind = "synthetic_throughput_only"
+
+    labeled_crops: list[np.ndarray] = []
+    labeled_ids: list[str] = []
+    labeled_tags: list[str] = []
+    if args.labeled_dataset is not None:
+        labeled_crops, labeled_ids, labeled_tags = _load_labeled_roi_crops(args.labeled_dataset)
 
     import inferrt as sdk
 
@@ -751,6 +960,19 @@ def run_features(argv: list[str]) -> int:
                     all_finite and np.isfinite(consistency_max_abs_diff) and consistency_max_abs_diff <= 1e-2
                 )
 
+            labeled_metrics: dict[str, Any] = {
+                "labeled_effective_recall": None,
+                "labeled_macro_recall": None,
+                "labeled_hit_at_1": None,
+                "labeled_mrr_at_k": None,
+                "labeled_positive_pairs": None,
+                "embedding_sim_std": None,
+            }
+            if args.labeled_dataset is not None:
+                retrieval_quality_verified, retrieval_quality_reason, labeled_metrics = _evaluate_labeled_roi_retrieval(
+                    enc, labeled_crops, labeled_ids, labeled_tags, args.top_k
+                )
+
             stats = latency_stats(times)
             enc_desc = enc.explain() if hasattr(enc, "explain") else f"feature={enc.feature} dim={dim} runtime={args.runtime}"
             dev_str, req_prec_str, comp_prec_str, workspace_bytes = _summary_resource_overrides(
@@ -767,6 +989,7 @@ def run_features(argv: list[str]) -> int:
                 "batch_consistency_verified": batch_consistency_verified,
                 "retrieval_quality_verified": retrieval_quality_verified,
                 "retrieval_quality_reason": retrieval_quality_reason,
+                **labeled_metrics,
                 "consistency_max_abs_diff": consistency_max_abs_diff,
                 "plan": enc_desc,
                 **_resource_fields(
@@ -790,6 +1013,12 @@ def run_features(argv: list[str]) -> int:
         "batch_consistency_verified",
         "retrieval_quality_verified",
         "retrieval_quality_reason",
+        "labeled_effective_recall",
+        "labeled_macro_recall",
+        "labeled_hit_at_1",
+        "labeled_mrr_at_k",
+        "labeled_positive_pairs",
+        "embedding_sim_std",
         "consistency_max_abs_diff",
         "mean_l2_norm",
         "p50_ms",
