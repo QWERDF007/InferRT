@@ -337,9 +337,9 @@ void RoiSearch::Impl::buildOrLoad(const fs::path &weights, const std::vector<Roi
     const auto total = buildWork(config_, items.size());
     priv::reportBuildProgress(callback, ImageSearchBuildStage::BuildingIndex, 0, 0, 0, total, total);
     stage->seal();
-    const auto manifest = util::loadJsonManifest(sidecar);
-    if (manifest.size() != expected.size() || !util::manifestMatches(manifest, expected))
-        throw Exception(Status::INVALID_OPERATION, "ROI staged manifest changed");
+    util::ManifestMap manifest;
+    for (auto &[key, value] : expected)
+        manifest.insert_or_assign(std::move(key), std::move(value));
     loadGeneration(weights, index, stage, manifest);
     extractor_ = std::move(encoder);
     stage->publish();

@@ -54,6 +54,22 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — C4：移除 `ImageSearchImpl` / `RoiSearchImpl` 写完 manifest 后的冗余回读比对
+
+1. **目标**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) **Step 6（C4）** 移除 [ImageSearchImpl.cpp](src/search/priv/ImageSearchImpl.cpp)（`saveImageSearchManifest` 与 `buildOrLoadItems`）与 [RoiSearchImpl.cpp](src/search/priv/RoiSearchImpl.cpp)（`build`）写出 JSON manifest 后立刻 `loadJsonManifest` 回读比对的冗余盘 I/O，直接由内存条目构造 `util::ManifestMap` 传递给索引加载路径；至本轮为止，方案 6 个工作包（`B1–B2` + `C1–C4`）已在 Windows 单卡与 `build/full` / `build/cpu-search` 双预设全部闭环。
+2. **当前状态**
+   - **已完成**：
+     - [ImageSearchImpl.cpp](src/search/priv/ImageSearchImpl.cpp)（L189–196、L513–518）：`saveImageSearchManifest()` 写出 manifest 后直接将 `entries` 构造为 `util::ManifestMap` 返回；`buildOrLoadItems()` 在 `stage->seal()` 后直接将 `saved` 传入 `loadIndex()`，移除 `'ImageSearch staged manifest changed'` 二次 `loadJsonManifest` 回读。
+     - [RoiSearchImpl.cpp](src/search/priv/RoiSearchImpl.cpp)（L339–345）：`stage->seal()` 后直接从内存 `expected` 构造 `util::ManifestMap` 传入 `loadGeneration()`，移除 `'ROI staged manifest changed'` 回读比对。
+   - **未完成**：Linux CI 与多卡 GPU 调度门禁不在本方案范围（维持 `CMakeLists.txt` `VERSION 0.4.0`）。
+3. **验证证据**（2026-12-16，Windows x64 + RTX 4060 + MSVC Release + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - §3.1 全量静态清理检查（C1–C4）：`FaissSearchCommon.hpp` `'ArtifactStaging'` 匹配 `0`；5 处写后重读校验文案（`'Staged gallery changed|Incomplete build cache|Incomplete ONNX export manifest|ImageSearch staged manifest changed|ROI staged manifest changed'`）匹配 `0`；`DinoIndexStore.cpp` `'DinoIndexReader\(generation_\)'` 匹配 `0`；`IModelImpl.cpp` `'Refusing to overwrite unowned ONNX'` 保留匹配 `1`。
+   - `build/full`：`cmake --build build/full --config Release --target inferrt_search inferrt_task inferrt_test_search inferrt_test_task inferrt_model_py inferrt_search_py --parallel` 编译通过；传入 `ROI_DINO_WEIGHTS` / `INFERRT_DINO_SESSION_WEIGHTS`（`F:/models/dinov3/dinov3_vits16.wts`）与 `INFERRT_TEST_RESNET18_WEIGHTS`（`F:/models/resnet/resnet18-f37072fd.pth`）后 `inferrt_test_search.exe` → `61/61 Passed (128666 ms)`；`inferrt_test_task.exe` → `9/9 Passed (9146 ms)`；`pytest -p no:cacheprovider tests/python/test_dino_gallery.py --inferrt-build-dir=build/full --inferrt-strict-skips -v` → `6 passed in 196.85s (0 skipped)`。
+   - `build/cpu-search`：`cmake --build build/cpu-search --config Release --target inferrt_search inferrt_task inferrt_test_task inferrt_image_py inferrt_search_py inferrt_test_cpu_features --parallel` 编译通过；`ctest --test-dir build/cpu-search -C Release --output-on-failure` → `13/13 Passed (109.21s)`（含 `inferrt_test_cpu_features` 与 `inferrt_package_relocation`）。
+   - 门禁与格式：`tools/quality_gates.py` → `finding_count: 0`；`tools/build_docs.py --check-sync` 与 `git diff --check` 均通过（退出码 `0`），`CMakeLists.txt` 保持 `VERSION 0.4.0`。
+   - **未验证**：Linux CI 与多卡 GPU 环境未在本机运行。
+4. **下一步**　按用户指令提交 C4 变更；[docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) 全部 6 个工作包（`B1–B2`、`C1–C4`）均已完成。
+
 ### 2026-12-16 — C3：移除 `BuildCache` 与 `IModelImpl` 写后全量回读哈希校验
 
 1. **目标**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) **Step 5（C3）** 移除 [BuildCache.hpp](src/internal/BuildCache.hpp) `publish()` / `store()` 与 [IModelImpl.cpp](src/model/priv/IModelImpl.cpp) 导出 `.onnx` / 构建 `.engine` 写出后立刻全量重读算 `fileChecksum` 与回读 manifest 的二次盘扫描；完整保留 `BuildCache.hpp` 中的 `<inferrt/util/FileManifest.hpp>`、`IModelImpl.cpp` `Refusing to overwrite unowned ONNX` 保护及缓存命中路径 `engineManifestMatches()`。

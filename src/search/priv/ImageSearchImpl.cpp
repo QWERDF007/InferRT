@@ -188,8 +188,9 @@ util::ManifestMap saveImageSearchManifest(const fs::path &index_path, irt::util:
         entries.emplace_back("ivf_data_file", priv::cpuOnDiskIvfDataPath(index_path).filename().generic_string());
     const auto path = util::manifestPathForDataFile(index_path);
     util::writeJsonManifest(path, entries);
-    auto saved = util::loadJsonManifest(path);
-    requireFields(saved, entries);
+    util::ManifestMap saved;
+    for (auto &[key, value] : entries)
+        saved.insert_or_assign(std::move(key), std::move(value));
     return saved;
 }
 
@@ -512,10 +513,7 @@ void ImageSearch::Impl::buildOrLoadItems(const fs::path &weights_file, const fs:
                                 : gallery_ids.size();
     reportStage(progress_callback, ImageSearchBuildStage::BuildingIndex, total_work, total_work);
     stage->seal();
-    const auto manifest = util::loadJsonManifest(util::manifestPathForDataFile(staged));
-    if (manifest != saved)
-        throw Exception(Status::INVALID_OPERATION, "ImageSearch staged manifest changed");
-    auto next = loadIndex(weights_file, index_path, manifest, stage);
+    auto next = loadIndex(weights_file, index_path, saved, stage);
     if (next->ids != gallery_ids)
         throw Exception(Status::INVALID_OPERATION, "Staged ImageSearch ID mapping changed");
     next->encoder = std::move(extractor);
