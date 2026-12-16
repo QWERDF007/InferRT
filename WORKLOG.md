@@ -54,6 +54,23 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — RF2：补齐 `ImageSession` 与 `RoiFeatureEncoder` 加载前后内容摘要双检
+
+1. **目标**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) **RF2（P0）** 修复 `ImageSession` 先加载模型后再首次读取 `util::fileChecksum(path)` 及 `RoiFeatureEncoder` 构造期缺少权重摘要双检的窗口漏洞，并建立确定性文件替换红→绿回归。
+2. **当前状态**
+   - **已完成**：
+     - [ImageSession.cpp](src/model/priv/ImageSession.cpp)：在 `#if INFERRT_BUILD_TENSORRT` 分支 `model->load/buildOrLoad` 前与 `#else` 分支 `loadGraph` 前先计算 `util::fileChecksum(path)`（均置于参数与精度策略校验之后，保持原有参数错误码零漂移），加载完成后复核 `digest != util::fileChecksum(path)` 并抛出 `Status::INVALID_OPERATION`，随后将已验证 `digest` 写入 `summary_.cache_identity`。
+     - [RoiFeatureEncoder.cpp](src/features/RoiFeatureEncoder.cpp)：引入 `<inferrt/util/FileManifest.hpp>`，在 `RoiFeatureEncoder::Impl` 构造 `ImageFeatureExtractor` 前后执行 `util::fileChecksum(weights)` 双检，不一致时抛出 `Status::INVALID_OPERATION`。
+     - [TestImageSession.cpp](tests/model/TestImageSession.cpp) 与 [TestImageFeatureEncoder.cpp](tests/features/TestImageFeatureEncoder.cpp)：复用 `irt::model::SetBackendRuntimeFactoryOverride` 分别新增 `ImageSessionTest.RejectsModelFileReplacementDuringConstruction` 与 `ImageFeatureEncoderTest.RoiEncoderRejectsWeightsReplacementDuringConstruction`，均完成先红后绿复验。
+   - **未完成**：RF3–RF6 尚未在本轮实施（本轮任务范围为 RF2）。
+3. **验证证据**（2026-12-16，Windows x64 + MSVC Release + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - TDD 红灯复现：改动生产代码前，`build/full/bin/inferrt_test_model.exe --gtest_filter="ImageSessionTest.*"` → `ImageSessionTest.RejectsModelFileReplacementDuringConstruction` 在 `TestImageSession.cpp(338)` 失败（1 FAILED）；`build/full/bin/inferrt_test_features.exe --gtest_filter="ImageFeatureEncoderTest.RoiEncoderRejectsWeightsReplacementDuringConstruction"` 在 `TestImageFeatureEncoder.cpp(344)` 失败（1 FAILED）。
+   - `build/full`：`cmake --build build/full --config Release --target inferrt_model inferrt_test_model inferrt_features inferrt_test_features inferrt_task inferrt_test_task inferrt_model_py --parallel` 编译通过；`inferrt_test_model.exe --gtest_filter="ImageSessionTest.*"` → `4/4 Passed (164 ms)`；`inferrt_test_features.exe --gtest_filter="ImageFeatureEncoderTest.*"` → `4 Passed, 1 Skipped (IndexedBatchFollowsRequestedImageOrder 需 ROI_DINO_WEIGHTS)`（含 `RoiEncoderRejectsWeightsReplacementDuringConstruction` `14 ms` 通过）；`inferrt_test_task.exe` → `9/9 Passed`；`ctest --test-dir build/full -C Release -R "^inferrt_test_(model|features|task)$"` → `3/3 Passed (174.76s)`；`pytest -p no:cacheprovider tests/python/test_model_catalog.py tests/python/test_classifier.py -k "precision or rejects_conflicting or external_graph or roi_tokens" --inferrt-build-dir=build/full --inferrt-strict-skips -v` → `10 passed, 58 deselected (0.92s)`。
+   - `build/cpu-search`：`cmake --build build/cpu-search --config Release --target inferrt_model inferrt_features inferrt_test_task inferrt_image_py inferrt_search_py --parallel` 编译通过；`ctest --test-dir build/cpu-search -C Release --output-on-failure` → `13/13 Passed (91.58s)`（含 `inferrt_package_relocation` `85.54s`）；`pytest -p no:cacheprovider tests/python/test_classifier.py -k "rejects_conflicting or external_graph or roi_tokens" --inferrt-build-dir=build/cpu-search --inferrt-strict-skips -v` → `6 passed, 3 deselected (0.52s)`。
+   - 门禁与格式：`tools/quality_gates.py` → `finding_count: 0`；`tools/build_docs.py --check-sync` 与 `git diff --check` 退出码 `0`。
+   - **未验证**：`cpu-ort` / `cpu-openvino` 独立预设与 Linux CI 本轮未单独重跑（纯图 CPU 路径已在 `cpu-search` CTest/Python 实测）。
+4. **下一步**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) 继续执行 **RF3**（`benchmark_suites.py` 拆清 `batch_consistency_verified` 与 `retrieval_quality_verified`），或按用户指令提交 RF2。
+
 ### 2026-12-16 — RF1：修复 `TaskStream::close()` 并发数据竞争与异常滞留 `Closing`
 
 1. **目标**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) **RF1（P0）** 消除 `TaskStream::close()` 中并发读取 `std::thread::get_id()` 与 `join()` 的数据竞争及上游抛异常时 `close_state` 永久滞留 `Closing` 导致的并发关闭死等，并保持 [TaskStream.hpp](src/task/include/inferrt/task/TaskStream.hpp) 公共 ABI 与排空契约不变。
