@@ -10,7 +10,7 @@ CMakeLists.txt[FV9S]: F:选择模型、视觉与检索能力，校验工具链�
 CMakePresets.json[FV7S]: F:为 core-only、CPU 视觉/ONNX/OpenVINO/检索、CUDA 与完整能力预设独立配置目录和 Release 构建 | R:code:CMakeLists.txt,code:.github/workflows/ci.yml | A:core-only,cpu-vision,cpu-ort,cpu-openvino,cpu-search,full | S:构建树按配置预设名隔离，cpu-vision 默认关闭 Python，cpu-ort/openvino/search 默认开启 Python
 LICENSE[SM3M]: F:项目 Apache License 2.0 开源许可证全文 | R:- | A:- | S:-
 README.md[SG5T]: F:索引项目组件、工程规范以及完整预设的构建、安装与部署验证命令 | R:code:docs/README.md,code:CMakePresets.json,code:tools/README.md | A:- | S:-
-WORKLOG.md[SG6L]: F:记录项目重构、WP1-WP6 整改核销与 0.4.0/1.0.0 放行裁决、视觉重放及性能基线的唯一任务账本 | R:code:AGENTS.md,code:docs/neon-分析和方案.md,code:docs/architecture-review.md | A:- | S:固定示例后按最新在前倒序登记，独立安装与下游验收分开记录，严禁删改示例与待裁决区
+WORKLOG.md[SG6L]: F:记录项目重构、WP1-WP6 闭环与 RF1 任务流关闭修复、视觉重放及性能基线的唯一任务账本 | R:code:AGENTS.md,code:docs/neon-分析和方案.md,code:docs/architecture-review.md,code:docs/0.4.0-收口修复方案.md | A:- | S:固定示例后按最新在前倒序登记，独立安装与下游验收分开记录，严禁删改示例与待裁决区
 启动mcp.bat[XG3T]: F:调用外部 PowerShell 脚本为当前工程启动本地 MCP 并暂停窗口 | R:- | A:- | S:脚本和工程目录均硬编码为本机绝对路径
 
 ===/<repository>/.codex/===
@@ -100,6 +100,7 @@ VersionDef.h.in[CV6S]: F:InferRT 版本宏与 API 版本条件编译头文件模
 VersionUtils.h.in[CV3T]: F:内部版本辅助头文件模板，注入仓库 Git commit 与分支宏 | R:code:cmake/ConfigVersion.cmake | A:@LIBPREFIX@_COMMIT,@LIBPREFIX@_BRANCH | S:仅供内部使用，ConfigVersion.cmake未将其安装到dev头文件目录
 
 ===/<repository>/docs/===
+0.4.0-收口修复方案.md[SG7L]: F:制定 InferRT 0.4.0 复审 8 项发现收敛后的 RF1-RF6 收口修复方案与 TDD 验证门槛 | R:code:docs/architecture-review.md,code:docs/neon-分析和方案.md,code:WORKLOG.md,code:CMakePresets.json | A:- | S:暂不执行 Linux CI/多卡、下游迁移回滚与 M5 删类升版；维持 0.4.0 并在公共头与文档禁含隐私宏或 U+00B7 中点
 README.md[SG7T]: F:作为 InferRT 工程文档唯一真相索引，串联门禁、任务入口、十个组件、构建打包、基准与离线手册 | R:code:WORKLOG.md,code:AGENTS.md,code:tools/quality_gates.py,code:docs/manual/index.md | A:- | S:只保留指针表与边界引用，严禁复述源码或构建脚本实现逻辑
 architecture-review.md[SG6L]: F:以量孔和运行时反例审计全库 95 项风险，汇总 §7 95 项逐号闭环核销台账与 §7.1 1.0.0 放行总检 | R:code:src/vision/Metrology.cpp,code:src/model/priv/Weights.hpp,code:AGENTS.md,code:docs/neon-分析和方案.md | A:- | S:保留原始审计基线与拟议接口；M0-M4 共 91 项已 Passed（Open=0），门禁 5-6 未过暂缓 1.0.0
 neon-分析和方案.md[SG7L]: F:汇总 InferRT 0.4.0 架构与 6.3 实测审查、13 项缺口总账及 WP1-WP6 实施闭环与 1.0.0 放行总检 | R:code:docs/重构方案.md,code:docs/architecture-review.md,code:WORKLOG.md | A:- | S:WP1-WP6 及 M0-M4 在 Windows 单卡已闭环；门禁 5-6 未满足前暂缓升级 1.0.0 或删旧底层类
@@ -903,7 +904,7 @@ detect.py[EA5T]: F:用 asyncio 等待成组检测请求并打印与 C++ 样例�
 CMakeLists.txt[FV6T]: F:构建InferRT::task共享组件，编排FeatureStream、Task与TaskStream并公开链接engine和features | R:code:src/CMakeLists.txt,code:cmake/AddPluginLibrary.cmake,code:src/engine/CMakeLists.txt,code:src/features/CMakeLists.txt | A:task,inferrt_task,FeatureStream.cpp,Task.cpp,TaskStream.cpp | S:依赖inferrt_engine与inferrt_features及可选inferrt_search；公共头目录src/task/include安装至开发包
 FeatureStream.cpp[AA7T]: F:校验BGR编码与动态源尺寸上限，把ImageFeatureEncoder提取和归一化封装为有界图像流 | R:code:src/task/include/inferrt/task/FeatureStream.hpp,code:src/features/include/inferrt/features/ImageFeatureEncoder.hpp,code:src/engine/include/inferrt/engine/ImageStream.hpp | A:openStream,ImageFeatureEncoder::execution,ImageFeatureEncoder::featureShape,normalizeFeature | S:Raw模式交付原始shape并跳过归一化，否则按特征向量维度应用对应FeatureNorm；CUDA预处理且无固定源尺寸时强制要求max_source_size
 Task.cpp[AA7S]: F:实现 detect->crop->encode->search 不可变任务链、固定图库快照检索及四阶段 explain() 诊断 | R:code:src/task/include/inferrt/task/Task.hpp,code:src/search/include/inferrt/search/RoiGallery.hpp,code:src/model/include/inferrt/model/Detector.hpp,code:src/core/include/inferrt/core/ExecutionContract.hpp | A:Task::detect,Task::crop,Task::encode,Task::search,Task::explain,Task::retrieve | S:runBatch 入口固定 gallerySnapshot；explain() 依赖 Detector/ImageFeatureEncoder ExecutionSummary 与 RoiGallery::backend() 输出四阶段格式
-TaskStream.cpp[AW8L]: F:管理有界TaskStream工作队列、同代快照微批合批与唯一关闭者生命周期，实现原子取消与超时隔离 | R:code:src/task/include/inferrt/task/TaskStream.hpp,code:src/task/Task.cpp,code:src/engine/include/inferrt/engine/ImageStream.hpp | A:TaskStream::submit,TaskStream::close,TaskStream::metrics,TaskRequest::cancel,TaskRequest::result | S:submit锁内预占并固定快照后锁外clone；RequestLifecycle原子CAS防完成误取消；close协调唯一关闭者并完整排空队列
+TaskStream.cpp[AW8L]: F:管理有界TaskStream工作队列、同代快照微批合批与单关闭者协调关闭，实现原子取消与超时隔离 | R:code:src/task/include/inferrt/task/TaskStream.hpp,code:src/task/priv/CloseCoordinator.hpp,code:src/task/Task.cpp,code:src/engine/include/inferrt/engine/ImageStream.hpp | A:TaskStream::submit,TaskStream::close,TaskStream::metrics,TaskRequest::cancel,TaskRequest::result | S:构造加锁启动worker并缓存worker_id；~Impl吞异常防terminate；close由coordinateSingleCloser排空并异常安全唤醒等待方
 
 ===/<repository>/src/task/include/inferrt/task/===
 FeatureStream.hpp[LA7T]: F:声明基于ImageFeatureEncoder创建异步特征流openStream<HostTensor>的task组件公共入口 | R:code:src/task/FeatureStream.cpp,code:src/features/include/inferrt/features/ImageFeatureEncoder.hpp,code:src/engine/include/inferrt/engine/ImageStream.hpp | A:FeatureOutput,openStream | S:按Raw或Normalized选择输出形态；engine::FeatureStream.hpp保留兼容别名转发至本头文件
@@ -912,3 +913,6 @@ TaskStream.hpp[LA7T]: F:声明Task异步流执行句柄TaskRequest、有界流Ta
 
 ===/<repository>/tools/patches/===
 faiss-v1.16.1-msvc.patch[FV5S]: F:为Faiss v1.16.1提供MSVC与CUDA兼容补丁，替换GCC popcount内建、重命名冲突变量并隔离AVX路径 | R:code:cmake/ConfigFaiss.cmake | A:PQCodeDistances-inl.cuh,GpuOptimalKMeans.cu,MergeNetworkWarp.cuh,Panorama.h,approx_topk.h,simd_dispatch.h | S:解决CUDA编译期Clang/MSVC模板歧义、nvcc下small/popcount冲突及AVX-512微架构回退编译问题
+
+===/<repository>/src/task/priv/===
+CloseCoordinator.hpp[CR7S]: F:提供异常安全的单关闭者协调模板 coordinateSingleCloser 及三态 CloseState 枚举，消除线程并发读写与关闭挂死 | R:code:src/task/TaskStream.cpp,code:src/core/include/inferrt/core/Exception.hpp | A:CloseState,coordinateSingleCloser | S:私有头禁入公共头目录；依赖不可变缓存worker_id判自关闭，FinalizeGuard总是在解锁notify_all前推进Closed并置open_flag=false
