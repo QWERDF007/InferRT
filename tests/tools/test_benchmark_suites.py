@@ -718,3 +718,257 @@ def test_runtime_preserves_uncomparable_none_and_opencv_unverified_error(tmp_pat
     resize_entry = image_payload["methods"]["opencv-resize"]
     assert resize_entry["accuracy_verified"] is False
     assert resize_entry["max_abs_error"] is None
+
+
+def test_index_rejects_degenerate_top_k_ge_gallery_size(tmp_path: Path, monkeypatch) -> None:
+    import cv2
+    import numpy as np
+
+    suites = _import_benchmark_suites()
+
+    class DummyEncoder:
+        @staticmethod
+        def load(*args, **kwargs):
+            return DummyEncoder()
+
+        def batch(self, frames):
+            return np.eye(len(frames), 8, dtype=np.float32)
+
+    class DummyFlatIndex:
+        def __init__(self, backend: str = "cpu") -> None:
+            self.backend = backend
+
+    class DummyGallery:
+        def __init__(self, encoder, index) -> None:
+            self.ids: list[int] = []
+
+        def add(self, frames, ids):
+            self.ids = list(ids)
+
+        def encode(self, img):
+            return np.ones(8, dtype=np.float32)
+
+        def search(self, query, top_k: int = 5):
+            return [type("Hit", (), {"image_id": i, "score": 1.0})() for i in self.ids[:top_k]]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "inferrt",
+        type("FakeSdk", (), {"__file__": __file__, "Encoder": DummyEncoder, "FlatIndex": DummyFlatIndex, "ImageGallery": DummyGallery}),
+    )
+    dataset_dir = tmp_path / "six_pics"
+    dataset_dir.mkdir()
+    for idx in range(6):
+        img = np.full((32, 32, 3), 20 + idx * 35, dtype=np.uint8)
+        assert cv2.imwrite(str(dataset_dir / f"img_{idx}.png"), img)
+
+    for bad_k in ("10", "6"):
+        out_dir = tmp_path / f"out_k_{bad_k}"
+        rc = suites.run_group(
+            "index",
+            [
+                "--methods", "gallery-cpu",
+                "--weights", str(tmp_path / "dummy.wts"),
+                "--dataset", str(dataset_dir),
+                "--top-k", bad_k,
+                "--warmup", "1",
+                "--repeats", "1",
+                "--output", str(out_dir),
+            ],
+        )
+        assert rc != 0
+        payload = json.loads((out_dir / "index.json").read_text(encoding="utf-8"))
+        assert "must be in [1, gallery_size - 1]" in payload["failures"]["gallery-cpu"]
+        assert "gallery-cpu" not in payload["methods"]
+
+
+def test_index_detects_reversed_ranking_even_with_valid_k(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+
+    suites = _import_benchmark_suites()
+
+    def _embed(img: np.ndarray) -> np.ndarray:
+        vec = img.astype(np.float32).reshape(-1)[:16]
+        norm = float(np.linalg.norm(vec))
+        return vec / (norm if norm > 0 else 1.0)
+
+    class FakeEncoder:
+        @staticmethod
+        def load(*args, **kwargs):
+            return FakeEncoder()
+
+        def batch(self, frames):
+            return np.stack([_embed(f) for f in frames], axis=0)
+
+    class ReversedGallery:
+        def __init__(self, encoder, index) -> None:
+            self.items: list[tuple[int, np.ndarray]] = []
+
+        def add(self, frames, ids):
+            for frame, image_id in zip(frames, ids, strict=True):
+                self.items.append((int(image_id), _embed(frame)))
+
+        def encode(self, img):
+            return _embed(img)
+
+        def search(self, query, top_k: int = 3):
+            scored = sorted(((float(query @ vec), idx) for idx, vec in self.items), reverse=True)
+            # 故意把正确的 Top-K 集合完全倒序返回：集合交集 recall_at_k 仍为 1.0，但排序指标必须暴露缺陷
+            reversed_top_k = list(reversed(scored[:top_k]))
+            return [type("Hit", (), {"image_id": idx, "score": score})() for score, idx in reversed_top_k]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "inferrt",
+        type(
+            "FakeSdk",
+            (),
+            {
+                "__file__": __file__,
+                "Encoder": FakeEncoder,
+                "FlatIndex": lambda backend="cpu": backend,
+                "ImageGallery": ReversedGallery,
+            },
+        ),
+    )
+
+    out_dir = tmp_path / "reversed_rank"
+    rc = suites.run_group(
+        "index",
+        [
+            "--methods", "gallery-cpu",
+            "--weights", str(tmp_path / "dummy.wts"),
+            "--num-vectors", "20",
+            "--top-k", "3",
+            "--warmup", "1",
+            "--repeats", "1",
+            "--output", str(out_dir),
+        ],
+    )
+    assert rc == 0
+    entry = json.loads((out_dir / "index.json").read_text(encoding="utf-8"))["methods"]["gallery-cpu"]
+    assert entry["recall_at_k"] == pytest.approx(1.0)
+    assert entry["recall_at_1"] == pytest.approx(0.0)
+    assert entry["order_match_rate"] == pytest.approx(0.0)
+    assert entry["mrr_at_k"] == pytest.approx(1.0 / 3.0)
+
+
+def test_index_aligns_exact_numpy_and_gallery_inputs_and_timing_boundary(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+
+    suites = _import_benchmark_suites()
+
+    def _embed(img: np.ndarray) -> np.ndarray:
+        vec = img.astype(np.float32).reshape(-1)[:16]
+        norm = float(np.linalg.norm(vec))
+        return vec / (norm if norm > 0 else 1.0)
+
+    class FakeEncoder:
+        @staticmethod
+        def load(*args, **kwargs):
+            return FakeEncoder()
+
+        def batch(self, frames):
+            return np.stack([_embed(f) for f in frames], axis=0)
+
+    class FakeGallery:
+        def __init__(self, encoder, index) -> None:
+            self.items: list[tuple[int, np.ndarray]] = []
+
+        def add(self, frames, ids):
+            for frame, image_id in zip(frames, ids, strict=True):
+                self.items.append((int(image_id), _embed(frame)))
+
+        def encode(self, img):
+            return _embed(img)
+
+        def search(self, query, top_k: int = 3):
+            scored = sorted(((float(query @ vec), idx) for idx, vec in self.items), reverse=True)
+            return [type("Hit", (), {"image_id": idx, "score": score})() for score, idx in scored[:top_k]]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "inferrt",
+        type(
+            "FakeSdk",
+            (),
+            {
+                "__file__": __file__,
+                "Encoder": FakeEncoder,
+                "FlatIndex": lambda backend="cpu": backend,
+                "ImageGallery": FakeGallery,
+            },
+        ),
+    )
+
+    out_dir = tmp_path / "aligned_index"
+    rc = suites.run_group(
+        "index",
+        [
+            "--methods", "exact-numpy,gallery-cpu",
+            "--weights", str(tmp_path / "dummy.wts"),
+            "--num-vectors", "20",
+            "--top-k", "3",
+            "--warmup", "1",
+            "--repeats", "2",
+            "--output", str(out_dir),
+        ],
+    )
+    assert rc == 0
+    payload = json.loads((out_dir / "index.json").read_text(encoding="utf-8"))
+    np_entry = payload["methods"]["exact-numpy"]
+    gal_entry = payload["methods"]["gallery-cpu"]
+    for key in (
+        "gallery_size",
+        "vector_dim",
+        "num_queries_evaluated",
+        "effective_top_k",
+        "vector_source",
+        "query_mode",
+        "timing_boundary",
+    ):
+        assert np_entry[key] == gal_entry[key], f"mismatched {key}: {np_entry[key]} vs {gal_entry[key]}"
+    assert np_entry["gallery_size"] == 20
+    assert np_entry["vector_dim"] == 16
+    assert np_entry["query_mode"] == "single"
+    assert np_entry["timing_boundary"] == "single_query_host_e2e"
+    assert np_entry["recall_at_1"] == pytest.approx(1.0)
+    assert np_entry["order_match_rate"] == pytest.approx(1.0)
+    assert gal_entry["recall_at_1"] == pytest.approx(1.0)
+    assert gal_entry["order_match_rate"] == pytest.approx(1.0)
+
+
+def test_index_quality_metrics_treats_faiss_minus_one_as_miss() -> None:
+    import numpy as np
+
+    suites = _import_benchmark_suites()
+
+    # 1. 单个 -1 缺失结果绝不能通过 Python 负下标 scores[-1] 误取末位高分
+    exact_scores = np.array([[0.0, 0.3, 1.0]], dtype=np.float32)
+    m1 = suites._index_quality_metrics(exact_scores, [[-1]], top_k=1)
+    assert m1["recall_at_1"] == pytest.approx(0.0)
+    assert m1["recall_at_k"] == pytest.approx(0.0)
+    assert m1["order_match_rate"] == pytest.approx(0.0)
+    assert m1["mrr_at_k"] == pytest.approx(0.0)
+
+    # 2. 多个 -1 填充位允许出现（不误判为重复 ID），且全部记为未命中
+    m3 = suites._index_quality_metrics(exact_scores, [[-1, -1, -1]], top_k=3)
+    assert m3["recall_at_1"] == pytest.approx(0.0)
+    assert m3["recall_at_3"] == pytest.approx(0.0)
+    assert m3["recall_at_k"] == pytest.approx(0.0)
+    assert m3["order_match_rate"] == pytest.approx(0.0)
+    assert m3["mrr_at_k"] == pytest.approx(0.0)
+
+    # 3. 混合缺失与命中：rank=2 命中 Top-1 时，MRR=0.5、Recall@1=0、Recall@3=1/3、order_match_rate=0
+    m_mix = suites._index_quality_metrics(exact_scores, [[-1, 2, -1]], top_k=3)
+    assert m_mix["recall_at_1"] == pytest.approx(0.0)
+    assert m_mix["recall_at_3"] == pytest.approx(1.0 / 3.0)
+    assert m_mix["recall_at_k"] == pytest.approx(1.0 / 3.0)
+    assert m_mix["order_match_rate"] == pytest.approx(0.0)
+    assert m_mix["mrr_at_k"] == pytest.approx(0.5)
+
+    # 4. 非 -1 的其他负值或越界 ID 必须报错
+    with pytest.raises(ValueError, match="Out-of-range ID"):
+        suites._index_quality_metrics(exact_scores, [[-2]], top_k=1)
+    with pytest.raises(ValueError, match="Out-of-range ID"):
+        suites._index_quality_metrics(exact_scores, [[3]], top_k=1)

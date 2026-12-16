@@ -305,6 +305,92 @@ def _parse_methods(arg: str, allowed: tuple[str, ...]) -> list[str]:
 # ---------------------------------------------------------------------------
 # 1. index: Faiss Flat / IVF / PQ CPU & GPU (+ exact NumPy reference)
 # ---------------------------------------------------------------------------
+def _index_quality_metrics(
+    exact_scores: np.ndarray,
+    pred_ranked: list[list[int]],
+    top_k: int,
+    score_tie_tol: float = 1e-5,
+) -> dict[str, float | None]:
+    num_queries = len(pred_ranked)
+    if num_queries == 0:
+        return {
+            "recall_at_1": 0.0,
+            "recall_at_3": None,
+            "recall_at_k": 0.0,
+            "order_match_rate": 0.0,
+            "mrr_at_k": 0.0,
+        }
+    gallery_size = int(exact_scores.shape[1])
+    recall1_sum = 0.0
+    recall3_sum = 0.0
+    recallk_sum = 0.0
+    order_exact_sum = 0.0
+    mrr_sum = 0.0
+    for i in range(num_queries):
+        scores = exact_scores[i]
+        gt_order = np.argsort(-scores, kind="stable")[:top_k].tolist()
+        raw_pred = [int(x) for x in pred_ranked[i][:top_k]]
+        # Faiss uses -1 for missing candidates: treat -1 as a miss (never negative-index scores[-1]).
+        seen_valid: set[int] = set()
+        for doc_id in raw_pred:
+            if doc_id == -1:
+                continue
+            if doc_id < 0 or doc_id >= gallery_size:
+                raise ValueError(
+                    f"Out-of-range ID in index ranking for query {i}: {doc_id} (gallery_size={gallery_size})"
+                )
+            if doc_id in seen_valid:
+                raise ValueError(f"Duplicate IDs in index ranking for query {i}: {raw_pred}")
+            seen_valid.add(doc_id)
+
+        def _valid_score(doc_id: int) -> float | None:
+            if doc_id < 0:
+                return None
+            return float(scores[doc_id])
+
+        gt_set = set(gt_order)
+        recallk_sum += len(gt_set.intersection(seen_valid)) / float(top_k)
+
+        top1_score = float(scores[gt_order[0]])
+        if raw_pred:
+            s0 = _valid_score(raw_pred[0])
+            if s0 is not None and s0 >= top1_score - score_tie_tol:
+                recall1_sum += 1.0
+
+        if top_k >= 3:
+            valid_top3 = {doc_id for doc_id in raw_pred[:3] if doc_id >= 0}
+            recall3_sum += len(set(gt_order[:3]).intersection(valid_top3)) / 3.0
+
+        if len(raw_pred) == top_k and all(
+            (s := _valid_score(raw_pred[r])) is not None and s >= float(scores[gt_order[r]]) - score_tie_tol
+            for r in range(top_k)
+        ):
+            order_exact_sum += 1.0
+
+        rr = 0.0
+        for rank, doc_id in enumerate(raw_pred, start=1):
+            s = _valid_score(doc_id)
+            if s is not None and s >= top1_score - score_tie_tol:
+                rr = 1.0 / float(rank)
+                break
+        mrr_sum += rr
+    return {
+        "recall_at_1": recall1_sum / num_queries,
+        "recall_at_3": (recall3_sum / num_queries) if top_k >= 3 else None,
+        "recall_at_k": recallk_sum / num_queries,
+        "order_match_rate": order_exact_sum / num_queries,
+        "mrr_at_k": mrr_sum / num_queries,
+    }
+
+
+def _validate_index_top_k(top_k: int, gallery_size: int) -> None:
+    if top_k < 1 or top_k >= gallery_size:
+        raise ValueError(
+            f"top_k ({top_k}) must be in [1, gallery_size - 1] (gallery_size={gallery_size}); "
+            "pass a smaller --top-k or a larger dataset/num-vectors to avoid degenerate Recall@K"
+        )
+
+
 def run_index(argv: list[str]) -> int:
     allowed = ("exact-numpy", "flat-cpu", "flat-gpu", "ivf-cpu", "ivf-pq-cpu", "gallery-cpu", "gallery-gpu")
     parser = _common_parser("Benchmark vector indexing (Faiss Flat / IVF / PQ / InferRT gallery).", "exact-numpy")
@@ -320,178 +406,19 @@ def run_index(argv: list[str]) -> int:
     configure_build_dir(args.inferrt_build_dir)
     methods = _parse_methods(args.methods, allowed)
 
-    rng = np.random.default_rng(args.seed)
-    db = rng.standard_normal((args.num_vectors, args.dim), dtype=np.float32)
-    db /= np.linalg.norm(db, axis=1, keepdims=True) + 1e-12
-    queries = rng.standard_normal((args.num_queries, args.dim), dtype=np.float32)
-    queries /= np.linalg.norm(queries, axis=1, keepdims=True) + 1e-12
-
-    exact_scores = queries @ db.T
-    gt = [set(np.argsort(-exact_scores[i], kind="stable")[: args.top_k].tolist()) for i in range(args.num_queries)]
-
-    def _recall_from_indices(indices: np.ndarray) -> float:
-        hits = sum(len(gt[i].intersection(indices[i].tolist())) for i in range(args.num_queries))
-        return hits / float(args.num_queries * args.top_k)
-
-    def _bench_search(fn):
-        for _ in range(args.warmup):
-            idx = fn(queries)
-        times = []
-        for _ in range(args.repeats):
-            t0 = time.perf_counter()
-            idx = fn(queries)
-            times.append((time.perf_counter() - t0) * 1000.0)
-        stats = latency_stats(times)
-        stats["qps"] = float(args.num_queries * 1000.0 / stats["mean_ms"]) if stats["mean_ms"] > 0 else 0.0
-        stats["recall_at_k"] = _recall_from_indices(idx)
-        return stats
-
-    results: dict[str, Any] = {}
-    failures: dict[str, str] = {}
-    for method in methods:
-        try:
-            if method == "exact-numpy":
-                t0 = time.perf_counter()
-                db_t = np.ascontiguousarray(db.T)
-                build_ms = (time.perf_counter() - t0) * 1000.0
-                stats = _bench_search(lambda q: np.argsort(-(q @ db_t), axis=1, kind="stable")[:, : args.top_k])
-                results[method] = {
-                    **stats,
-                    "build_ms": build_ms,
-                    **_resource_fields("cpu", "FP32", "FP32", "host_e2e"),
-                }
-            elif method in ("flat-cpu", "flat-gpu", "ivf-cpu", "ivf-pq-cpu"):
-                import faiss
-
-                t0 = time.perf_counter()
-                if method == "flat-cpu":
-                    index = faiss.IndexFlatIP(args.dim)
-                    index.add(db)
-                    precision = "FP32"
-                elif method == "flat-gpu":
-                    res = faiss.StandardGpuResources()
-                    index = faiss.index_cpu_to_gpu(res, 0, faiss.IndexFlatIP(args.dim))
-                    index.add(db)
-                    precision = "FP32"
-                elif method == "ivf-cpu":
-                    nlist = max(4, min(64, args.num_vectors // 16))
-                    quantizer = faiss.IndexFlatIP(args.dim)
-                    index = faiss.IndexIVFFlat(quantizer, args.dim, nlist, faiss.METRIC_INNER_PRODUCT)
-                    index.train(db)
-                    index.add(db)
-                    index.nprobe = max(1, nlist // 4)
-                    precision = "FP32"
-                else:
-                    nlist = max(4, min(64, args.num_vectors // 16))
-                    m = 8 if args.dim % 8 == 0 else 4
-                    quantizer = faiss.IndexFlatIP(args.dim)
-                    index = faiss.IndexIVFPQ(quantizer, args.dim, nlist, m, 8, faiss.METRIC_INNER_PRODUCT)
-                    index.train(db)
-                    index.add(db)
-                    index.nprobe = max(1, nlist // 4)
-                    precision = "PQ8"
-                build_ms = (time.perf_counter() - t0) * 1000.0
-                stats = _bench_search(lambda q, idx=index: idx.search(q, args.top_k)[1])
-                is_gpu = method == "flat-gpu"
-                results[method] = {
-                    **stats,
-                    "build_ms": build_ms,
-                    **_resource_fields(
-                        "cuda:0" if is_gpu else "cpu",
-                        precision,
-                        precision,
-                        "host_e2e",
-                        vram_device_id=0 if is_gpu else None,
-                    ),
-                }
-            else:
-                if args.weights is None:
-                    raise ValueError("--weights is required for gallery-cpu/gallery-gpu")
-                import inferrt as sdk
-
-                backend = "gpu" if method == "gallery-gpu" else "cpu"
-                device = "cuda:0" if backend == "gpu" else "cpu"
-                enc = sdk.Encoder.load(str(args.weights), model=args.model)
-                t0 = time.perf_counter()
-                gallery = sdk.ImageGallery(enc, sdk.FlatIndex(backend))
-                if args.dataset is not None:
-                    gallery_frames = _load_dataset_images(args.dataset)
-                    data_kind = "dataset"
-                else:
-                    gallery_count = max(1, min(32, args.num_vectors))
-                    gallery_frames = [
-                        rng.integers(0, 255, size=(128, 128, 3), dtype=np.uint8) for _ in range(gallery_count)
-                    ]
-                    data_kind = "synthetic"
-                gallery.add(gallery_frames, list(range(len(gallery_frames))))
-                build_ms = (time.perf_counter() - t0) * 1000.0
-
-                num_queries = min(16, len(gallery_frames))
-                if args.dataset is not None:
-                    query_frames = gallery_frames[:num_queries]
-                else:
-                    in_gallery_q = max(1, num_queries // 2)
-                    novel_q = num_queries - in_gallery_q
-                    query_frames = [
-                        *gallery_frames[:in_gallery_q],
-                        *[rng.integers(0, 255, size=(128, 128, 3), dtype=np.uint8) for _ in range(novel_q)],
-                    ]
-
-                db_vecs = np.asarray(enc.batch(gallery_frames), dtype=np.float32)
-                q_vecs = np.asarray(enc.batch(query_frames), dtype=np.float32)
-                exact_scores = q_vecs @ db_vecs.T
-                top_k = min(args.top_k, len(gallery_frames))
-                gallery_gt = [
-                    set(np.argsort(-exact_scores[i], kind="stable")[:top_k].tolist())
-                    for i in range(len(query_frames))
-                ]
-
-                for _ in range(args.warmup):
-                    q_warm = gallery.encode(query_frames[0])
-                    gallery.search(q_warm, top_k=top_k)
-
-                encode_times: list[float] = []
-                encoded_queries = []
-                for q_frame in query_frames:
-                    te = time.perf_counter()
-                    encoded_queries.append(gallery.encode(q_frame))
-                    encode_times.append((time.perf_counter() - te) * 1000.0)
-
-                search_times: list[float] = []
-                recalls: list[float] = []
-                for _ in range(args.repeats):
-                    for q_idx, q_vec in enumerate(encoded_queries):
-                        t1 = time.perf_counter()
-                        hits = gallery.search(q_vec, top_k=top_k)
-                        search_times.append((time.perf_counter() - t1) * 1000.0)
-                        hit_ids = {int(h.image_id) for h in hits}
-                        recalls.append(len(gallery_gt[q_idx].intersection(hit_ids)) / float(top_k))
-
-                stats = latency_stats(search_times)
-                encode_stats = latency_stats(encode_times)
-                stats["qps"] = float(1000.0 / stats["mean_ms"]) if stats["mean_ms"] > 0 else 0.0
-                stats["recall_at_k"] = float(np.mean(recalls)) if recalls else 0.0
-                results[method] = {
-                    **stats,
-                    "encode_p50_ms": encode_stats["p50_ms"],
-                    "search_p50_ms": stats["p50_ms"],
-                    "num_queries_evaluated": len(query_frames),
-                    "data_kind": data_kind,
-                    "build_ms": build_ms,
-                    **_resource_fields(
-                        device,
-                        "FP32",
-                        "FP32",
-                        "host_e2e",
-                        vram_device_id=0 if backend == "gpu" else None,
-                    ),
-                }
-        except Exception as exc:
-            failures[method] = str(exc)
-
     cols = [
         "method",
+        "recall_at_1",
+        "recall_at_3",
         "recall_at_k",
+        "order_match_rate",
+        "mrr_at_k",
+        "gallery_size",
+        "vector_dim",
+        "num_queries_evaluated",
+        "effective_top_k",
+        "query_mode",
+        "vector_source",
         "build_ms",
         "encode_p50_ms",
         "search_p50_ms",
@@ -506,15 +433,249 @@ def run_index(argv: list[str]) -> int:
         "peak_rss_mb",
         "peak_vram_mb",
     ]
-    return write_report(
-        args.output,
-        "index",
-        methods,
-        results,
-        failures,
-        cols,
-        {"num_vectors": args.num_vectors, "dim": args.dim, "num_queries": args.num_queries, "top_k": args.top_k},
-    )
+    extra_meta = {
+        "num_vectors": args.num_vectors,
+        "dim": args.dim,
+        "num_queries": args.num_queries,
+        "top_k": args.top_k,
+    }
+
+    rng = np.random.default_rng(args.seed)
+    has_gallery = any(m in ("gallery-cpu", "gallery-gpu") for m in methods)
+    results: dict[str, Any] = {}
+    failures: dict[str, str] = {}
+
+    if args.repeats < 1:
+        for method in methods:
+            failures[method] = f"repeats must be >= 1, got {args.repeats}"
+        return write_report(args.output, "index", methods, results, failures, cols, extra_meta)
+
+    shared_enc = None
+    gallery_frames: list[np.ndarray] = []
+    query_frames: list[np.ndarray] = []
+    try:
+        if has_gallery:
+            if args.weights is None:
+                raise ValueError("--weights is required for gallery-cpu/gallery-gpu")
+            import inferrt as sdk
+
+            if args.dataset is not None:
+                gallery_frames = _load_dataset_images(args.dataset)
+                data_kind = "dataset"
+            else:
+                gallery_count = max(1, min(64, args.num_vectors))
+                gallery_frames = [
+                    rng.integers(0, 255, size=(128, 128, 3), dtype=np.uint8) for _ in range(gallery_count)
+                ]
+                data_kind = "synthetic"
+            _validate_index_top_k(args.top_k, len(gallery_frames))
+
+            num_queries = min(args.num_queries, min(16, len(gallery_frames)))
+            if args.dataset is not None:
+                query_frames = gallery_frames[:num_queries]
+            else:
+                in_gallery_q = max(1, num_queries // 2)
+                novel_q = num_queries - in_gallery_q
+                query_frames = [
+                    *gallery_frames[:in_gallery_q],
+                    *[rng.integers(0, 255, size=(128, 128, 3), dtype=np.uint8) for _ in range(novel_q)],
+                ]
+
+            shared_enc = sdk.Encoder.load(str(args.weights), model=args.model)
+            db = np.ascontiguousarray(shared_enc.batch(gallery_frames), dtype=np.float32)
+            queries = np.ascontiguousarray(shared_enc.batch(query_frames), dtype=np.float32)
+            query_mode = "single"
+            timing_boundary = "single_query_host_e2e"
+            vector_source = f"encoder:{args.model}"
+        else:
+            _validate_index_top_k(args.top_k, args.num_vectors)
+            db = rng.standard_normal((args.num_vectors, args.dim), dtype=np.float32)
+            db /= np.linalg.norm(db, axis=1, keepdims=True) + 1e-12
+            queries = rng.standard_normal((args.num_queries, args.dim), dtype=np.float32)
+            queries /= np.linalg.norm(queries, axis=1, keepdims=True) + 1e-12
+            data_kind = "synthetic"
+            query_mode = "batch"
+            timing_boundary = "batch_query_host_e2e"
+            vector_source = "synthetic_random"
+    except Exception as exc:
+        for method in methods:
+            failures[method] = str(exc)
+        return write_report(args.output, "index", methods, results, failures, cols, extra_meta)
+
+    gallery_size = int(db.shape[0])
+    vector_dim = int(db.shape[1])
+    num_queries_eval = int(queries.shape[0])
+    top_k = int(args.top_k)
+    exact_scores = queries @ db.T
+    single_queries_1d = [queries[qi] for qi in range(num_queries_eval)]
+    single_queries_2d = [queries[qi : qi + 1] for qi in range(num_queries_eval)]
+    common_contract = {
+        "gallery_size": gallery_size,
+        "vector_dim": vector_dim,
+        "num_queries_evaluated": num_queries_eval,
+        "effective_top_k": top_k,
+        "query_mode": query_mode,
+        "vector_source": vector_source,
+        "data_kind": data_kind,
+    }
+
+    # 统一计时终点：仅计量取得原始搜索结果所需时间，ID 提取与质量评估一律在计时外完成。
+    def _bench_batch_search(fn, extract_ids):
+        for _ in range(args.warmup):
+            _ = fn(queries)
+        times: list[float] = []
+        last_raw = None
+        for _ in range(args.repeats):
+            t0 = time.perf_counter()
+            raw = fn(queries)
+            times.append((time.perf_counter() - t0) * 1000.0)
+            last_raw = raw
+        stats = latency_stats(times)
+        stats["qps"] = float(num_queries_eval * 1000.0 / stats["mean_ms"]) if stats["mean_ms"] > 0 else 0.0
+        stats["search_p50_ms"] = stats["p50_ms"]
+        stats["encode_p50_ms"] = None
+        stats.update(_index_quality_metrics(exact_scores, extract_ids(last_raw), top_k))
+        return stats
+
+    def _bench_single_search(fn_one, extract_ids):
+        for _ in range(args.warmup):
+            _ = fn_one(0)
+        times: list[float] = []
+        last_raw_list: list[Any] = []
+        for _ in range(args.repeats):
+            cur_raw: list[Any] = []
+            for q_idx in range(num_queries_eval):
+                t0 = time.perf_counter()
+                raw = fn_one(q_idx)
+                times.append((time.perf_counter() - t0) * 1000.0)
+                cur_raw.append(raw)
+            last_raw_list = cur_raw
+        stats = latency_stats(times)
+        stats["qps"] = float(1000.0 / stats["mean_ms"]) if stats["mean_ms"] > 0 else 0.0
+        stats["search_p50_ms"] = stats["p50_ms"]
+        stats["encode_p50_ms"] = None
+        last_ranked = [extract_ids(raw) for raw in last_raw_list]
+        stats.update(_index_quality_metrics(exact_scores, last_ranked, top_k))
+        return stats
+
+    for method in methods:
+        try:
+            if method == "exact-numpy":
+                t0 = time.perf_counter()
+                db_t = np.ascontiguousarray(db.T)
+                build_ms = (time.perf_counter() - t0) * 1000.0
+                if query_mode == "single":
+                    stats = _bench_single_search(
+                        lambda qi: np.argsort(-(single_queries_1d[qi] @ db_t), kind="stable")[:top_k],
+                        lambda raw: [int(x) for x in raw],
+                    )
+                else:
+                    stats = _bench_batch_search(
+                        lambda q: np.argsort(-(q @ db_t), axis=1, kind="stable")[:, :top_k],
+                        lambda raw: [[int(x) for x in row] for row in raw],
+                    )
+                results[method] = {
+                    **stats,
+                    **common_contract,
+                    "build_ms": build_ms,
+                    **_resource_fields("cpu", "FP32", "FP32", timing_boundary),
+                }
+            elif method in ("flat-cpu", "flat-gpu", "ivf-cpu", "ivf-pq-cpu"):
+                import faiss
+
+                t0 = time.perf_counter()
+                if method == "flat-cpu":
+                    index = faiss.IndexFlatIP(vector_dim)
+                    index.add(db)
+                    precision = "FP32"
+                elif method == "flat-gpu":
+                    res = faiss.StandardGpuResources()
+                    index = faiss.index_cpu_to_gpu(res, 0, faiss.IndexFlatIP(vector_dim))
+                    index.add(db)
+                    precision = "FP32"
+                elif method == "ivf-cpu":
+                    nlist = max(1, min(64, gallery_size // 16))
+                    quantizer = faiss.IndexFlatIP(vector_dim)
+                    index = faiss.IndexIVFFlat(quantizer, vector_dim, nlist, faiss.METRIC_INNER_PRODUCT)
+                    index.train(db)
+                    index.add(db)
+                    index.nprobe = max(1, nlist // 4)
+                    precision = "FP32"
+                else:
+                    nlist = max(1, min(64, gallery_size // 16))
+                    m = next((d for d in (8, 4, 2, 1) if vector_dim % d == 0), 1)
+                    quantizer = faiss.IndexFlatIP(vector_dim)
+                    index = faiss.IndexIVFPQ(quantizer, vector_dim, nlist, m, 8, faiss.METRIC_INNER_PRODUCT)
+                    index.train(db)
+                    index.add(db)
+                    index.nprobe = max(1, nlist // 4)
+                    precision = "PQ8"
+                build_ms = (time.perf_counter() - t0) * 1000.0
+                if query_mode == "single":
+                    stats = _bench_single_search(
+                        lambda qi, idx=index: idx.search(single_queries_2d[qi], top_k),
+                        lambda raw: [int(x) for x in raw[1][0]],
+                    )
+                else:
+                    stats = _bench_batch_search(
+                        lambda q, idx=index: idx.search(q, top_k),
+                        lambda raw: [[int(x) for x in row] for row in raw[1]],
+                    )
+                is_gpu = method == "flat-gpu"
+                results[method] = {
+                    **stats,
+                    **common_contract,
+                    "build_ms": build_ms,
+                    **_resource_fields(
+                        "cuda:0" if is_gpu else "cpu",
+                        precision,
+                        precision,
+                        timing_boundary,
+                        vram_device_id=0 if is_gpu else None,
+                    ),
+                }
+            else:
+                import inferrt as sdk
+
+                backend = "gpu" if method == "gallery-gpu" else "cpu"
+                device = "cuda:0" if backend == "gpu" else "cpu"
+                t0 = time.perf_counter()
+                gallery = sdk.ImageGallery(shared_enc, sdk.FlatIndex(backend))
+                gallery.add(gallery_frames, list(range(len(gallery_frames))))
+                build_ms = (time.perf_counter() - t0) * 1000.0
+
+                for _ in range(args.warmup):
+                    _ = gallery.encode(query_frames[0])
+
+                encode_times: list[float] = []
+                encoded_queries = []
+                for q_frame in query_frames:
+                    te = time.perf_counter()
+                    encoded_queries.append(gallery.encode(q_frame))
+                    encode_times.append((time.perf_counter() - te) * 1000.0)
+
+                stats = _bench_single_search(
+                    lambda qi: gallery.search(encoded_queries[qi], top_k=top_k),
+                    lambda hits: [int(h.image_id) for h in hits],
+                )
+                encode_stats = latency_stats(encode_times)
+                stats["encode_p50_ms"] = encode_stats["p50_ms"]
+                results[method] = {
+                    **stats,
+                    **common_contract,
+                    "build_ms": build_ms,
+                    **_resource_fields(
+                        device,
+                        "FP32",
+                        "FP32",
+                        timing_boundary,
+                        vram_device_id=0 if backend == "gpu" else None,
+                    ),
+                }
+        except Exception as exc:
+            failures[method] = str(exc)
+
+    return write_report(args.output, "index", methods, results, failures, cols, extra_meta)
 
 
 # ---------------------------------------------------------------------------

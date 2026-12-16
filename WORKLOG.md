@@ -54,6 +54,23 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — B1：修复 `index` 基准 `Recall@K` 退化、Faiss `-1` 负下标陷阱与计时边界
+
+1. **目标**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) **Step 1（B1）** 修复 [benchmark_suites.py](tools/benchmark_suites.py) `run_index` 中 `top_k >= gallery_size` 静默截断导致的 `Recall@K` 退化、Faiss `-1` 缺失占位导致的 Python 负下标误判，以及 `exact-numpy`/`faiss` 与 `gallery-cpu`/`gallery-gpu` 输入、查询模式和原始结果停表边界不对齐的问题；通过 TDD 先红后绿在 [test_benchmark_suites.py](tests/tools/test_benchmark_suites.py) 固化回归。
+2. **当前状态**
+   - **已完成**：
+     - [benchmark_suites.py](tools/benchmark_suites.py)：新增 `_index_quality_metrics()`（稳定序计算 `recall_at_1`/`recall_at_3`/`recall_at_k`/`order_match_rate`/`mrr_at_k`，将 `-1` 按未命中处理且允许多个 `-1`，继续拦截其余越界和重复 ID）与 `_validate_index_top_k()`（强制 `1 <= top_k < gallery_size`）；重写 `run_index()` 使含 `gallery-*` 时各方法共享同一编码向量与单查边界（`query_mode="single"`、`timing_boundary="single_query_host_e2e"`），统一 `_bench_single_search`/`_bench_batch_search` 在取得原始结果后立即停表、计时外提取 ID。
+     - [test_benchmark_suites.py](tests/tools/test_benchmark_suites.py)：按先红后绿流程新增 `test_index_rejects_degenerate_top_k_ge_gallery_size`、`test_index_detects_reversed_ranking_even_with_valid_k`、`test_index_aligns_exact_numpy_and_gallery_inputs_and_timing_boundary`、`test_index_quality_metrics_treats_faiss_minus_one_as_miss` 4 条单测。
+   - **未完成**：B2 与 C1–C4 尚未在本轮实施。
+3. **验证证据**（2026-12-16，Windows x64 + RTX 4060 + MSVC Release + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - TDD 红灯复现：改动 `benchmark_suites.py` 前运行 `pytest -p no:cacheprovider -v tests/tools/test_benchmark_suites.py` → 新增 4 条 B1 用例全部失败，既有 17 条通过（`4 failed, 17 passed in 6.62s`）。
+   - 转绿与全量工具/文档单测：`pytest -p no:cacheprovider -v tests/tools/test_benchmark_suites.py` → `21 passed in 5.75s`；`pytest -p no:cacheprovider tests/tools/ tests/docs/test_docs_sphinx.py -v` → `137 passed, 1 skipped, 6 subtests passed in 68.85s`（唯一 skip 为 Windows 符号链接权限受限的 `test_dependency_utils.py::test_copy_mode_replaces_existing_symlink`）。
+   - 真机 CLI 对比验证（`build/full` + `F:/models/dinov3/dinov3_vits16.wts` + `assets/pics`）：
+     - 退化拦截：`inferrt-benchmark index ... --methods exact-numpy,gallery-cpu,gallery-gpu --top-k 10` → 退出码 `1`，`methods == {}`，3 项 `failures` 均明确报 `top_k (10) must be in [1, gallery_size - 1] (gallery_size=6)`。
+     - 同输入同边界对比：`inferrt-benchmark index ... --methods exact-numpy,gallery-cpu,gallery-gpu --top-k 3` → 退出码 `0`、`failures == {}`，`exact-numpy`（`p50=0.0028 ms`, `qps=339847.09`）、`gallery-cpu`（`p50=0.0021 ms`, `qps=455408.07`）、`gallery-gpu`（`p50=0.0873 ms`, `qps=5576.29`）三者一致报告 `gallery_size=6`、`vector_dim=384`、`num_queries_evaluated=6`、`effective_top_k=3`、`query_mode="single"`、`timing_boundary="single_query_host_e2e"`、`vector_source="encoder:dinov3_vits16"`，且 `recall_at_1`/`recall_at_3`/`recall_at_k`/`order_match_rate`/`mrr_at_k` 均为 `1.0`。
+   - **未验证**：Python `faiss` 方法（`flat-cpu`/`flat-gpu`/`ivf-cpu`/`ivf-pq-cpu`）因本机 `py312` 环境 `_swigfaiss` DLL 缺失未在真机 CLI 执行，其 `-1` 缺失分支已由 `_index_quality_metrics` 单元测试覆盖。
+4. **下一步**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) 继续执行 **Step 2（B2）**。
+
 ### 2026-12-16 — 移除加载期冗余 `fileChecksum` 防替换双检（CL1–CL3，撤销 RF2 并清理历史 6 处二次复核）
 
 1. **目标**　按 [docs/0.4.0-移除冗余摘要双检方案.md](docs/0.4.0-移除冗余摘要双检方案.md) 一次性撤销 **RF2** 引入的整文件 `fileChecksum` 双检，并清理历史 6 处加载/构建完成后防磁盘原地替换的二次 `fileChecksum` 复核；同时完整保留 `BuildCache` 缓存键、表征签名、清单与懒加载校验（`FaissSearchCommon.hpp::loadEncoder`、`FeatureImage.hpp::decodeFile`、`IndexGeneration.cpp::publish`）所需的单次内容摘要。
