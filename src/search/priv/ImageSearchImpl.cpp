@@ -327,7 +327,7 @@ struct ImageSearch::Impl::Snapshot
             {
                 if (encoder)
                     return;
-                auto candidate = priv::loadEncoder<features::ImageFeatureEncoder>(config, weights, checksum);
+                auto candidate = priv::loadEncoder<features::ImageFeatureEncoder>(config, weights, checksum, true);
                 if (candidate->featureDim() != bundle.index->d)
                     throw Exception(Status::ERROR_INVALID_ARGUMENT, "ImageSearch encoder does not match index");
                 encoder = std::move(candidate);
@@ -494,7 +494,7 @@ void ImageSearch::Impl::buildOrLoadItems(const fs::path &weights_file, const fs:
     }
     auto stage = internal::IndexGeneration::stage(index_path, internal::IndexFormat::Faiss);
     reportStage(progress_callback, ImageSearchBuildStage::LoadingModel, 0, 1);
-    auto extractor = priv::loadEncoder<features::ImageFeatureEncoder>(config_, weights_file, checksum);
+    auto extractor = priv::loadEncoder<features::ImageFeatureEncoder>(config_, weights_file);
     reportStage(progress_callback, ImageSearchBuildStage::LoadingModel, 1, 1);
 
     const auto &staged        = stage->payload();

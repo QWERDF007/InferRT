@@ -54,6 +54,23 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — C1：消除 `FaissSearchCommon::loadEncoder()` 整文件临时拷贝
+
+1. **目标**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) **Step 3（C1）**（经用户确认按 Step 3 执行并同步清理 `cpu_search.cpp` 中建库回调瞬时替换 `transient.onnx` 测例）消除 [FaissSearchCommon.hpp](src/search/priv/FaissSearchCommon.hpp) `loadEncoder()` 每次加载把完整权重拷贝至系统临时目录再加载的冗余 I/O，保留建库零额外哈希与懒加载单次内容校验（兼容 `IdentityFollowsContentAcrossMovesAndRestoredTimestamps`），保持 `VERSION 0.4.0` 与零 C++ 公共头改动。
+2. **当前状态**
+   - **已完成**：
+     - [FaissSearchCommon.hpp](src/search/priv/FaissSearchCommon.hpp)：移除 `ArtifactStaging.hpp`、`array` 引入与临时目录写入块（保留 `Fnv1a.hpp` 与 `<fstream>`），将 `loadEncoder` 简化为直接加载 `weights` 并支持可选 `verify_checksum`（默认 `false`）。
+     - [ImageSearchImpl.cpp](src/search/priv/ImageSearchImpl.cpp)（L330、L497）与 [RoiSearchImpl.cpp](src/search/priv/RoiSearchImpl.cpp)（L327、L519）：建库路径关闭 `verify_checksum`（零拷贝、零额外哈希），懒加载路径显式传 `verify_checksum=true`。
+     - [cpu_search.cpp](tests/packaging/component_consumer/cpu_search.cpp)：经用户裁决移除 `LoadingModel` 回调期间瞬时替换 `transient.onnx` 并恢复的测试块（原 L254–282），并将旧索引保活断言 `reopened.search(token, 1).at(0).roi_id == 11` 移至紧随 `Transient ROI replacement accepted` 断言下方。
+   - **未完成**：C2–C4 尚未在本轮实施。
+3. **验证证据**（2026-12-16，Windows x64 + RTX 4060 + MSVC Release + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - 静态清理：`Select-String -Path src/search/priv/FaissSearchCommon.hpp -Pattern 'ArtifactStaging'` → `ArtifactStaging_hits=0`；`Fnv1a.hpp` 与 `<fstream>` 均完整保留。
+   - `build/full`：`cmake --build build/full --config Release --target inferrt_search inferrt_task inferrt_test_search inferrt_test_task inferrt_search_py --parallel` 编译通过；设置 `ROI_DINO_WEIGHTS` / `INFERRT_DINO_SESSION_WEIGHTS`（`F:/models/dinov3/dinov3_vits16.wts`）与 `INFERRT_TEST_RESNET18_WEIGHTS`（`F:/models/resnet/resnet18-f37072fd.pth`）后 `inferrt_test_search.exe` → `61/61 Passed (33457 ms)`（含 `ImageSearchTest.IdentityFollowsContentAcrossMovesAndRestoredTimestamps`）；`inferrt_test_task.exe` → `9/9 Passed (1033 ms)`；`pytest -p no:cacheprovider tests/python/test_detector.py tests/python/test_image_stream.py --inferrt-build-dir=build/full --inferrt-strict-skips -v` → `16 passed in 202.82s (0 skipped)`。
+   - `build/cpu-search`：`cmake --build build/cpu-search --config Release --target inferrt_search inferrt_task inferrt_test_task inferrt_image_py inferrt_search_py inferrt_test_cpu_features --parallel` 编译通过；`ctest --test-dir build/cpu-search -C Release --output-on-failure` → `13/13 Passed (93.83s)`（含 `inferrt_test_cpu_features` 与 `inferrt_package_relocation`）。
+   - 门禁与格式：`tools/quality_gates.py` → `finding_count: 0`；`tools/build_docs.py --check-sync` 与 `git diff --check` 均通过（退出码 `0`），`CMakeLists.txt` 保持 `VERSION 0.4.0`。
+   - **未验证**：Linux CI 与多卡 GPU 环境未在本机运行。
+4. **下一步**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) 继续执行 **Step 4（C2）**。
+
 ### 2026-12-16 — B2：修正 CPU 锁页容量语义、暴露 `EngineMetrics` 资源字段并接入 `benchmark_suites.py`
 
 1. **目标**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) **Step 2（B2）** 修正 [InferenceEngine.cpp](src/engine/InferenceEngine.cpp) 在 CPU 普通内存路径误将 `TicketPool::capacityBytes()` 记为 `pinned_memory_capacity_bytes` 的问题，补齐 [PyImageStream.hpp](src/python/PyImageStream.hpp) 与 [_streams.pyi](src/python/_streams.pyi) 中 `EngineMetrics` 缺失的 4 个已有 C++ 资源字节字段，并在 [benchmark_suites.py](tools/benchmark_suites.py) `run_runtime` `stream` 路径退出 `with` 块前采样真实 `pinned_memory_mb` 等指标，按 TDD 先红后绿在 [test_image_stream.py](tests/python/test_image_stream.py) 与 [test_benchmark_suites.py](tests/tools/test_benchmark_suites.py) 固化回归。

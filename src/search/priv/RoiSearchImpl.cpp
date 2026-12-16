@@ -324,7 +324,7 @@ void RoiSearch::Impl::buildOrLoad(const fs::path &weights, const std::vector<Roi
 
     auto stage = internal::IndexGeneration::stage(index, internal::IndexFormat::Faiss);
     priv::reportBuildProgress(callback, ImageSearchBuildStage::LoadingModel, 0, 0, 0, 0, 1);
-    auto encoder = priv::loadEncoder<features::RoiFeatureEncoder>(config_, weights, checksum);
+    auto encoder = priv::loadEncoder<features::RoiFeatureEncoder>(config_, weights);
     priv::reportBuildProgress(callback, ImageSearchBuildStage::LoadingModel, 0, 0, 0, 1, 1);
     const auto &payload = stage->payload();
     writeIndex(payload, config_, *encoder, items, checksums, callback);
@@ -516,7 +516,7 @@ void RoiSearch::Impl::ensureExtractor()
 {
     if (!extractor_)
     {
-        auto extractor = priv::loadEncoder<features::RoiFeatureEncoder>(config_, weights_file_, checksum_);
+        auto extractor = priv::loadEncoder<features::RoiFeatureEncoder>(config_, weights_file_, checksum_, true);
         const auto descriptor_dim = extractor->featureDim();
         if (index_ && index_->d != static_cast<faiss::idx_t>(descriptor_dim))
         {

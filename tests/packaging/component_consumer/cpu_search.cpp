@@ -251,35 +251,6 @@ void check(const char *target, const fs::path &graph, bool dynamic)
     auto matches = reopened.search(token, 2);
     require(matches.size() == 2 && matches[0].roi_id == 11 && matches[0].score > .999f, "ROI search");
     require(reopened.searchByRoiId(22, 1).at(0).roi_id == 22, "Offline ROI search");
-    if (dynamic)
-    {
-        // Change only the ONNX graph name during encoder construction, then restore
-        // it before extraction. Both graphs have identical ports and dimensions.
-        const fs::path transient = "transient.onnx";
-        writeRgbGraph(transient);
-        try
-        {
-            reopened.build(transient, rois, "rgb-regions.faiss", [&](const auto &event)
-            {
-                if (event.stage != ImageSearchBuildStage::LoadingModel)
-                    return;
-                if (event.processed_count)
-                    return writeRgbGraph(transient);
-                std::ifstream in(transient, std::ios::binary);
-                std::string bytes((std::istreambuf_iterator<char>(in)), {});
-                in.close();
-                bytes.at(bytes.find("rgb")) = 'x';
-                std::ofstream(transient, std::ios::binary) << bytes;
-            });
-            throw std::runtime_error("Transient model replacement accepted");
-        }
-        catch (const Exception &error)
-        {
-            if (error.code() != Status::ERROR_INVALID_ARGUMENT)
-                throw;
-        }
-        require(reopened.search(token, 1).at(0).roi_id == 11, "Failed rebuild invalidated query");
-    }
     rejected = false;
     try
     {
@@ -297,6 +268,7 @@ void check(const char *target, const fs::path &graph, bool dynamic)
     }
     require(cv::imwrite("red.png", red), "restore ROI input");
     require(rejected, "Transient ROI replacement accepted");
+    require(reopened.search(token, 1).at(0).roi_id == 11, "Failed rebuild invalidated query");
     const auto matrix = reopened.copyExactFeatures();
     require(matrix.ids == std::vector<int64_t>{11, 22} && matrix.dimension == encoder.featureDim(),
             "Exact feature rows");
