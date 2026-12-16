@@ -1,3 +1,5 @@
+#include "priv/CloseCoordinator.hpp"
+
 #include <inferrt/task/TaskStream.hpp>
 
 #include <algorithm>
@@ -18,13 +20,6 @@ enum class RequestLifecycle : uint8_t
     Active    = 0,
     Cancelled = 1,
     Completed = 2,
-};
-
-enum class CloseState : uint8_t
-{
-    Open    = 0,
-    Closing = 1,
-    Closed  = 2,
 };
 } // namespace
 
@@ -100,12 +95,20 @@ public:
         , max_batch(static_cast<size_t>(std::max(1, options.batch_size)))
         , stream(engine::openStream(task.detector(), options))
     {
-        worker = std::thread([this] { workerLoop(); });
+        std::lock_guard lock(mutex);
+        worker    = std::thread([this] { workerLoop(); });
+        worker_id = worker.get_id();
     }
 
     ~Impl() noexcept
     {
-        close();
+        try
+        {
+            close();
+        }
+        catch (...)
+        {
+        }
     }
 
     TaskRequest submit(const cv::Mat &image, std::chrono::milliseconds deadline)
@@ -119,7 +122,7 @@ public:
         search::RoiGallery::Snapshot snapshot;
         {
             std::lock_guard lock(mutex);
-            if (close_state != CloseState::Open)
+            if (close_state != task::priv::CloseState::Open)
                 throw Exception(Status::INVALID_OPERATION, "Task stream is closed");
             std::erase_if(inflight, [](const TaskRequest &r) { return r.done(); });
             if (inflight.size() + reserved_inflight >= limit)
@@ -152,7 +155,7 @@ public:
         auto future     = work->promise.get_future().share();
 
         std::lock_guard lock(mutex);
-        if (close_state != CloseState::Open)
+        if (close_state != task::priv::CloseState::Open)
             throw Exception(Status::INVALID_OPERATION, "Task stream is closed");
 
         auto detection = stream.submit(*work->frame, deadline);
@@ -179,36 +182,23 @@ public:
 
     void close()
     {
-        {
-            std::unique_lock lock(mutex);
-            if (close_state == CloseState::Closed)
-                return;
-            if (close_state == CloseState::Closing)
+        task::priv::coordinateSingleCloser(
+            mutex, close_cv, close_state, open_, worker_id,
+            [this] { stream.close(); },
+            [this]
             {
-                if (worker.get_id() == std::this_thread::get_id())
-                    return;
-                close_cv.wait(lock, [this] { return close_state == CloseState::Closed; });
-                return;
-            }
-            if (worker.get_id() == std::this_thread::get_id())
-                throw Exception(Status::INVALID_OPERATION, "Cannot close TaskStream from its own worker thread");
-            close_state = CloseState::Closing;
-            open_.store(false, std::memory_order_release);
-        }
-        stream.close();
-        {
-            std::lock_guard lock(mutex);
-            stop_requested = true;
-        }
-        cv.notify_all();
-        if (worker.joinable())
-            worker.join();
-        {
-            std::lock_guard lock(mutex);
-            inflight.clear();
-            close_state = CloseState::Closed;
-        }
-        close_cv.notify_all();
+                {
+                    std::lock_guard lock(mutex);
+                    stop_requested = true;
+                }
+                cv.notify_all();
+            },
+            [this]
+            {
+                if (worker.joinable())
+                    worker.join();
+            },
+            [this] { inflight.clear(); });
     }
 
 private:
@@ -428,12 +418,13 @@ private:
     std::condition_variable               cv;
     std::condition_variable               close_cv;
     std::atomic<bool>                     open_{true};
-    CloseState                            close_state{CloseState::Open};
+    task::priv::CloseState                close_state{task::priv::CloseState::Open};
     bool                                  stop_requested{false};
     size_t                                reserved_inflight{0};
     std::deque<std::shared_ptr<WorkItem>> work_queue;
     std::vector<TaskRequest>              inflight;
     std::thread                           worker;
+    std::thread::id                       worker_id{};
 };
 
 TaskStream::TaskStream(Task task, engine::ImageStreamOptions options)

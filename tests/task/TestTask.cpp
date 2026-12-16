@@ -1,4 +1,5 @@
 #include "../packaging/component_consumer/RgbGraph.hpp"
+#include "priv/CloseCoordinator.hpp"
 
 #include <gtest/gtest.h>
 #include <inferrt/task/FeatureStream.hpp>
@@ -9,12 +10,17 @@
 
 #include <opencv2/core.hpp>
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <latch>
 #include <memory>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -406,7 +412,7 @@ TEST(TaskStreamTest, ConcurrentCloseFromMultipleThreadsIsSafeAndDeterministic)
     gallery->add(red, std::vector<cv::Rect>{{0, 0, 64, 64}}, std::vector<int64_t>{101});
     const auto task = irt::Task().detect(detector).crop().encode(encoder).search(gallery, 1);
 
-    for (int iter = 0; iter < 15; ++iter)
+    for (int iter = 0; iter < 30; ++iter)
     {
         irt::TaskStream stream(task, {.max_inflight = 8, .batch_size = 2});
         std::vector<irt::TaskRequest> requests;
@@ -414,10 +420,10 @@ TEST(TaskStreamTest, ConcurrentCloseFromMultipleThreadsIsSafeAndDeterministic)
         for (int i = 0; i < 6; ++i)
             requests.push_back(stream.submit(red));
 
-        std::latch               start_latch(4);
+        std::latch               start_latch(8);
         std::vector<std::thread> closers;
-        closers.reserve(4);
-        for (int t = 0; t < 4; ++t)
+        closers.reserve(8);
+        for (int t = 0; t < 8; ++t)
         {
             closers.emplace_back([&]
             {
@@ -619,3 +625,173 @@ TEST(TaskStreamTest, BackpressureRejectsWithoutHoldingOrCorruptingQueue)
     stream.close();
 }
 #endif
+
+TEST(TaskStreamCloseCoordinatorTest, UpstreamThrowStillJoinsWorkerAndUnblocksConcurrentWaiter)
+{
+    using irt::task::priv::CloseState;
+    using irt::task::priv::coordinateSingleCloser;
+
+    std::mutex              mutex;
+    std::condition_variable worker_cv;
+    std::condition_variable close_cv;
+    CloseState              close_state{CloseState::Open};
+    std::atomic<bool>       open_flag{true};
+    bool                    stop_requested{false};
+    int                     upstream_calls{0};
+    int                     signal_stop_calls{0};
+    int                     join_calls{0};
+    int                     finalize_calls{0};
+
+    std::future<void> closer_a;
+    std::future<void> closer_b;
+
+    std::thread     worker;
+    std::thread::id worker_id{};
+    {
+        std::lock_guard lock(mutex);
+        worker = std::thread([&]
+        {
+            std::unique_lock lock(mutex);
+            worker_cv.wait(lock, [&] { return stop_requested; });
+        });
+        worker_id = worker.get_id();
+    }
+
+    struct ThreadCleanup
+    {
+        std::mutex              &mutex;
+        std::condition_variable &worker_cv;
+        std::condition_variable &close_cv;
+        CloseState              &close_state;
+        bool                    &stop_requested;
+        std::thread             &worker;
+        ~ThreadCleanup()
+        {
+            {
+                std::lock_guard lock(mutex);
+                stop_requested = true;
+                close_state    = CloseState::Closed;
+            }
+            worker_cv.notify_all();
+            close_cv.notify_all();
+            if (worker.joinable())
+                worker.join();
+        }
+    } cleanup{mutex, worker_cv, close_cv, close_state, stop_requested, worker};
+
+    std::latch allow_throw(1);
+    std::latch upstream_entered(1);
+
+    auto run_closer = [&](bool should_throw)
+    {
+        coordinateSingleCloser(
+            mutex, close_cv, close_state, open_flag, worker_id,
+            [&]
+            {
+                ++upstream_calls;
+                if (should_throw)
+                {
+                    upstream_entered.count_down();
+                    allow_throw.wait();
+                    throw std::runtime_error("injected upstream close failure");
+                }
+            },
+            [&]
+            {
+                ++signal_stop_calls;
+                {
+                    std::lock_guard lock(mutex);
+                    stop_requested = true;
+                }
+                worker_cv.notify_all();
+            },
+            [&]
+            {
+                ++join_calls;
+                if (worker.joinable())
+                    worker.join();
+            },
+            [&] { ++finalize_calls; });
+    };
+
+    closer_a = std::async(std::launch::async, [&] { run_closer(true); });
+    upstream_entered.wait();
+
+    closer_b = std::async(std::launch::async, [&] { run_closer(false); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    EXPECT_EQ(closer_b.wait_for(std::chrono::milliseconds::zero()), std::future_status::timeout);
+
+    allow_throw.count_down();
+
+    try
+    {
+        closer_a.get();
+        FAIL() << "Expected first closer to rethrow upstream exception";
+    }
+    catch (const std::runtime_error &e)
+    {
+        EXPECT_NE(std::string(e.what()).find("injected upstream close failure"), std::string::npos);
+    }
+
+    ASSERT_EQ(closer_b.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    EXPECT_NO_THROW(closer_b.get());
+
+    {
+        std::lock_guard lock(mutex);
+        EXPECT_EQ(close_state, CloseState::Closed);
+    }
+    EXPECT_FALSE(open_flag.load());
+    EXPECT_EQ(upstream_calls, 1);
+    EXPECT_EQ(signal_stop_calls, 1);
+    EXPECT_EQ(join_calls, 1);
+    EXPECT_EQ(finalize_calls, 1);
+    EXPECT_FALSE(worker.joinable());
+
+    // Subsequent close calls must be idempotent no-ops.
+    EXPECT_NO_THROW(run_closer(false));
+    EXPECT_EQ(upstream_calls, 1);
+    EXPECT_EQ(signal_stop_calls, 1);
+    EXPECT_EQ(join_calls, 1);
+    EXPECT_EQ(finalize_calls, 1);
+}
+
+TEST(TaskStreamCloseCoordinatorTest, RejectsCloseFromOwnWorkerThread)
+{
+    using irt::task::priv::CloseState;
+    using irt::task::priv::coordinateSingleCloser;
+
+    std::mutex              mutex;
+    std::condition_variable close_cv;
+    CloseState              close_state{CloseState::Open};
+    std::atomic<bool>       open_flag{true};
+    bool                    caught_invalid_op{false};
+    bool                    upstream_called{false};
+
+    std::thread::id worker_id{};
+    std::latch      worker_id_ready(1);
+    std::thread     worker([&]
+    {
+        worker_id_ready.wait();
+        try
+        {
+            coordinateSingleCloser(
+                mutex, close_cv, close_state, open_flag, worker_id,
+                [&] { upstream_called = true; },
+                [] {},
+                [] {},
+                [] {});
+        }
+        catch (const irt::Exception &e)
+        {
+            caught_invalid_op = (e.code() == irt::Status::INVALID_OPERATION);
+        }
+    });
+    worker_id = worker.get_id();
+    worker_id_ready.count_down();
+    worker.join();
+
+    EXPECT_TRUE(caught_invalid_op);
+    EXPECT_FALSE(upstream_called);
+    EXPECT_EQ(close_state, CloseState::Open);
+    EXPECT_TRUE(open_flag.load());
+}

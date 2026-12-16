@@ -54,6 +54,24 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — RF1：修复 `TaskStream::close()` 并发数据竞争与异常滞留 `Closing`
+
+1. **目标**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) **RF1（P0）** 消除 `TaskStream::close()` 中并发读取 `std::thread::get_id()` 与 `join()` 的数据竞争及上游抛异常时 `close_state` 永久滞留 `Closing` 导致的并发关闭死等，并保持 [TaskStream.hpp](src/task/include/inferrt/task/TaskStream.hpp) 公共 ABI 与排空契约不变。
+2. **当前状态**
+   - **已完成**：
+     - [CloseCoordinator.hpp](src/task/priv/CloseCoordinator.hpp)（新建私有头）：封装 `CloseState`（`Open` / `Closing` / `Closed`）及 `coordinateSingleCloser(...)`，使用不可变缓存 `worker_id` 判定工作线程自关闭，并通过 RAII `FinalizeGuard` 与异常捕获确保 `close_upstream()` / `signal_stop()` / `join_worker()` 任意抛出时仍完整止停、回收线程、清理 `inflight`、置为 `Closed` 并唤醒所有并发等待方后再重抛首个异常。
+     - [TaskStream.cpp](src/task/TaskStream.cpp)：构造阶段在 `mutex` 锁内启动 `worker` 并缓存 `worker_id`；`~Impl() noexcept` 捕获 `close()` 异常防 `std::terminate`；`close()` 改由 `coordinateSingleCloser` 驱动且移除匿名重复 `CloseState`。
+     - [tests/task/CMakeLists.txt](tests/task/CMakeLists.txt) 与 [TestTask.cpp](tests/task/TestTask.cpp)：开放私有 `src/task` 包含路径，新增 `TaskStreamCloseCoordinatorTest.UpstreamThrowStillJoinsWorkerAndUnblocksConcurrentWaiter`（先复现红灯 2s 超时失败再转绿）与 `RejectsCloseFromOwnWorkerThread`，并将 `ConcurrentCloseFromMultipleThreadsIsSafeAndDeterministic` 加压至 `8×30`。
+   - **未完成**：RF2–RF6 尚未在本轮实施（本轮任务范围为 RF1）。
+3. **验证证据**（2026-12-16，Windows x64 + MSVC Release + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - TDD 红灯复现：引入异常注入单测配合 pre-RF1 基线行为运行 `inferrt_test_task.exe --gtest_filter="TaskStream*"` → `UpstreamThrowStillJoinsWorkerAndUnblocksConcurrentWaiter` 在 `TestTask.cpp(736)` 阻塞满 `2045 ms` 报 `future_status::timeout`（1 FAILED）。
+   - `cmake --build build/cpu-search --config Release --target inferrt_task inferrt_test_task inferrt_search_py --parallel` + `build/cpu-search/bin/inferrt_test_task.exe` → `9/9 Passed (758 ms)`；`ctest --test-dir build/cpu-search -C Release --output-on-failure` → `13/13 Passed (91.53s)`（含 `inferrt_package_relocation` `86.06s`）。
+   - `cmake --build build/full --config Release --target inferrt_task inferrt_test_task inferrt_search_py --parallel` + `build/full/bin/inferrt_test_task.exe` → `9/9 Passed (1638 ms)`；`ctest --test-dir build/full -C Release -R "^inferrt_test_task$"` → `1/1 Passed (1.16s)`。
+   - `pytest -p no:cacheprovider tests/python/test_detector.py -k "task_stream" --inferrt-build-dir=build/full --inferrt-strict-skips -v` → `1 passed, 6 deselected (16.82s)`（`0 failed, 0 skipped`；注：`build/cpu-search` 下该整合用例因加载 TRT `.wts` 权重不适用，已在全矩阵 `build/cpu-search` CTest 覆盖）。
+   - `tools/quality_gates.py` → `{"passed": true, "finding_count": 0}`；`tools/build_docs.py --check-sync` → 退出码 `0`。
+   - **未验证**：Linux TSan/ThreadSanitizer 与 Linux CI 未在本机运行。
+4. **下一步**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) 继续执行 **RF2**（`ImageSession` / `RoiFeatureEncoder` 摘要双检）至 **RF6**，或按用户指令提交 RF1。
+
 ### 2026-12-15 — WP6 闭环与 `1.0.0` 总检：95 项逐号核销台账、全预设复测与 `0.4.0` 保持裁决
 
 1. **目标**　完成 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) **WP6（`GAP-07`）**：在 [docs/architecture-review.md](docs/architecture-review.md#ch7) 补齐 `P0-1..P2-26` 共 95 项逐号闭环核销台账与 §7.1 `1.0.0` 放行总检清单，完成 6 预设全矩阵与 8 组洁净 `inferrt-benchmark` 实测，同步更新方案与唯一账本，并给出客观的 `1.0.0` 放行/暂缓裁决（保持 `CMakeLists.txt` 为 `0.4.0`）。

@@ -20,3 +20,4 @@ target_compile_definitions(inferrt_test_task PRIVATE
     INFERRT_BUILD_ONNX=$<BOOL:${INFERRT_BUILD_ONNX}>
     INFERRT_BUILD_SEARCH=$<BOOL:${INFERRT_BUILD_SEARCH}>
 )
+target_include_directories(inferrt_test_task PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src/task)
