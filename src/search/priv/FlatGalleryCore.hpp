@@ -274,8 +274,6 @@ struct FlatGalleryStore
         fields.emplace_back(prefix + "_rows_fnv1a64", std::to_string(digest.value()));
         util::writeJsonManifest(util::manifestPathForDataFile(file), fields);
         stage->seal();
-        if (read(file)->ids != snap->ids)
-            throw Exception(Status::INVALID_OPERATION, "Staged gallery changed");
         stage->publish();
     }
 

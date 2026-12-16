@@ -54,6 +54,22 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — C2：移除 `FlatGalleryStore::save()` 与 `DinoIndexWriter::finish()` 写后全量重读校验
+
+1. **目标**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) **Step 4（C2）** 移除 [FlatGalleryCore.hpp](src/search/priv/FlatGalleryCore.hpp) `save()` 写完 Faiss 索引与 manifest 后立即全量重读 `read(file)` 再丢弃的冗余反序列化，以及 [DinoIndexStore.cpp](src/features/priv/dino/DinoIndexStore.cpp) `DinoIndexWriter::finish()` 构造临时 `DinoIndexReader(generation_)` 全量重算 9 个 payload 校验和与解析数组的冗余 I/O，保持 `report.index_bytes` 口径与 `VERSION 0.4.0` 不变。
+2. **当前状态**
+   - **已完成**：
+     - [FlatGalleryCore.hpp](src/search/priv/FlatGalleryCore.hpp)（L275–279）：在 `stage->seal()` 后直接 `stage->publish()`，移除 `if (read(file)->ids != snap->ids) throw ...`。
+     - [DinoIndexStore.cpp](src/features/priv/dino/DinoIndexStore.cpp)（L601–620）：在计算各 payload `fileChecksum` 时同步单次累加 `dinoFileSize(path)` 并加上 `dinoFileSize(checksum_path)`，直接填入 `report.index_bytes` 并移除临时 `DinoIndexReader(generation_)` 构造。
+   - **未完成**：C3–C4 尚未在本轮实施。
+3. **验证证据**（2026-12-16，Windows x64 + RTX 4060 + MSVC Release + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - 静态清理：`FlatGalleryCore.hpp` `'Staged gallery changed'` 匹配 `0`；`DinoIndexStore.cpp` `'DinoIndexReader\(generation_\)'` 匹配 `0`。
+   - `build/full`：`cmake --build build/full --config Release --target inferrt_features inferrt_search inferrt_task inferrt_test_features inferrt_test_search inferrt_test_task inferrt_model_py inferrt_search_py --parallel` 编译通过；`inferrt_test_features.exe --gtest_filter="DinoIndex*:DinoRegionSearch*:ImageFeatureEncoderTest.*:RoiPatchLibraryTest.*"` → `68 Passed, 2 Skipped (249538 ms)`（`BatchesPreserveIdentityAndClusterIdenticalCrops` 与 `SelectsAcrossGalleryTilesAfterGrowth`，与基线一致）；`inferrt_test_search.exe` → `61/61 Passed (27668 ms)`；`inferrt_test_task.exe` → `9/9 Passed (1015 ms)`；`pytest -p no:cacheprovider tests/python/test_dino_gallery.py tests/python/test_encoder.py --inferrt-build-dir=build/full --inferrt-strict-skips -v` → `43 passed in 339.02s (0 skipped)`。
+   - `build/cpu-search`：`cmake --build build/cpu-search --config Release --target inferrt_features inferrt_search inferrt_task inferrt_test_task inferrt_image_py inferrt_search_py inferrt_test_cpu_features --parallel` 编译通过；`ctest --test-dir build/cpu-search -C Release --output-on-failure` → `13/13 Passed (101.42s)`（含 `inferrt_test_cpu_features` 与 `inferrt_package_relocation`）。
+   - 门禁与格式：`tools/quality_gates.py` → `finding_count: 0`；`tools/build_docs.py --check-sync` 与 `git diff --check` 均通过（退出码 `0`），`CMakeLists.txt` 保持 `VERSION 0.4.0`。
+   - **未验证**：Linux CI 与多卡 GPU 环境未在本机运行。
+4. **下一步**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) 继续执行 **Step 5（C3）**。
+
 ### 2026-12-16 — C1：消除 `FaissSearchCommon::loadEncoder()` 整文件临时拷贝
 
 1. **目标**　按 [docs/0.4.0-基准修复与冗余IO清理方案.md](docs/0.4.0-基准修复与冗余IO清理方案.md) **Step 3（C1）**（经用户确认按 Step 3 执行并同步清理 `cpu_search.cpp` 中建库回调瞬时替换 `transient.onnx` 测例）消除 [FaissSearchCommon.hpp](src/search/priv/FaissSearchCommon.hpp) `loadEncoder()` 每次加载把完整权重拷贝至系统临时目录再加载的冗余 I/O，保留建库零额外哈希与懒加载单次内容校验（兼容 `IdentityFollowsContentAcrossMovesAndRestoredTimestamps`），保持 `VERSION 0.4.0` 与零 C++ 公共头改动。

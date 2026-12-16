@@ -599,9 +599,16 @@ DinoBuildReport DinoIndexWriter::finish()
     json::writeJsonFile(index_root_ / kIndexFile, metadata);
     closeWritersIfOpen();
     util::ManifestEntries checksums;
+    uint64_t              index_bytes = 0;
     for (const auto *file : payloadFiles(quantize_))
-        checksums.emplace_back(file, util::fileChecksum(index_root_ / file));
-    util::writeJsonManifest(index_root_ / kChecksums, checksums);
+    {
+        const auto path = index_root_ / file;
+        checksums.emplace_back(file, util::fileChecksum(path));
+        index_bytes += dinoFileSize(path);
+    }
+    const auto checksum_path = index_root_ / kChecksums;
+    util::writeJsonManifest(checksum_path, checksums);
+    index_bytes += dinoFileSize(checksum_path);
     generation_->seal();
 
     DinoBuildReport report;
@@ -610,8 +617,7 @@ DinoBuildReport DinoIndexWriter::finish()
     report.region_descriptor_count = region_count_;
     report.local_descriptor_count  = local_count_;
     report.original_patch_count    = original_patch_count_;
-    // Validate the sealed candidate under the writer's lease, never via a second CURRENT lookup.
-    report.index_bytes = DinoIndexReader(generation_).indexBytes();
+    report.index_bytes             = index_bytes;
     generation_->publish();
     generation_.reset();
     finished_ = true;
