@@ -18,6 +18,29 @@
 | `runtime` | `tools/benchmark_suites.py` | 同一编码器在 `direct`、`batch` 与 `stream` 三条执行路径下的前向延迟及输出一致性（`max_abs_diff`） |
 | `ops` | `tools/benchmark_suites.py` | 聚类（`dbscan-*`、`hdbscan-*`）、曲线拟合（`bezier`、`bspline`、`splprep`）、`nms-cpu` / `nms-cuda` / `nms-cuda-stateful` 与 `roi-align-cpu` / `roi-align-cuda` 等价性及 `steady_allocations` |
 
+直接运行常用命令示例（源码树运行需设置 `PYTHONPATH=build/full/bin` 后调用 `tools/inferrt-benchmark`，安装包内 `bin/inferrt-benchmark` 可直接运行；未传 `--output` 时，`match` 与 `retrieval` 分别默认输出至 `benchmark_output/match` 与 `benchmark_output/retrieval`）：
+
+```powershell
+# 纯 CPU 原图定位（无需外部模型权重）
+inferrt-benchmark match `
+  --dataset "assets/数据/标注数据" `
+  --methods shape,ncc,opencv `
+  --output build/bench/match
+
+# 含深度学习区域定位与候选区域检索（需显式提供本机权重路径）
+inferrt-benchmark match `
+  --dataset "assets/数据/标注数据" `
+  --methods shape,ncc,opencv,region-matcher `
+  --weights "<path-to-dinov3_vits16.wts>" `
+  --output build/bench/match-full
+
+inferrt-benchmark retrieval `
+  --dataset "assets/数据/标注数据" `
+  --methods roi,patch-stretch,patch-letterbox,patch-crop `
+  --weights "<path-to-dinov3_vits16.wts>" `
+  --output build/bench/retrieval
+```
+
 ## C++ Google Benchmark 目标
 
 | 目标名称 | 源码位置 | 测量对象与计时边界 |

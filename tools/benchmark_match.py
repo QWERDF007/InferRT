@@ -271,7 +271,7 @@ def main():
                         help='DINO result count to retain for tail analysis (defaults to --top-k)')
     parser.add_argument('--top-k', type=int, default=20)
     parser.add_argument('--min-score', type=float, default=.5)
-    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--output', type=Path, default=Path('benchmark_output/match'))
     args = parser.parse_args()
     methods = args.methods.split(',')
     if set(methods) - {'opencv', 'shape', 'ncc', 'dino-region', 'region-matcher'} or not 0 < args.min_score <= 1 or args.top_k < 1:

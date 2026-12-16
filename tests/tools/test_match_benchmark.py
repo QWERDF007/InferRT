@@ -235,3 +235,76 @@ def test_retrieval_measure_reads_execution_summary_without_unknown(tmp_path, mon
     assert patch_record["compute_precision"] == "unverified"
     assert patch_record["workspace_bytes"] is None
     assert patch_record["compute_precision"] != "unknown"
+
+
+def test_match_cli_default_output_runs_without_output_flag(tmp_path):
+    dataset_dir = tmp_path / "dataset"
+    images = dataset_dir / "images"
+    labels = dataset_dir / "annotations"
+    images.mkdir(parents=True)
+    labels.mkdir()
+    frame = np.zeros((72, 150), np.uint8)
+    for x in (5, 85):
+        cv2.circle(frame, (x + 23, 32), 11, 222, -1)
+    for name in ("part", "duplicate"):
+        cv2.imwrite(str(images / f"{name}.png"), frame)
+        shapes = [{"label": "a", "shape_type": "rectangle", "points": [[x, 8], [x + 48, 56]]} for x in (5, 85)]
+        (labels / f"{name}.json").write_text(json.dumps({"imagePath": f"{name}.png", "shapes": shapes}), encoding="utf-8")
+
+    tool = Path(__file__).resolve().parents[2] / "tools" / "benchmark_match.py"
+    proc = subprocess.run(
+        [sys.executable, str(tool), "--dataset", str(dataset_dir), "--methods", "opencv", "--top-k", "1"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert (tmp_path / "benchmark_output/match/match.json").is_file()
+
+
+def test_retrieval_cli_default_output_runs_without_output_flag(tmp_path, monkeypatch):
+    dataset_dir = tmp_path / "dataset"
+    images = dataset_dir / "images"
+    labels = dataset_dir / "annotations"
+    images.mkdir(parents=True)
+    labels.mkdir()
+    frame = np.zeros((32, 32, 3), np.uint8)
+    cv2.imwrite(str(images / "a.png"), frame)
+    shapes = [
+        {"label": "part", "shape_type": "rectangle", "points": [[0, 0], [16, 16]]},
+        {"label": "part", "shape_type": "rectangle", "points": [[16, 0], [32, 16]]},
+    ]
+    (labels / "a.json").write_text(json.dumps({"imagePath": "a.png", "shapes": shapes}), encoding="utf-8")
+    weights = tmp_path / "dinov3.wts"
+    weights.write_bytes(b"stub")
+
+    class FakeRoiEncoder:
+        execution_summary = {
+            "device": "cuda:0",
+            "requested_precision": "FP16",
+            "verified_precision": "unverified",
+            "workspace_bytes": 1024,
+        }
+
+        @staticmethod
+        def load(*args, **kwargs):
+            return FakeRoiEncoder()
+
+        def explain(self):
+            return "dinov3_vits16 / tensorrt:0"
+
+        def __call__(self, _frame, boxes):
+            return np.repeat(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), len(boxes), axis=0)
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
+    monkeypatch.setitem(sys.modules, "inferrt", type("FakeSdk", (), {"__file__": __file__, "RoiEncoder": FakeRoiEncoder}))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["benchmark_retrieval.py", "--dataset", str(dataset_dir), "--weights", str(weights), "--methods", "roi", "--top-k", "1"],
+    )
+    import benchmark_retrieval
+
+    assert benchmark_retrieval.main() == 0
+    assert (tmp_path / "benchmark_output/retrieval/retrieval.json").is_file()

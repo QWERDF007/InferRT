@@ -54,6 +54,27 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-16 — RF5：修复 Benchmark CLI 默认输出路径、可执行示例命令及文档断链
+
+1. **目标**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) **RF5（P1）** 为 `tools/benchmark_match.py` 与 `tools/benchmark_retrieval.py` 提供默认 `--output` 目录（同时保留 `retrieval` `--weights` 必填），补齐 [docs/重构方案.md](docs/重构方案.md) 与 [docs/manual/samples/benchmarks.md](docs/manual/samples/benchmarks.md) 中可直接运行的 CPU/GPU 命令示例，并消除 [docs/neon-分析和方案.md](docs/neon-分析和方案.md) 第 3 行失效相对链接 `[6.3-分析.md](6.3-分析.md)`。
+2. **当前状态**
+   - **已完成**：
+     - [benchmark_match.py](tools/benchmark_match.py)（L274）：将 `--output` 由 `required=True` 改为 `default=Path('benchmark_output/match')`。
+     - [benchmark_retrieval.py](tools/benchmark_retrieval.py)（L120）：将 `--output` 由 `required=True` 改为 `default=Path("benchmark_output/retrieval")`，保留 `--weights` 必填。
+     - [重构方案.md](docs/重构方案.md)（§4.3）与 [benchmarks.md](docs/manual/samples/benchmarks.md)：补充可直接执行的零权重 CPU `match` 与显式 `--weights` 深度定位/`retrieval` 命令示例，并注明源码树 `PYTHONPATH` 与安装包直接运行口径（零 `U+00B7`）。
+     - [neon-分析和方案.md](docs/neon-分析和方案.md)（L3）：将 `[6.3-分析.md](6.3-分析.md)` 改为纯文本 `前期《6.3-分析》审查记录（已整合归档至本文）`。
+     - [test_match_benchmark.py](tests/tools/test_match_benchmark.py)：新增 `test_match_cli_default_output_runs_without_output_flag` 与 `test_retrieval_cli_default_output_runs_without_output_flag`，完成先红后绿验证。
+   - **未完成**：RF6（单卡横向补跑与诚实校准账本/台账口径）尚未在本轮实施。
+3. **验证证据**（2026-12-16，Windows x64 + RTX 4060 + MSVC Release + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - TDD 红灯复现：改动 `benchmark_match.py`/`benchmark_retrieval.py` 前运行 `pytest -p no:cacheprovider -v tests/tools/test_match_benchmark.py -k "default_output"` → `test_match_cli_default_output_runs_without_output_flag` 与 `test_retrieval_cli_default_output_runs_without_output_flag` 均因缺少 `--output` 报错退出码 `2`（2 failed, 9 deselected）。
+   - 转绿与全量工具/文档单测：`pytest -p no:cacheprovider tests/tools/ tests/docs/test_docs_sphinx.py -v` → `133 passed, 1 skipped, 6 subtests passed in 64.43s`（唯一 skip 为 Windows 符号链接权限受限的 `test_dependency_utils.py::test_copy_mode_replaces_existing_symlink`；`test_match_benchmark.py` 11/11 通过）。
+   - 真机 CLI 实测（`PYTHONPATH=build/full/bin`）：
+     - `inferrt-benchmark match --dataset "assets/数据/标注数据" --methods shape,ncc,opencv --output "$env:TEMP/inferrt-rf5-match"` → 退出码 `0`，生成 `shape`/`ncc`/`opencv` 结果。
+     - `inferrt-benchmark retrieval --dataset "assets/数据/标注数据" --methods roi,patch-stretch,patch-letterbox,patch-crop --weights F:/models/dinov3/dinov3_vits16.wts --output "$env:TEMP/inferrt-rf5-retrieval"` → 退出码 `0`、`failures == {}`，`roi` 与三种 `patch-*`（`stretch`/`letterbox`/`crop`）均完整产出且不含 `"unknown"`。
+   - 门禁与格式：`tools/quality_gates.py`（`finding_count: 0`）、`tools/build_docs.py --check-sync`、`docs/manual/` 零 `U+00B7` 校验与 `git diff --check` 均通过。
+   - **未验证**：`region-matcher` CLI 实跑及源码树不传 `--output` 的真机大数据集写入未在本轮单独触发（默认 `--output` 写盘路径已由 `test_match_benchmark.py` 双用例子进程与 `main()` 实跑覆盖）。
+4. **下一步**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) 继续执行 **RF6**（单卡洁净补跑 `index` IVF/PQ 与 `features` DINOv2+DINOv3 横向对照，并诚实校准 `WORKLOG.md`、`docs/architecture-review.md` §7/§7.1 与 `docs/neon-分析和方案.md`）。
+
 ### 2026-12-16 — RF4：打通 `RoiFeatureEncoder` 执行摘要、消除 `benchmark_retrieval.py` `"unknown"` 并补齐 `Task::explain()` `[encode]` `transfer=`
 
 1. **目标**　按 [docs/0.4.0-收口修复方案.md](docs/0.4.0-收口修复方案.md) **RF4（P1）** 为 `RoiFeatureEncoder` 补齐 `ExecutionSummary` 查询与 Python `RoiEncoder.execution_summary` 只读属性，让 `tools/benchmark_retrieval.py` 真实读取编码器执行摘要替代 `"unknown"` 硬编码（用 `exec_summary` 避免遮蔽局部 `def summary(rows):`），补齐 `Task::explain()` `[encode]` 段的 `transfer=` 输出，并同步 `task`、`python`、`features` 三份组件手册（严禁 `U+00B7`）。

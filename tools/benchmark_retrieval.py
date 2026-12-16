@@ -117,7 +117,7 @@ def main():
     parser.add_argument("--weights", required=True, type=Path)
     parser.add_argument("--methods", required=True)
     parser.add_argument("--top-k", type=int, default=20)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", type=Path, default=Path("benchmark_output/retrieval"))
     args = parser.parse_args()
     methods = args.methods.split(",")
     if set(methods) - {"roi", "patch-stretch", "patch-letterbox", "patch-crop"} or not 1 <= args.top_k <= 49:
