@@ -12,6 +12,8 @@ import numpy as np
 
 from benchmark_match import dataset, file_digest, read_source
 
+DEFAULT_PATCH_MODEL = "dinov3_vits16"
+
 
 def gpu_inventory():
     try:
@@ -37,12 +39,17 @@ def score(ids, labels, query, ranking, k):
                 ranking=[ids[i] for i in ranking])
 
 
-def measure(method, weights, frames, cases, k, model="dinov3_vits16"):
+def measure(method, weights, frames, cases, k, model=DEFAULT_PATCH_MODEL):
     import inferrt as sdk
+    patch = method != "roi"
+    if patch and model != DEFAULT_PATCH_MODEL:
+        raise ValueError(
+            f"Method '{method}' uses PatchGallery with fixed backbone '{DEFAULT_PATCH_MODEL}' "
+            f"and does not support --model '{model}'"
+        )
     ids = [q["request_id"] for q in cases]
     labels = [q["tags"][0] for q in cases]
     start = time.perf_counter()
-    patch = method != "roi"
     if patch:
         gallery = sdk.PatchGallery(weights, method.removeprefix("patch-"))
     else:
@@ -77,11 +84,17 @@ def measure(method, weights, frames, cases, k, model="dinov3_vits16"):
                 raise ValueError("Non-finite query features")
             ranking = np.argsort(-(bank @ query), kind="stable")[:depth].tolist()
         end = time.perf_counter()
-        results.append(dict(score(ids, labels, i, ranking, k), encode_ms=(encoded-before)*1000,
+        results.append(dict(score(ids, labels, i, ranking, k),
+                            short_edge_px=min(int(q["roi"][2]), int(q["roi"][3])),
+                            encode_ms=(encoded-before)*1000,
                             search_ms=(end-encoded)*1000, wall_ms=(end-before)*1000))
 
     def summary(rows):
         counts = {key: sum(row[key] for row in rows) for key in ("pairs", "raw_hits", "effective_hits")}
+        if not rows:
+            return dict(counts, queries=0, raw_recall=None, encode_p50_ms=None,
+                        search_p50_ms=None, effective_recall=None,
+                        wall_p50_ms=None, wall_p95_ms=None, wall_p99_ms=None)
         return dict(counts, queries=len(rows),
                     raw_recall=counts["raw_hits"]/counts["pairs"] if counts["pairs"] else None,
                     encode_p50_ms=float(np.median([r["encode_ms"] for r in rows])),
@@ -91,6 +104,12 @@ def measure(method, weights, frames, cases, k, model="dinov3_vits16"):
 
     groups = {label: summary([r for r in results if r["label"] == label]) for label in sorted(set(labels))}
     recalls = [r["effective_recall"] for r in groups.values() if r["pairs"]]
+    short_rows = [r for r in results if r["short_edge_px"] < 32]
+    short_edge_lt32 = {
+        **summary(short_rows),
+        "threshold_px": 32,
+        "note": "short_edge < 32px; below standard DINO validation range",
+    }
     if patch:
         device = "cuda:0"
         requested_precision = "FP16"
@@ -103,8 +122,10 @@ def measure(method, weights, frames, cases, k, model="dinov3_vits16"):
         compute_precision = str(exec_summary.get("verified_precision") or "unverified")
         ws = exec_summary.get("workspace_bytes")
         workspace_bytes = int(ws) if isinstance(ws, (int, np.integer)) and not isinstance(ws, bool) else None
-    return dict(load_ms=(loaded-start)*1000, build_ms=(built-loaded)*1000, overall=summary(results),
-                macro_recall=sum(recalls)/len(recalls) if recalls else None, by_label=groups, results=results,
+    return dict(model=DEFAULT_PATCH_MODEL if patch else model,
+                load_ms=(loaded-start)*1000, build_ms=(built-loaded)*1000, overall=summary(results),
+                macro_recall=sum(recalls)/len(recalls) if recalls else None, by_label=groups,
+                short_edge_lt32=short_edge_lt32, results=results,
                 plan=method if patch else encoder.explain(),
                 search="native patch" if patch else "exact NumPy inner product",
                 device=device, requested_precision=requested_precision,
@@ -115,7 +136,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", required=True, type=Path)
     parser.add_argument("--weights", required=True, type=Path)
-    parser.add_argument("--model", default="dinov3_vits16")
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_PATCH_MODEL,
+        help=f"Registered ROI encoder model name (roi method only; patch-* requires {DEFAULT_PATCH_MODEL})",
+    )
     parser.add_argument("--methods", required=True)
     parser.add_argument("--top-k", type=int, default=20)
     parser.add_argument("--output", type=Path, default=Path("benchmark_output/retrieval"))
@@ -131,7 +156,8 @@ def main():
         if q["source_path"] not in frames:
             data = read_source(args.dataset, q)
             frames[q["source_path"]] = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
-    report = dict(platform=platform.platform(), cpu=platform.processor(), model=args.model,
+    report = dict(platform=platform.platform(), cpu=platform.processor(),
+                  requested_model=args.model, model=args.model,
                   gpu_inventory=gpu_inventory(), numpy=np.__version__, opencv=cv2.__version__,
                   inputs=[{key: q[key] for key in ("request_id", "source_path", "roi", "tags")} for q in cases],
                   weights_sha256=file_digest(args.weights), k=args.top_k, methods={}, failures={})

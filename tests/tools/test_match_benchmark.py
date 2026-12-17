@@ -314,3 +314,112 @@ def test_retrieval_cli_default_output_runs_without_output_flag(tmp_path, monkeyp
 
     assert benchmark_retrieval.main() == 0
     assert (tmp_path / "benchmark_output/retrieval/retrieval.json").is_file()
+
+
+def test_retrieval_rejects_non_default_model_for_patch_methods_and_reports_short_edge_subset(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
+    import benchmark_retrieval
+
+    class FakeRoiEncoder:
+        execution_summary = {
+            "device": "cuda:0",
+            "requested_precision": "FP32",
+            "verified_precision": "FP32",
+            "workspace_bytes": 4096,
+        }
+
+        @staticmethod
+        def load(*args, **kwargs):
+            return FakeRoiEncoder()
+
+        def explain(self):
+            return "dinov2_vits14 / tensorrt:0"
+
+        def __call__(self, _frame, boxes):
+            return np.repeat(np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32), len(boxes), axis=0)
+
+    class FakeHit:
+        def __init__(self, roi_id: int) -> None:
+            self.roi_id = roi_id
+
+    class FakePatchGallery:
+        def __init__(self, _weights, _mode) -> None:
+            self.ids: list[int] = []
+
+        def add(self, _frame, _boxes, ids) -> None:
+            self.ids.extend(ids)
+
+        def encode(self, _frame, boxes):
+            return np.ones((len(boxes), 4), dtype=np.float32)
+
+        def search(self, _query, top_k: int):
+            return [[FakeHit(idx) for idx in self.ids[:top_k]]]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "inferrt",
+        type("FakeSdk", (), {"__file__": __file__, "RoiEncoder": FakeRoiEncoder, "PatchGallery": FakePatchGallery}),
+    )
+
+    dataset_dir = tmp_path / "dataset"
+    images = dataset_dir / "images"
+    labels = dataset_dir / "annotations"
+    images.mkdir(parents=True)
+    labels.mkdir()
+    frame = np.zeros((32, 32, 3), dtype=np.uint8)
+    cv2.imwrite(str(images / "a.png"), frame)
+    shapes = [
+        {"label": "part", "shape_type": "rectangle", "points": [[0, 0], [16, 16]]},
+        {"label": "part", "shape_type": "rectangle", "points": [[16, 0], [32, 16]]},
+    ]
+    (labels / "a.json").write_text(json.dumps({"imagePath": "a.png", "shapes": shapes}), encoding="utf-8")
+    weights = tmp_path / "dinov3.wts"
+    weights.write_bytes(b"stub")
+
+    frames = {"a.png": frame}
+    cases = [
+        {"request_id": "q0", "source_path": "a.png", "roi": (0, 0, 16, 16), "tags": ["part"]},
+        {"request_id": "q1", "source_path": "a.png", "roi": (16, 0, 16, 16), "tags": ["part"]},
+    ]
+
+    with pytest.raises(ValueError, match="PatchGallery with fixed backbone"):
+        benchmark_retrieval.measure("patch-stretch", weights, frames, cases, 1, model="dinov2_vits14")
+
+    roi_rec = benchmark_retrieval.measure("roi", weights, frames, cases, 1, model="dinov2_vits14")
+    assert roi_rec["model"] == "dinov2_vits14"
+    assert roi_rec["results"][0]["short_edge_px"] == 16
+    assert roi_rec["short_edge_lt32"]["threshold_px"] == 32
+    assert roi_rec["short_edge_lt32"]["queries"] == 2
+    assert roi_rec["short_edge_lt32"]["effective_recall"] == pytest.approx(1.0)
+    assert "below standard DINO validation range" in roi_rec["short_edge_lt32"]["note"]
+
+    patch_rec = benchmark_retrieval.measure("patch-stretch", weights, frames, cases, 1, model="dinov3_vits16")
+    assert patch_rec["model"] == "dinov3_vits16"
+    assert patch_rec["short_edge_lt32"]["queries"] == 2
+
+    out_dir = tmp_path / "cli_out"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark_retrieval.py",
+            "--dataset",
+            str(dataset_dir),
+            "--weights",
+            str(weights),
+            "--model",
+            "dinov2_vits14",
+            "--methods",
+            "roi,patch-stretch",
+            "--top-k",
+            "1",
+            "--output",
+            str(out_dir),
+        ],
+    )
+    assert benchmark_retrieval.main() == 1
+    report = json.loads((out_dir / "retrieval.json").read_text(encoding="utf-8"))
+    assert report["requested_model"] == "dinov2_vits14"
+    assert report["methods"]["roi"]["model"] == "dinov2_vits14"
+    assert "patch-stretch" in report["failures"]
+    assert "PatchGallery with fixed backbone" in report["failures"]["patch-stretch"]

@@ -54,6 +54,24 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-17 — E3：修正 `benchmark_retrieval.py` Patch 路径 `--model` 语义并补齐 `<32 px` 子集
+
+1. **目标**　按 [docs/0.4.0-M4基准报告完整收口方案.md](docs/0.4.0-M4基准报告完整收口方案.md) **Step 3（E3）** 在 [benchmark_retrieval.py](tools/benchmark_retrieval.py) 中拒绝 `patch-*` 与非 `dinov3_vits16` 的 `--model` 组合（记入 `report["failures"]` 并非零退出），为各方法条目补充实际生效 `"model"` 字段（`report` 保留 `"requested_model"` 与 `"model"`），并补充每样本 `"short_edge_px"` 与 `"short_edge_lt32"`（`threshold_px=32`）子集汇总。
+2. **当前状态**
+   - **已完成**：
+     - [test_match_benchmark.py](tests/tools/test_match_benchmark.py)：新增 `test_retrieval_rejects_non_default_model_for_patch_methods_and_reports_short_edge_subset`（先红后绿），验证 `patch-stretch` 遇到 `dinov2_vits14` 抛出 `ValueError` 且在 CLI 中记入 `failures` 令返回码为 `1`，`roi` 仍正常产出 `"model": "dinov2_vits14"` 与 `short_edge_lt32` 子集。
+     - [benchmark_retrieval.py](tools/benchmark_retrieval.py)：定义 `DEFAULT_PATCH_MODEL = "dinov3_vits16"`；`measure()` 在 `patch` 路径校验 `model == DEFAULT_PATCH_MODEL`，记录 `short_edge_px`、`short_edge_lt32` 与实际 `"model"`，并为 `summary(rows)` 补充空样本安全分支防零长统计异常；`main()` 同步 `--model` 说明与 `requested_model` 字段。
+     - [architecture-review.md](docs/architecture-review.md)：同步更新 §7 `P2-14` 与 §7.1 `门禁 4` 为 E3 后口径。
+   - **未完成**：`docs/0.4.0-M4基准报告完整收口方案.md` 后续 **E4** 尚未执行；本轮 E3 改动尚未提交。
+3. **验证证据**（2026-12-17，Windows x64 + RTX 4060 + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - TDD 红灯：新增 `test_retrieval_rejects_non_default_model_for_patch_methods_and_reports_short_edge_subset` 首次运行失败（`Failed: DID NOT RAISE <class 'ValueError'>`）。
+   - 工具与文档全套测试：`pytest tests/tools/test_benchmark_suites.py tests/tools/test_match_benchmark.py tests/tools/test_docs_build.py tests/tools/test_quality_gates.py tests/docs/test_docs_sphinx.py -v`（`INFERRT_BUILD_DIR=build/full`）→ **`56 passed, 6 subtests passed in 25.65s`**。
+   - 真机 GPU 正/反实测（`PYTHONPATH=build/full/bin`，`assets/数据/标注数据`，`--top-k 20`）：
+     - `--model dinov3_vits16 --methods roi,patch-stretch`：`rc=0`、`failures={}`、`roi`（`model="dinov3_vits16"`, `overall.effective_recall=1.0`, `wall_p50_ms=6.862 ms`, `short_edge_lt32.queries=19`、`effective_recall=1.0`）、`patch-stretch`（`model="dinov3_vits16"`, `overall.effective_recall=1.0`, `wall_p50_ms=0.844 ms`, `short_edge_lt32.queries=19`、`effective_recall=1.0`）。
+     - `--model dinov2_vits14 --methods roi,patch-stretch`：`rc=1`、`failures["patch-stretch"]` 明确拒绝并保留 `roi`（`model="dinov2_vits14"`, `overall.effective_recall=1.0`, `wall_p50_ms=10.490 ms`）。
+   - 门禁与格式：`tools/quality_gates.py --root .`、`tools/build_docs.py --check-sync`、`git diff --check` 均退出码 `0`；`CMakeLists.txt` 保持 `VERSION 0.4.0`，公共头零改动。
+4. **下一步**　按用户指令提交 E3 或继续执行 [docs/0.4.0-M4基准报告完整收口方案.md](docs/0.4.0-M4基准报告完整收口方案.md) 的 **Step 4（E4）**。
+
 ### 2026-12-17 — E2：补齐 `features --labeled-dataset` 逐样本结果、按类汇总与 `<32 px` 子集
 
 1. **目标**　按 [docs/0.4.0-M4基准报告完整收口方案.md](docs/0.4.0-M4基准报告完整收口方案.md) **Step 2（E2）** 为 [benchmark_suites.py](tools/benchmark_suites.py) `features --labeled-dataset` 在 `features.json` 中补充 `labeled_by_label`、`labeled_short_edge_lt32`（`threshold_px=32`，附 `"short_edge < 32px; below standard DINO validation range"` 说明）与 `labeled_results`（含 `short_edge_px` 的逐样本评分列表），同时保持 `features.csv`/`features.md` 仅输出标量列。
