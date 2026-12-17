@@ -54,6 +54,25 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-17 — E1：补齐 Faiss 原生基准内存 / 序列化体积指标与 nlist 比例
+
+1. **目标**　按 [docs/0.4.0-M4基准报告完整收口方案.md](docs/0.4.0-M4基准报告完整收口方案.md) **Step 1（E1）** 为原生 C++ [BenchmarkFaissIndex.cpp](benchmark/index/BenchmarkFaissIndex.cpp) 与 [benchmark_suites.py](tools/benchmark_suites.py) 补齐 `index_bytes`、`peak_rss_mb` 与 GPU `peak_vram_mb`（`vram_scope="cpp_subprocess_cuda_meminfo"`），将 `index_bytes` 纳入 `index.csv`/Markdown 输出与全方法条目，并将 IVF/IVFPQ `nlist` 从 `N/16` 改为 `N/40` 以消除 `N=2000` 时 Faiss `to 64 centroids` 聚类告警。
+2. **当前状态**
+   - **已完成**：
+     - [test_benchmark_suites.py](tests/tools/test_benchmark_suites.py)：新增 `test_index_cpp_faiss_propagates_memory_and_index_bytes`（先红后绿），同时保留 `test_index_faiss_falls_back_to_cpp_benchmark_binary` 兼容（无内存字段时仍保持 `unavailable_subprocess`）。
+     - [BenchmarkFaissIndex.cpp](benchmark/index/BenchmarkFaissIndex.cpp)：新增 `currentPeakRssMb()`（Windows `GetProcessMemoryInfo` / POSIX `getrusage`）、`cudaMemGetInfo` 前后差值 `vram_delta_mb`、`measureIndexBytes()`（在计时循环及采样 `peak_rss_mb` 之后借 `faiss::write_index` 写入父目录临时 `.faiss` 文件并 RAII 清理，GPU 索引先 `index_gpu_to_cpu`）、输出 `index_bytes`/`peak_rss_mb`/`peak_vram_mb` 字段，并将 `ivf-cpu` 与 `ivf-pq-cpu` 的 `nlist` 改为 `max(1, min(64, num_vectors / 40))`；已在 `build/full` 与 `build/cpu-search` 双隔离预设重新编译 `inferrt_benchmark_index.exe`。
+     - [benchmark_suites.py](tools/benchmark_suites.py)：`_run_cpp_faiss_index()` 条件透传 `peak_rss_mb`/`peak_vram_mb`/`index_bytes` 及 `vram_scope`（CPU 有 RSS 时 `not_applicable_cpu`，GPU 有 `peak_vram_mb` 时 `cpp_subprocess_cuda_meminfo`）；`run_index()` `cols` 表在 `peak_rss_mb` 前加入 `"index_bytes"`，为 `exact-numpy`/`gallery-cpu`/`gallery-gpu` 写入 `int(db.nbytes)`，并为 Python `faiss` 分支同步 `nlist = max(1, min(64, gallery_size // 40))` 与 `_python_faiss_index_bytes()`。
+     - [architecture-review.md](docs/architecture-review.md)：同步更新 §7 `P2-14` 与 §7.1 `门禁 4` 为 E1 后口径。
+   - **未完成**：`docs/0.4.0-M4基准报告完整收口方案.md` 后续 E2–E4 尚未执行；本轮 E1 改动尚未提交。
+3. **验证证据**（2026-12-17，Windows x64 + RTX 4060 + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - TDD 红灯：新增 `test_index_cpp_faiss_propagates_memory_and_index_bytes` 首次运行失败（`AssertionError: assert 'index_bytes' in csv_header`）。
+   - 双预设编译：`cmake --build build/full --config Release --target inferrt_benchmark_index --parallel` 与 `cmake --build build/cpu-search --config Release --target inferrt_benchmark_index --parallel` 均退出码 `0`。
+   - 工具与文档全套测试：`pytest tests/tools/test_benchmark_suites.py tests/tools/test_match_benchmark.py tests/tools/test_docs_build.py tests/tools/test_quality_gates.py tests/docs/test_docs_sphinx.py -v`（`INFERRT_BUILD_DIR=build/full`）→ **`55 passed, 6 subtests passed in 30.65s`**。
+   - 真机 GPU `build/full` `N=10000, dim=128` 5 法全量（`failures={}`）：`exact-numpy`（`index_bytes=5120000`, `peak_rss_mb=68.555`）、`flat-cpu`（`index_bytes=5120045`, `peak_rss_mb=162.043`, `vram_scope=not_applicable_cpu`）、`flat-gpu`（`index_bytes=5120045`, `peak_rss_mb=594.203`, `peak_vram_mb=1042.0`, `vram_scope=cpp_subprocess_cuda_meminfo`）、`ivf-cpu`（`index_bytes=5233419`, `peak_rss_mb=167.258`）、`ivf-pq-cpu`（`index_bytes=324532 < 5120045`, `peak_rss_mb=242.449`, `PQ8`）。
+   - 真机 `build/full` `N=2000, dim=128` 4 法验证（`failures={}`）：`WARNING clustering 2000 points to 64 centroids` 已消除为 **0 条**（仅 `PQ8` 子量化器按 `256` 码字规则仍提示 `to 256 centroids`）。
+   - 门禁与格式：`tools/quality_gates.py`、`tools/build_docs.py --check-sync`、`git diff --check` 均退出码 `0`；`CMakeLists.txt` 保持 `VERSION 0.4.0`，公共头零改动。
+4. **下一步**　按用户指令提交 E1 或继续执行 [docs/0.4.0-M4基准报告完整收口方案.md](docs/0.4.0-M4基准报告完整收口方案.md) 的 **Step 2（E2）**。
+
 ### 2026-12-16 — D4：补齐 3 项历史优化同条件前后实测对照并归档 §7.1
 
 1. **目标**　按 [docs/0.4.0-M4验收收口与基准补齐方案.md](docs/0.4.0-M4验收收口与基准补齐方案.md) **Step 4（D4）** 在不修改主工作树生产代码的前提下，基于隔离克隆回溯 `PoseSearch` 粗层掩膜缩窗（`6797ea9` vs `6af798a`）、`ClusteringDistanceAvx2` 四路 AVX2 核（`HEAD` 纯标量 vs `HEAD` AVX2）与 `BezierFit`/`BSplineInterp` 分块 Householder QR（`9e3ab4c` vs `7d013d4`）的同硬件、同输入、同精度前后实测对照，并同步归档至 [architecture-review.md](docs/architecture-review.md) §7.1；至此 [docs/0.4.0-M4验收收口与基准补齐方案.md](docs/0.4.0-M4验收收口与基准补齐方案.md) **D1–D4** 在 Windows 单卡全部闭环。

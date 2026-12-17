@@ -1350,3 +1350,94 @@ def test_features_labeled_dataset_rejects_constant_encoder(tmp_path: Path, monke
     assert entry["retrieval_quality_verified"] is False
     assert entry["retrieval_quality_reason"] == "degenerate_constant_embeddings"
     assert entry["embedding_sim_std"] == pytest.approx(0.0)
+
+
+def test_index_cpp_faiss_propagates_memory_and_index_bytes(tmp_path: Path, monkeypatch) -> None:
+    import numpy as np
+
+    suites = _import_benchmark_suites()
+    monkeypatch.setitem(sys.modules, "faiss", None)
+
+    build_dir = tmp_path / "build"
+    exe_name = "inferrt_benchmark_index.exe" if sys.platform == "win32" else "inferrt_benchmark_index"
+    exe_path = build_dir / "bin" / exe_name
+    exe_path.parent.mkdir(parents=True, exist_ok=True)
+    exe_path.write_bytes(b"stub")
+
+    real_check_output = suites.subprocess.check_output
+
+    def _opt(cmd: list[str], flag: str) -> str:
+        return str(cmd[cmd.index(flag) + 1])
+
+    def fake_check_output(cmd, **kwargs):
+        if Path(cmd[0]) != exe_path:
+            return real_check_output(cmd, **kwargs)
+        method = _opt(cmd, "--method")
+        n = int(_opt(cmd, "--num-vectors"))
+        d = int(_opt(cmd, "--dim"))
+        nq = int(_opt(cmd, "--num-queries"))
+        k = int(_opt(cmd, "--top-k"))
+        db = np.fromfile(_opt(cmd, "--db"), dtype=np.float32).reshape(n, d)
+        queries = np.fromfile(_opt(cmd, "--queries"), dtype=np.float32).reshape(nq, d)
+        ranked = np.argsort(-(queries @ db.T), axis=1, kind="stable")[:, :k].tolist()
+        meta = {
+            "flat-cpu": ("cpu", "FP32", 16384, 32.5, None),
+            "flat-gpu": ("cuda:0", "FP32", 16384, 48.0, 6.25),
+            "ivf-pq-cpu": ("cpu", "PQ4", 4096, 31.0, None),
+        }[method]
+        return json.dumps(
+            {
+                "method": method,
+                "device": meta[0],
+                "precision": meta[1],
+                "build_ms": 1.25,
+                "index_bytes": meta[2],
+                "peak_rss_mb": meta[3],
+                "peak_vram_mb": meta[4],
+                "times_ms": [0.5, 0.45],
+                "ranked_ids": ranked,
+            }
+        )
+
+    monkeypatch.setattr(suites.subprocess, "check_output", fake_check_output)
+
+    out_dir = tmp_path / "index_e1"
+    rc = suites.run_group(
+        "index",
+        [
+            "--inferrt-build-dir",
+            str(build_dir),
+            "--methods",
+            "exact-numpy,flat-cpu,flat-gpu,ivf-pq-cpu",
+            "--num-vectors",
+            "32",
+            "--dim",
+            "16",
+            "--num-queries",
+            "4",
+            "--top-k",
+            "3",
+            "--warmup",
+            "1",
+            "--repeats",
+            "2",
+            "--output",
+            str(out_dir),
+        ],
+    )
+    assert rc == 0
+    payload = json.loads((out_dir / "index.json").read_text(encoding="utf-8"))
+    assert payload["failures"] == {}
+    csv_header = (out_dir / "index.csv").read_text(encoding="utf-8").splitlines()[0].split(",")
+    assert "index_bytes" in csv_header
+
+    methods = payload["methods"]
+    assert methods["exact-numpy"]["index_bytes"] == 32 * 16 * 4
+    assert methods["flat-cpu"]["index_bytes"] == 16384
+    assert methods["flat-cpu"]["peak_rss_mb"] == pytest.approx(32.5)
+    assert methods["flat-cpu"]["vram_scope"] == "not_applicable_cpu"
+    assert methods["flat-gpu"]["peak_rss_mb"] == pytest.approx(48.0)
+    assert methods["flat-gpu"]["peak_vram_mb"] == pytest.approx(6.25)
+    assert methods["flat-gpu"]["vram_scope"] == "cpp_subprocess_cuda_meminfo"
+    assert methods["ivf-pq-cpu"]["index_bytes"] == 4096
+    assert methods["ivf-pq-cpu"]["index_bytes"] < methods["flat-cpu"]["index_bytes"]

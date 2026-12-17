@@ -450,19 +450,42 @@ def _run_cpp_faiss_index(
     stats.update(_index_quality_metrics(exact_scores, cpp_res["ranked_ids"], top_k))
     dev = str(cpp_res["device"])
     prec = str(cpp_res["precision"])
+    res = _resource_fields(
+        dev,
+        prec,
+        prec,
+        f"cpp_faiss_{query_mode}",
+        vram_device_id=0 if dev.startswith("cuda") else None,
+        subprocess_scope=True,
+    )
+    rss_raw = cpp_res.get("peak_rss_mb")
+    vram_raw = cpp_res.get("peak_vram_mb")
+    if rss_raw is not None:
+        res["peak_rss_mb"] = round(float(rss_raw), 3)
+    if dev.startswith("cuda"):
+        if vram_raw is not None:
+            res["peak_vram_mb"] = round(float(vram_raw), 3)
+            res["vram_scope"] = "cpp_subprocess_cuda_meminfo"
+    elif rss_raw is not None:
+        res["vram_scope"] = "not_applicable_cpu"
+    index_bytes_raw = cpp_res.get("index_bytes")
     return {
         **stats,
         **common_contract,
         "build_ms": float(cpp_res["build_ms"]),
-        **_resource_fields(
-            dev,
-            prec,
-            prec,
-            f"cpp_faiss_{query_mode}",
-            vram_device_id=0 if dev.startswith("cuda") else None,
-            subprocess_scope=True,
-        ),
+        "index_bytes": int(index_bytes_raw) if index_bytes_raw is not None else None,
+        **res,
     }
+
+
+def _python_faiss_index_bytes(faiss_mod: Any, index_obj: Any, is_gpu: bool) -> int | None:
+    if not hasattr(faiss_mod, "write_index"):
+        return None
+    cpu_obj = faiss_mod.index_gpu_to_cpu(index_obj) if is_gpu and hasattr(faiss_mod, "index_gpu_to_cpu") else index_obj
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        idx_path = Path(tmp_dir) / "measured_index.faiss"
+        faiss_mod.write_index(cpu_obj, str(idx_path))
+        return int(idx_path.stat().st_size)
 
 
 def run_index(argv: list[str]) -> int:
@@ -504,6 +527,7 @@ def run_index(argv: list[str]) -> int:
         "timing_boundary",
         "requested_precision",
         "compute_precision",
+        "index_bytes",
         "peak_rss_mb",
         "peak_vram_mb",
     ]
@@ -652,6 +676,7 @@ def run_index(argv: list[str]) -> int:
                     **stats,
                     **common_contract,
                     "build_ms": build_ms,
+                    "index_bytes": int(db.nbytes),
                     **_resource_fields("cpu", "FP32", "FP32", timing_boundary),
                 }
             elif method in ("flat-cpu", "flat-gpu", "ivf-cpu", "ivf-pq-cpu"):
@@ -684,7 +709,7 @@ def run_index(argv: list[str]) -> int:
                     index.add(db)
                     precision = "FP32"
                 elif method == "ivf-cpu":
-                    nlist = max(1, min(64, gallery_size // 16))
+                    nlist = max(1, min(64, gallery_size // 40))
                     quantizer = faiss.IndexFlatIP(vector_dim)
                     index = faiss.IndexIVFFlat(quantizer, vector_dim, nlist, faiss.METRIC_INNER_PRODUCT)
                     index.train(db)
@@ -692,7 +717,7 @@ def run_index(argv: list[str]) -> int:
                     index.nprobe = max(1, nlist // 4)
                     precision = "FP32"
                 else:
-                    nlist = max(1, min(64, gallery_size // 16))
+                    nlist = max(1, min(64, gallery_size // 40))
                     m = next((d for d in (8, 4, 2, 1) if vector_dim % d == 0), 1)
                     nbits = 8 if gallery_size >= 256 else 4
                     if gallery_size < (1 << nbits):
@@ -719,6 +744,7 @@ def run_index(argv: list[str]) -> int:
                     **stats,
                     **common_contract,
                     "build_ms": build_ms,
+                    "index_bytes": _python_faiss_index_bytes(faiss, index, is_gpu),
                     **_resource_fields(
                         "cuda:0" if is_gpu else "cpu",
                         precision,
@@ -757,6 +783,7 @@ def run_index(argv: list[str]) -> int:
                     **stats,
                     **common_contract,
                     "build_ms": build_ms,
+                    "index_bytes": int(db.nbytes),
                     **_resource_fields(
                         device,
                         "FP32",

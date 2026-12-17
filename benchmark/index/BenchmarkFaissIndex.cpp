@@ -8,6 +8,7 @@
 #include <faiss/IndexFlat.h>
 #include <faiss/IndexIVFFlat.h>
 #include <faiss/IndexIVFPQ.h>
+#include <faiss/index_io.h>
 #if INFERRT_BUILD_TENSORRT
 #    include <cuda_runtime_api.h>
 #    include <faiss/gpu/GpuCloner.h>
@@ -20,28 +21,93 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#    ifndef NOMINMAX
+#        define NOMINMAX
+#    endif
+#    include <windows.h>
+#    include <psapi.h>
+#    pragma comment(lib, "psapi.lib")
+#else
+#    include <sys/resource.h>
+#endif
 
 namespace {
 
 struct BuiltIndex
 {
-    std::string                        device    = "cpu";
-    std::string                        precision = "FP32";
-    bool                               is_gpu    = false;
+    std::string                         device    = "cpu";
+    std::string                         precision = "FP32";
+    bool                                is_gpu    = false;
     std::unique_ptr<faiss::IndexFlatIP> quantizer;
 #if INFERRT_BUILD_TENSORRT
     std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res;
 #endif
     std::unique_ptr<faiss::Index> index;
-    double                        build_ms = 0.0;
+    double                        build_ms      = 0.0;
+    double                        vram_delta_mb = -1.0;
 };
+
+double currentPeakRssMb()
+{
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+    {
+        return static_cast<double>(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0);
+    }
+    return -1.0;
+#else
+    struct rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) == 0)
+    {
+#    ifdef __APPLE__
+        return static_cast<double>(ru.ru_maxrss) / (1024.0 * 1024.0);
+#    else
+        return static_cast<double>(ru.ru_maxrss) / 1024.0;
+#    endif
+    }
+    return -1.0;
+#endif
+}
+
+std::uint64_t measureIndexBytes(const BuiltIndex &built, const std::filesystem::path &temp_dir)
+{
+    const std::filesystem::path base_dir = temp_dir.empty() ? std::filesystem::current_path() : temp_dir;
+    const std::filesystem::path tmp_path = base_dir / "measured_index.faiss";
+    struct Guard
+    {
+        std::filesystem::path path;
+        ~Guard()
+        {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } cleanup{tmp_path};
+
+    const faiss::Index *cpu_index = built.index.get();
+#if INFERRT_BUILD_TENSORRT
+    std::unique_ptr<faiss::Index> cloned_cpu;
+    if (built.is_gpu)
+    {
+        cloned_cpu.reset(faiss::gpu::index_gpu_to_cpu(built.index.get()));
+        cpu_index = cloned_cpu.get();
+    }
+#endif
+    const std::string path_str = tmp_path.string();
+    faiss::write_index(cpu_index, path_str.c_str());
+    return static_cast<std::uint64_t>(std::filesystem::file_size(tmp_path));
+}
 
 std::vector<float> readFloatMatrix(const std::string &path, size_t rows, size_t cols)
 {
@@ -91,6 +157,11 @@ BuiltIndex buildFaissIndex(const std::string &method, const std::vector<float> &
     else if (method == "flat-gpu")
     {
 #if INFERRT_BUILD_TENSORRT
+        cudaFree(nullptr);
+        size_t free_before = 0;
+        size_t total_mem   = 0;
+        const bool got_before = (cudaMemGetInfo(&free_before, &total_mem) == cudaSuccess);
+
         out.is_gpu  = true;
         out.device  = "cuda:0";
         out.gpu_res = std::make_unique<faiss::gpu::StandardGpuResources>();
@@ -98,13 +169,20 @@ BuiltIndex buildFaissIndex(const std::string &method, const std::vector<float> &
         out.index.reset(faiss::gpu::index_cpu_to_gpu(out.gpu_res.get(), 0, &cpu_flat));
         out.index->add(num_vectors, db.data());
         syncDevice(true);
+
+        size_t free_after = 0;
+        if (got_before && cudaMemGetInfo(&free_after, &total_mem) == cudaSuccess)
+        {
+            const double delta_bytes = free_before > free_after ? static_cast<double>(free_before - free_after) : 0.0;
+            out.vram_delta_mb        = delta_bytes / (1024.0 * 1024.0);
+        }
 #else
         throw std::runtime_error("flat-gpu requires INFERRT_BUILD_TENSORRT=ON with GPU Faiss");
 #endif
     }
     else if (method == "ivf-cpu")
     {
-        const int nlist = std::max(1, std::min(64, num_vectors / 16));
+        const int nlist = std::max(1, std::min(64, num_vectors / 40));
         out.quantizer   = std::make_unique<faiss::IndexFlatIP>(dim);
         auto ivf = std::make_unique<faiss::IndexIVFFlat>(out.quantizer.get(), dim, nlist, faiss::METRIC_INNER_PRODUCT);
         ivf->train(num_vectors, db.data());
@@ -114,7 +192,7 @@ BuiltIndex buildFaissIndex(const std::string &method, const std::vector<float> &
     }
     else if (method == "ivf-pq-cpu")
     {
-        const int nlist = std::max(1, std::min(64, num_vectors / 16));
+        const int nlist = std::max(1, std::min(64, num_vectors / 40));
         int       m     = 1;
         for (int cand : {8, 4, 2, 1})
         {
@@ -146,13 +224,34 @@ BuiltIndex buildFaissIndex(const std::string &method, const std::vector<float> &
 }
 
 void printJsonReport(const std::string &method, const BuiltIndex &built, const std::vector<double> &times_ms,
-                     const std::vector<faiss::idx_t> &ids, int num_queries, int top_k)
+                     const std::vector<faiss::idx_t> &ids, int num_queries, int top_k, std::uint64_t index_bytes,
+                     double peak_rss_mb)
 {
     std::cout << std::fixed << std::setprecision(6);
     std::cout << "{\"method\":\"" << method << "\","
               << "\"device\":\"" << built.device << "\","
               << "\"precision\":\"" << built.precision << "\","
               << "\"build_ms\":" << built.build_ms << ","
+              << "\"index_bytes\":" << index_bytes << ","
+              << "\"peak_rss_mb\":";
+    if (peak_rss_mb >= 0.0)
+    {
+        std::cout << peak_rss_mb;
+    }
+    else
+    {
+        std::cout << "null";
+    }
+    std::cout << ",\"peak_vram_mb\":";
+    if (built.is_gpu && built.vram_delta_mb >= 0.0)
+    {
+        std::cout << built.vram_delta_mb;
+    }
+    else
+    {
+        std::cout << "null";
+    }
+    std::cout << ","
               << "\"times_ms\":[";
     for (size_t i = 0; i < times_ms.size(); ++i)
     {
@@ -259,7 +358,10 @@ try
         }
     }
 
-    printJsonReport(method, built, times_ms, ids, num_queries, top_k);
+    const double        peak_rss_mb = currentPeakRssMb();
+    const std::uint64_t index_bytes = measureIndexBytes(built, std::filesystem::path(db_path).parent_path());
+
+    printJsonReport(method, built, times_ms, ids, num_queries, top_k, index_bytes, peak_rss_mb);
     return 0;
 }
 catch (const std::exception &ex)
