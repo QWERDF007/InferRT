@@ -801,7 +801,7 @@ def run_index(argv: list[str]) -> int:
 # ---------------------------------------------------------------------------
 # 2. features: DINOv2 / DINOv3 / LingBot-Vision encoders
 # ---------------------------------------------------------------------------
-def _load_labeled_roi_crops(dataset_dir: Path) -> tuple[list[np.ndarray], list[str], list[str]]:
+def _load_labeled_roi_crops(dataset_dir: Path) -> tuple[list[np.ndarray], list[str], list[str], list[int]]:
     """Load and decode labeled LabelMe ROI crops using benchmark_match helpers."""
     tools_dir = str(Path(__file__).resolve().parent)
     if tools_dir not in sys.path:
@@ -815,6 +815,7 @@ def _load_labeled_roi_crops(dataset_dir: Path) -> tuple[list[np.ndarray], list[s
     crops: list[np.ndarray] = []
     ids: list[str] = []
     labels: list[str] = []
+    short_edges: list[int] = []
     for q in cases:
         src = q["source_path"]
         if src not in frames:
@@ -831,7 +832,30 @@ def _load_labeled_roi_crops(dataset_dir: Path) -> tuple[list[np.ndarray], list[s
         crops.append(crop)
         ids.append(str(q["request_id"]))
         labels.append(str(q["tags"][0]))
-    return crops, ids, labels
+        short_edges.append(min(w, h))
+    return crops, ids, labels, short_edges
+
+
+def _summarize_labeled_rows(subset: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize labeled retrieval metrics over a subset of query rows."""
+    pairs = sum(int(r["pairs"]) for r in subset)
+    raw_hits = sum(int(r["raw_hits"]) for r in subset)
+    eff_hits = sum(int(r["effective_hits"]) for r in subset)
+    pos = [r for r in subset if r["pairs"] > 0]
+    return {
+        "queries": len(subset),
+        "pairs": pairs,
+        "raw_hits": raw_hits,
+        "effective_hits": eff_hits,
+        "raw_recall": float(raw_hits / pairs) if pairs > 0 else None,
+        "effective_recall": float(eff_hits / pairs) if pairs > 0 else None,
+        "hit_at_1": float(sum(1 for r in pos if r["first_rank"] == 1) / len(pos)) if pos else None,
+        "mrr_at_k": float(
+            sum((1.0 / r["first_rank"]) if r["first_rank"] else 0.0 for r in pos) / len(pos)
+        )
+        if pos
+        else None,
+    }
 
 
 def _evaluate_labeled_roi_retrieval(
@@ -840,6 +864,7 @@ def _evaluate_labeled_roi_retrieval(
     ids: list[str],
     labels: list[str],
     top_k: int,
+    short_edges: list[int] | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Score normalized encoder embeddings on labeled ROI crops and reject degenerate constants."""
     tools_dir = str(Path(__file__).resolve().parent)
@@ -867,34 +892,48 @@ def _evaluate_labeled_roi_retrieval(
         "labeled_mrr_at_k": None,
         "labeled_positive_pairs": None,
         "embedding_sim_std": embedding_sim_std,
+        "labeled_by_label": None,
+        "labeled_short_edge_lt32": None,
+        "labeled_results": None,
     }
     if not non_zero_ok or sim_mat is None or embedding_sim_std <= 1e-4:
         return False, "degenerate_constant_embeddings", metrics
 
     eff_k = min(max(1, top_k), len(ids) - 1)
     depth = min(eff_k + 1, len(ids))
-    rows = []
+    rows: list[dict[str, Any]] = []
     for q_idx in range(len(ids)):
         ranking = np.argsort(-sim_mat[q_idx], kind="stable")[:depth].tolist()
-        rows.append(score_retrieval(ids, labels, q_idx, ranking, eff_k))
-    total_pairs = sum(r["pairs"] for r in rows)
-    total_hits = sum(r["effective_hits"] for r in rows)
-    metrics["labeled_positive_pairs"] = int(total_pairs)
+        row = score_retrieval(ids, labels, q_idx, ranking, eff_k)
+        row["short_edge_px"] = int(short_edges[q_idx]) if short_edges else None
+        rows.append(row)
+
+    by_label = {tag: _summarize_labeled_rows([r for r in rows if r["label"] == tag]) for tag in sorted(set(labels))}
+    short_rows = [r for r in rows if r["short_edge_px"] is not None and r["short_edge_px"] < 32]
+    metrics["labeled_by_label"] = by_label
+    metrics["labeled_short_edge_lt32"] = {
+        **_summarize_labeled_rows(short_rows),
+        "threshold_px": 32,
+        "note": "short_edge < 32px; below standard DINO validation range",
+    }
+    metrics["labeled_results"] = rows
+
+    overall = _summarize_labeled_rows(rows)
+    total_pairs = int(overall["pairs"])
+    metrics["labeled_positive_pairs"] = total_pairs
     pos_rows = [r for r in rows if r["pairs"] > 0]
     if total_pairs > 0 and pos_rows:
-        metrics["labeled_effective_recall"] = float(total_hits / total_pairs)
-        by_label: dict[str, list[dict[str, Any]]] = {}
-        for r in pos_rows:
-            by_label.setdefault(r["label"], []).append(r)
         per_label_recalls = [
-            sum(x["effective_hits"] for x in grp) / sum(x["pairs"] for x in grp)
+            float(grp["effective_recall"])
             for grp in by_label.values()
+            if grp["pairs"] > 0 and grp["effective_recall"] is not None
         ]
-        metrics["labeled_macro_recall"] = float(sum(per_label_recalls) / len(per_label_recalls))
-        metrics["labeled_hit_at_1"] = float(sum(1 for r in pos_rows if r["first_rank"] == 1) / len(pos_rows))
-        metrics["labeled_mrr_at_k"] = float(
-            sum((1.0 / r["first_rank"]) if r["first_rank"] else 0.0 for r in pos_rows) / len(pos_rows)
+        metrics["labeled_effective_recall"] = overall["effective_recall"]
+        metrics["labeled_macro_recall"] = (
+            float(sum(per_label_recalls) / len(per_label_recalls)) if per_label_recalls else None
         )
+        metrics["labeled_hit_at_1"] = overall["hit_at_1"]
+        metrics["labeled_mrr_at_k"] = overall["mrr_at_k"]
         return True, "labeled_roi_crop_retrieval", metrics
     return False, "no_labeled_positive_pairs", metrics
 
@@ -941,8 +980,9 @@ def run_features(argv: list[str]) -> int:
     labeled_crops: list[np.ndarray] = []
     labeled_ids: list[str] = []
     labeled_tags: list[str] = []
+    labeled_short_edges: list[int] = []
     if args.labeled_dataset is not None:
-        labeled_crops, labeled_ids, labeled_tags = _load_labeled_roi_crops(args.labeled_dataset)
+        labeled_crops, labeled_ids, labeled_tags, labeled_short_edges = _load_labeled_roi_crops(args.labeled_dataset)
 
     import inferrt as sdk
 
@@ -994,10 +1034,18 @@ def run_features(argv: list[str]) -> int:
                 "labeled_mrr_at_k": None,
                 "labeled_positive_pairs": None,
                 "embedding_sim_std": None,
+                "labeled_by_label": None,
+                "labeled_short_edge_lt32": None,
+                "labeled_results": None,
             }
             if args.labeled_dataset is not None:
                 retrieval_quality_verified, retrieval_quality_reason, labeled_metrics = _evaluate_labeled_roi_retrieval(
-                    enc, labeled_crops, labeled_ids, labeled_tags, args.top_k
+                    enc,
+                    labeled_crops,
+                    labeled_ids,
+                    labeled_tags,
+                    args.top_k,
+                    short_edges=labeled_short_edges,
                 )
 
             stats = latency_stats(times)

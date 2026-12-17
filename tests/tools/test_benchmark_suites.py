@@ -1307,6 +1307,32 @@ def test_features_labeled_dataset_verifies_real_retrieval_quality(tmp_path: Path
     assert entry["labeled_positive_pairs"] == 4
     assert entry["embedding_sim_std"] > 1e-4
 
+    results = entry["labeled_results"]
+    assert len(results) == 4
+    for row in results:
+        assert row["short_edge_px"] == 16
+        for key in ("request_id", "label", "effective_hits", "first_rank", "effective_ranking"):
+            assert key in row
+
+    by_label = entry["labeled_by_label"]
+    assert set(by_label.keys()) == {"red", "blue"}
+    for tag in ("red", "blue"):
+        assert by_label[tag]["queries"] == 2
+        assert by_label[tag]["pairs"] == 2
+        assert by_label[tag]["effective_recall"] == pytest.approx(1.0)
+
+    short_sub = entry["labeled_short_edge_lt32"]
+    assert short_sub["queries"] == 4
+    assert short_sub["threshold_px"] == 32
+    assert "below standard DINO validation range" in short_sub["note"]
+    assert short_sub["effective_recall"] == pytest.approx(1.0)
+
+    csv_text = (out_dir / "features.csv").read_text(encoding="utf-8")
+    md_text = (out_dir / "features.md").read_text(encoding="utf-8")
+    for text in (csv_text, md_text):
+        for forbidden in ("labeled_results", "labeled_by_label", "labeled_short_edge_lt32", "{"):
+            assert forbidden not in text
+
 
 def test_features_labeled_dataset_rejects_constant_encoder(tmp_path: Path, monkeypatch) -> None:
     import numpy as np
@@ -1350,6 +1376,9 @@ def test_features_labeled_dataset_rejects_constant_encoder(tmp_path: Path, monke
     assert entry["retrieval_quality_verified"] is False
     assert entry["retrieval_quality_reason"] == "degenerate_constant_embeddings"
     assert entry["embedding_sim_std"] == pytest.approx(0.0)
+    assert entry["labeled_by_label"] is None
+    assert entry["labeled_short_edge_lt32"] is None
+    assert entry["labeled_results"] is None
 
 
 def test_index_cpp_faiss_propagates_memory_and_index_bytes(tmp_path: Path, monkeypatch) -> None:

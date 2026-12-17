@@ -54,6 +54,22 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-17 — E2：补齐 `features --labeled-dataset` 逐样本结果、按类汇总与 `<32 px` 子集
+
+1. **目标**　按 [docs/0.4.0-M4基准报告完整收口方案.md](docs/0.4.0-M4基准报告完整收口方案.md) **Step 2（E2）** 为 [benchmark_suites.py](tools/benchmark_suites.py) `features --labeled-dataset` 在 `features.json` 中补充 `labeled_by_label`、`labeled_short_edge_lt32`（`threshold_px=32`，附 `"short_edge < 32px; below standard DINO validation range"` 说明）与 `labeled_results`（含 `short_edge_px` 的逐样本评分列表），同时保持 `features.csv`/`features.md` 仅输出标量列。
+2. **当前状态**
+   - **已完成**：
+     - [test_benchmark_suites.py](tests/tools/test_benchmark_suites.py)：扩展 `test_features_labeled_dataset_verifies_real_retrieval_quality` 与 `test_features_labeled_dataset_rejects_constant_encoder`（先红后绿），覆盖逐样本列表、`labeled_by_label`、`labeled_short_edge_lt32`、退化 `None` 与 CSV/MD 纯标量约束。
+     - [benchmark_suites.py](tools/benchmark_suites.py)：`_load_labeled_roi_crops()` 返回 4 元组 `(crops, ids, labels, short_edges)`；新增 `_summarize_labeled_rows()` 并在 `_evaluate_labeled_roi_retrieval()` 输出 `labeled_by_label`、`labeled_short_edge_lt32` 与 `labeled_results`，`run_features()` 无 `--labeled-dataset` 或退化时保留 `None` 且不改 `cols`。
+     - [architecture-review.md](docs/architecture-review.md)：同步更新 §7 `P2-14` 与 §7.1 `门禁 4` 为 E2 后口径。
+   - **未完成**：`docs/0.4.0-M4基准报告完整收口方案.md` 后续 E3–E4 尚未执行；本轮 E2 改动尚未提交。
+3. **验证证据**（2026-12-17，Windows x64 + RTX 4060 + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - TDD 红灯：扩展后的 `test_features_labeled_dataset` 2 项首次运行均失败（`KeyError: 'labeled_results'` / `KeyError: 'labeled_by_label'`）。
+   - 工具与文档全套测试：`pytest tests/tools/test_benchmark_suites.py tests/tools/test_match_benchmark.py tests/tools/test_docs_build.py tests/tools/test_quality_gates.py tests/docs/test_docs_sphinx.py -v`（`INFERRT_BUILD_DIR=build/full`）→ **`55 passed, 6 subtests passed in 29.27s`**。
+   - 真机 GPU 实测（`build/full`，`assets/pics` + `assets/数据/标注数据`，`--top-k 20`，`failures={}`）：`dinov2_vits14` 与 `dinov3_vits16` 均输出 `len(labeled_results)=50`、`labeled_by_label` 覆盖 6 类（`['4', '大电容', '小电容', '小芯片', '电阻', '长螺丝']`）、`labeled_short_edge_lt32`（`queries=19`, `pairs=361`, `effective_recall=1.0`, `hit_at_1=1.0`, `mrr_at_k=1.0`, `threshold_px=32`），且 `features.csv`/`features.md` 均无嵌套字典。
+   - 门禁与格式：`tools/quality_gates.py --root .`、`tools/build_docs.py --check-sync`、`git diff --check` 均退出码 `0`；`CMakeLists.txt` 保持 `VERSION 0.4.0`，公共头零改动。
+4. **下一步**　按用户指令提交 E2 或继续执行 [docs/0.4.0-M4基准报告完整收口方案.md](docs/0.4.0-M4基准报告完整收口方案.md) 的 **Step 3（E3）**。
+
 ### 2026-12-17 — E1：补齐 Faiss 原生基准内存 / 序列化体积指标与 nlist 比例
 
 1. **目标**　按 [docs/0.4.0-M4基准报告完整收口方案.md](docs/0.4.0-M4基准报告完整收口方案.md) **Step 1（E1）** 为原生 C++ [BenchmarkFaissIndex.cpp](benchmark/index/BenchmarkFaissIndex.cpp) 与 [benchmark_suites.py](tools/benchmark_suites.py) 补齐 `index_bytes`、`peak_rss_mb` 与 GPU `peak_vram_mb`（`vram_scope="cpp_subprocess_cuda_meminfo"`），将 `index_bytes` 纳入 `index.csv`/Markdown 输出与全方法条目，并将 IVF/IVFPQ `nlist` 从 `N/16` 改为 `N/40` 以消除 `N=2000` 时 Faiss `to 64 centroids` 聚类告警。
