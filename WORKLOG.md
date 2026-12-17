@@ -54,6 +54,27 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-17 — E4：补齐 `metrology` 选边/量具、`image` 自适应阈值与带宽、`runtime` CSV 复制量列与 `match` `<32 px` 子集
+
+1. **目标**　按 [docs/0.4.0-M4基准报告完整收口方案.md](docs/0.4.0-M4基准报告完整收口方案.md) **Step 4（E4）** 补齐 `metrology` 同心双环选边极性/圆弧/线距、`image` 自适应阈值（含与 OpenCV 精度核验）及 `bandwidth_gb_s`、`runtime` CSV/MD 复制量列（`device_arena_mb`/`d2h_bytes`/`materialized_bytes`）以及 `match` `summarize()` 的 `short_edge_lt32` 子集；至此 [docs/0.4.0-M4基准报告完整收口方案.md](docs/0.4.0-M4基准报告完整收口方案.md) **E1–E4** 在 Windows 单卡全部闭环。
+2. **当前状态**
+   - **已完成**：
+     - [test_benchmark_suites.py](tests/tools/test_benchmark_suites.py) 与 [test_match_benchmark.py](tests/tools/test_match_benchmark.py)：新增 `test_metrology_covers_edge_selection_arc_and_distance_gauges`、`test_image_adaptive_threshold_and_bandwidth_reporting`、`test_match_summarize_reports_non_empty_short_edge_lt32_subset`，并扩展 `test_runtime_stream_records_pinned_memory_and_copy_bytes` 与 `test_repeat_targets_and_unlabeled_images`（全 5 项先红后绿）。
+     - [benchmark_suites.py](tools/benchmark_suites.py)：`run_metrology()` 新增同心双环图 `ring_img` 并扩展为 9 法（新增 `circle-gauge-all`、`circle-gauge-first-negative`、`arc-gauge`、`distance-gauge`，保持默认 `--methods` 不变）；`run_image()` 扩展为 7 法（新增 `opencv-adaptive-threshold`、`inferrt-adaptive-threshold`，校验 `max_abs_error` 并输出 `bandwidth_gb_s` 纳入 `cols`）；`run_runtime()` 的 `cols` 在 `pinned_memory_mb` 后补齐 `device_arena_mb`、`d2h_bytes`、`materialized_bytes`。
+     - [benchmark_match.py](tools/benchmark_match.py)：`summarize()` 新增 `short_edge_lt32` 子集（`threshold_px=32`，含 `below standard DINO validation range` 说明，无小目标时记录 `queries=0, positive_pairs=0`）。
+     - [architecture-review.md](docs/architecture-review.md)：同步更新 §7 `P2-14` 与 §7.1 `门禁 4` 为 E1–E4 完整收口口径。
+   - **未完成**：本轮 E4 改动尚未提交；Linux CI / 多卡（门禁 5）、下游迁移回滚（门禁 6）与 M5 破坏性清理仍按 0.4.0 既有边界延后。
+3. **验证证据**（2026-12-17，Windows x64 + RTX 4060 + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - TDD 红灯：5 项新增/扩展测试首次运行全部失败（`AssertionError: 'device_arena_mb'`、unrecognized methods、`KeyError: 'short_edge_lt32'`）。
+   - 工具与文档全套测试：`pytest tests/tools/test_benchmark_suites.py tests/tools/test_match_benchmark.py tests/tools/test_docs_build.py tests/tools/test_quality_gates.py tests/docs/test_docs_sphinx.py -v`（`INFERRT_BUILD_DIR=build/full`）→ **`59 passed, 6 subtests passed in 25.13s`**。
+   - 真机全量实测（`build/full`）：
+     - `metrology`（9 法全量，`failures={}`）：全 9 项 `miss_rate=0.0`，`circle-gauge-first-negative` `mean_error_px=0.2138`、`arc-gauge` `mean_error_px=0.4314`、`distance-gauge` `mean_error_px=0.0`。
+     - `image`（7 法全量，`failures={}`）：`inferrt-adaptive-threshold` `max_abs_error=0.0`, `accuracy_verified=True`, `p50=0.6094 ms`, `bandwidth_gb_s=2.900 GB/s`（`opencv-adaptive-threshold` `2.655 GB/s`）；`inferrt-integral` `max_abs_error=0.0`, `6.074 GB/s`；`cuda-ops-cpp` 4 项 `bandwidth_gb_s=None`。
+     - `match`（`assets/数据/标注数据`，`shape,ncc,opencv`）：均输出 `short_edge_lt32`（`queries=19`, `positive_pairs=361`, `threshold_px=32`，`shape 0.8283`、`ncc/opencv 0.8615`）。
+     - `runtime`（`encoder dinov3_vits16`，`direct,batch,stream`，`failures={}`）：`runtime.csv` 表头已包含 `device_arena_mb,d2h_bytes,materialized_bytes`（实测 `1.151367 MiB / 6144 B / 6144 B`）。
+   - 门禁与格式：`tools/quality_gates.py --root .`、`tools/build_docs.py --check-sync`、`git diff --check` 均退出码 `0`；`CMakeLists.txt` 保持 `VERSION 0.4.0`，公共头零改动。
+4. **下一步**　按用户指令提交 E4；`docs/0.4.0-M4基准报告完整收口方案.md` E1–E4 已全部闭环完成。
+
 ### 2026-12-17 — E3：修正 `benchmark_retrieval.py` Patch 路径 `--model` 语义并补齐 `<32 px` 子集
 
 1. **目标**　按 [docs/0.4.0-M4基准报告完整收口方案.md](docs/0.4.0-M4基准报告完整收口方案.md) **Step 3（E3）** 在 [benchmark_retrieval.py](tools/benchmark_retrieval.py) 中拒绝 `patch-*` 与非 `dinov3_vits16` 的 `--model` 组合（记入 `report["failures"]` 并非零退出），为各方法条目补充实际生效 `"model"` 字段（`report` 保留 `"requested_model"` 与 `"model"`），并补充每样本 `"short_edge_px"` 与 `"short_edge_lt32"`（`threshold_px=32`）子集汇总。

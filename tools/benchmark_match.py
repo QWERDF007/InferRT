@@ -253,6 +253,24 @@ def summarize(cases, responses, k):
     labels = [row['effective_recall_at_k'] for row in report['by_tag'].values()
               if row['effective_recall_at_k'] is not None]
     report['overall']['macro_recall'] = statistics.mean(labels) if labels else None
+    short_pairs = [
+        (q, r)
+        for (_, q), r in zip(cases, responses)
+        if q.get('roi') and min(int(q['roi'][2]), int(q['roi'][3])) < 32
+    ]
+    if short_pairs:
+        short_overall = evaluate(
+            {'queries': [q for q, _ in short_pairs]},
+            [r for _, r in short_pairs],
+            k=k,
+        )['overall']
+    else:
+        short_overall = {'queries': 0, 'positive_pairs': 0}
+    report['short_edge_lt32'] = {
+        **short_overall,
+        'threshold_px': 32,
+        'note': 'short_edge < 32px; below standard DINO validation range',
+    }
     report['responses'] = responses
     return report
 

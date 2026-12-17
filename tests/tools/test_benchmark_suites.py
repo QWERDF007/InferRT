@@ -1050,6 +1050,9 @@ def test_runtime_stream_records_pinned_memory_and_copy_bytes(tmp_path: Path, mon
     assert entry["device_arena_mb"] == pytest.approx(4.0)
     assert entry["d2h_bytes"] == 1024
     assert entry["materialized_bytes"] == 512
+    csv_header = (out_dir / "runtime.csv").read_text(encoding="utf-8").splitlines()[0].split(",")
+    for col in ("device_arena_mb", "d2h_bytes", "materialized_bytes"):
+        assert col in csv_header
 
 
 def test_runtime_stream_excludes_warmup_from_copy_bytes(tmp_path: Path, monkeypatch) -> None:
@@ -1470,3 +1473,72 @@ def test_index_cpp_faiss_propagates_memory_and_index_bytes(tmp_path: Path, monke
     assert methods["flat-gpu"]["vram_scope"] == "cpp_subprocess_cuda_meminfo"
     assert methods["ivf-pq-cpu"]["index_bytes"] == 4096
     assert methods["ivf-pq-cpu"]["index_bytes"] < methods["flat-cpu"]["index_bytes"]
+
+
+def test_metrology_covers_edge_selection_arc_and_distance_gauges(tmp_path: Path, pytestconfig) -> None:
+    build_dir = _resolve_build_dir(pytestconfig)
+    if not (build_dir / "bin").is_dir():
+        pytest.skip(f"Built InferRT modules not found in {build_dir / 'bin'}")
+
+    suites = _import_benchmark_suites()
+    out_dir = tmp_path / "metrology_e4"
+    rc = suites.run_group(
+        "metrology",
+        [
+            "--inferrt-build-dir",
+            str(build_dir),
+            "--methods",
+            "circle-gauge,circle-gauge-all,circle-gauge-first-negative,arc-gauge,distance-gauge",
+            "--warmup",
+            "1",
+            "--repeats",
+            "2",
+            "--output",
+            str(out_dir),
+        ],
+    )
+    assert rc == 0
+    payload = json.loads((out_dir / "metrology.json").read_text(encoding="utf-8"))
+    assert payload["failures"] == {}
+    for method in ("circle-gauge", "circle-gauge-all", "circle-gauge-first-negative", "arc-gauge", "distance-gauge"):
+        entry = payload["methods"][method]
+        assert entry["miss_rate"] == 0.0
+        assert entry["mean_error_px"] < 1.0
+
+
+def test_image_adaptive_threshold_and_bandwidth_reporting(tmp_path: Path, pytestconfig) -> None:
+    build_dir = _resolve_build_dir(pytestconfig)
+    if not (build_dir / "bin").is_dir():
+        pytest.skip(f"Built InferRT modules not found in {build_dir / 'bin'}")
+
+    suites = _import_benchmark_suites()
+    out_dir = tmp_path / "image_e4"
+    rc = suites.run_group(
+        "image",
+        [
+            "--inferrt-build-dir",
+            str(build_dir),
+            "--methods",
+            "opencv-adaptive-threshold,inferrt-adaptive-threshold,inferrt-integral",
+            "--width",
+            "128",
+            "--height",
+            "96",
+            "--warmup",
+            "1",
+            "--repeats",
+            "2",
+            "--output",
+            str(out_dir),
+        ],
+    )
+    assert rc == 0
+    payload = json.loads((out_dir / "image.json").read_text(encoding="utf-8"))
+    assert payload["failures"] == {}
+    csv_header = (out_dir / "image.csv").read_text(encoding="utf-8").splitlines()[0].split(",")
+    assert "bandwidth_gb_s" in csv_header
+    for method in ("opencv-adaptive-threshold", "inferrt-adaptive-threshold", "inferrt-integral"):
+        assert payload["methods"][method]["bandwidth_gb_s"] > 0.0
+    inf_at = payload["methods"]["inferrt-adaptive-threshold"]
+    assert inf_at["max_abs_error"] == 0.0
+    assert inf_at["accuracy_verified"] is True

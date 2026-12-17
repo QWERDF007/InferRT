@@ -1114,8 +1114,21 @@ def run_features(argv: list[str]) -> int:
 # 3. metrology: Caliper / CircleGauge / LineGauge / WidthGauge / Fitting
 # ---------------------------------------------------------------------------
 def run_metrology(argv: list[str]) -> int:
-    allowed = ("circle-gauge", "line-gauge", "width-gauge", "fit-line", "fit-circle")
-    parser = _common_parser("Benchmark geometric metrology gauges and robust fitting.", ",".join(allowed))
+    allowed = (
+        "circle-gauge",
+        "circle-gauge-all",
+        "circle-gauge-first-negative",
+        "arc-gauge",
+        "line-gauge",
+        "width-gauge",
+        "distance-gauge",
+        "fit-line",
+        "fit-circle",
+    )
+    parser = _common_parser(
+        "Benchmark geometric metrology gauges and robust fitting.",
+        "circle-gauge,line-gauge,width-gauge,fit-line,fit-circle",
+    )
     args = parser.parse_args(argv)
     configure_build_dir(args.inferrt_build_dir)
     methods = _parse_methods(args.methods, allowed)
@@ -1125,6 +1138,9 @@ def run_metrology(argv: list[str]) -> int:
     rng = np.random.default_rng(7)
     bore_img = np.full((160, 180), 190, dtype=np.uint8)
     cv2.circle(bore_img, (90, 80), 28, 25, -1)
+    ring_img = np.full((160, 180), 20, dtype=np.uint8)
+    cv2.circle(ring_img, (90, 80), 36, 210, -1)
+    cv2.circle(ring_img, (90, 80), 22, 20, -1)
     line_img = np.full((120, 160), 20, dtype=np.uint8)
     line_img[40:64, :] = 180
 
@@ -1133,6 +1149,41 @@ def run_metrology(argv: list[str]) -> int:
     circle_pts += rng.normal(0.0, 0.05, size=circle_pts.shape)
     xs = np.linspace(0.0, 100.0, 256)
     line_pts = np.stack([xs, 12.0 + 0.35 * xs], axis=1) + rng.normal(0.0, 0.05, size=(256, 2))
+
+    radial_specs = {
+        "circle-gauge": lambda: (sdk.CircleGauge(center=(90, 80), radius=28, edge="first_positive"), bore_img, 28.0),
+        "circle-gauge-all": lambda: (sdk.CircleGauge(center=(90, 80), radius=28, edge="all"), bore_img, 28.0),
+        "circle-gauge-first-negative": lambda: (
+            sdk.CircleGauge(center=(90, 80), radius=29, edge="first_negative", half_length=14),
+            ring_img,
+            36.0,
+        ),
+        "arc-gauge": lambda: (
+            sdk.ArcGauge(center=(90, 80), radius=28, start_angle=0.0, end_angle=float(np.pi), edge="first_positive"),
+            bore_img,
+            28.0,
+        ),
+    }
+
+    def _make_distance_gauge():
+        first_line = sdk.LineGauge((20, 40), (140, 40), edge="first_positive", half_length=12, threshold=18)
+        second_line = sdk.LineGauge((20, 64), (140, 64), edge="first_negative", half_length=12, threshold=18)
+        return sdk.DistanceGauge(first_line, second_line)
+
+    linear_specs = {
+        "line-gauge": lambda: (
+            sdk.LineGauge((20, 40), (140, 40), edge="first_positive", half_length=12, threshold=18),
+            lambda r: abs(float(r.start[1]) - 39.5) if (r.valid and r.start is not None) else None,
+        ),
+        "width-gauge": lambda: (
+            sdk.WidthGauge((20, 52), (140, 52), bright=True, half_length=20),
+            lambda r: abs(float(r.value) - 24.0) if r.valid else None,
+        ),
+        "distance-gauge": lambda: (
+            _make_distance_gauge(),
+            lambda r: abs(float(r.value) - 24.0) if r.valid else None,
+        ),
+    }
 
     results: dict[str, Any] = {}
     failures: dict[str, str] = {}
@@ -1144,24 +1195,24 @@ def run_metrology(argv: list[str]) -> int:
             errs: list[float] = []
             misses = 0
 
-            if method == "circle-gauge":
-                gauge = sdk.CircleGauge(center=(90, 80), radius=28, edge="first_positive")
+            if method in radial_specs:
+                gauge, img, ref_radius = radial_specs[method]()
                 for _ in range(args.warmup):
-                    gauge.measure(bore_img)
+                    gauge.measure(img)
                 for _ in range(args.repeats):
                     t0 = time.perf_counter()
-                    r = gauge.measure(bore_img)
+                    r = gauge.measure(img)
                     times.append((time.perf_counter() - t0) * 1000.0)
                     oob += int(r.out_of_bounds_count)
                     low_contrast += int(r.low_contrast_count)
                     subpixel_fail += int(r.subpixel_failed_count)
                     if r.valid:
-                        errs.append(abs(float(r.radius) - 28.0))
+                        errs.append(abs(float(r.radius) - ref_radius))
                         cov_vals.append(float(r.angular_coverage_deg or 0.0))
                     else:
                         misses += 1
-            elif method == "line-gauge":
-                gauge = sdk.LineGauge((20, 40), (140, 40), edge="first_positive", half_length=12, threshold=18)
+            elif method in linear_specs:
+                gauge, err_fn = linear_specs[method]()
                 for _ in range(args.warmup):
                     gauge.measure(line_img)
                 for _ in range(args.repeats):
@@ -1171,23 +1222,9 @@ def run_metrology(argv: list[str]) -> int:
                     oob += int(r.out_of_bounds_count)
                     low_contrast += int(r.low_contrast_count)
                     subpixel_fail += int(r.subpixel_failed_count)
-                    if r.valid and r.start is not None:
-                        errs.append(abs(float(r.start[1]) - 39.5))
-                    else:
-                        misses += 1
-            elif method == "width-gauge":
-                gauge = sdk.WidthGauge((20, 52), (140, 52), bright=True, half_length=20)
-                for _ in range(args.warmup):
-                    gauge.measure(line_img)
-                for _ in range(args.repeats):
-                    t0 = time.perf_counter()
-                    r = gauge.measure(line_img)
-                    times.append((time.perf_counter() - t0) * 1000.0)
-                    oob += int(r.out_of_bounds_count)
-                    low_contrast += int(r.low_contrast_count)
-                    subpixel_fail += int(r.subpixel_failed_count)
-                    if r.valid:
-                        errs.append(abs(float(r.value) - 24.0))
+                    err = err_fn(r)
+                    if err is not None:
+                        errs.append(err)
                     else:
                         misses += 1
             elif method == "fit-line":
@@ -1242,7 +1279,15 @@ def run_metrology(argv: list[str]) -> int:
 # 4. image: OpenCV vs CPU/SIMD vs CUDA preprocess / ops
 # ---------------------------------------------------------------------------
 def run_image(argv: list[str]) -> int:
-    allowed = ("opencv-resize", "opencv-cvtcolor", "opencv-integral", "inferrt-integral", "cuda-ops-cpp")
+    allowed = (
+        "opencv-resize",
+        "opencv-cvtcolor",
+        "opencv-integral",
+        "inferrt-integral",
+        "opencv-adaptive-threshold",
+        "inferrt-adaptive-threshold",
+        "cuda-ops-cpp",
+    )
     parser = _common_parser("Benchmark image processing (OpenCV / CPU / CUDA ops).", "opencv-resize,opencv-cvtcolor,inferrt-integral")
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
@@ -1293,6 +1338,7 @@ def run_image(argv: list[str]) -> int:
                         "max_abs_error": None,
                         "accuracy_verified": False,
                         "throughput_mpix_s": None,
+                        "bandwidth_gb_s": None,
                         **_resource_fields(
                             "cuda:0",
                             "U8/FP32",
@@ -1328,7 +1374,7 @@ def run_image(argv: list[str]) -> int:
                     t0 = time.perf_counter()
                     cv2.integral(gray, sdepth=cv2.CV_64F)
                     times.append((time.perf_counter() - t0) * 1000.0)
-            else:
+            elif method == "inferrt-integral":
                 import inferrt as sdk
 
                 ref = cv2.integral(gray, sdepth=cv2.CV_64F)
@@ -1340,14 +1386,44 @@ def run_image(argv: list[str]) -> int:
                     t0 = time.perf_counter()
                     _ = sdk.integral(gray, copy=False)
                     times.append((time.perf_counter() - t0) * 1000.0)
+            elif method == "opencv-adaptive-threshold":
+                for _ in range(args.warmup):
+                    cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, 0.0)
+                for _ in range(args.repeats):
+                    t0 = time.perf_counter()
+                    cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, 0.0)
+                    times.append((time.perf_counter() - t0) * 1000.0)
+            else:
+                import inferrt as sdk
+
+                ref = cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY, 15, 0.0)
+                got_check = sdk.adaptive_threshold(gray, block_size=15, offset=0.0, copy=False)
+                max_err = float(np.max(np.abs(got_check.astype(np.int16) - ref.astype(np.int16))))
+                for _ in range(args.warmup):
+                    _ = sdk.adaptive_threshold(gray, block_size=15, offset=0.0, copy=False)
+                for _ in range(args.repeats):
+                    t0 = time.perf_counter()
+                    _ = sdk.adaptive_threshold(gray, block_size=15, offset=0.0, copy=False)
+                    times.append((time.perf_counter() - t0) * 1000.0)
 
             stats = latency_stats(times)
+            bytes_map = {
+                "opencv-resize": bgr.nbytes + 640 * 640 * 3,
+                "opencv-cvtcolor": bgr.nbytes * 2,
+                "opencv-integral": gray.nbytes + (args.height + 1) * (args.width + 1) * 8,
+                "inferrt-integral": gray.nbytes + (args.height + 1) * (args.width + 1) * 8,
+                "opencv-adaptive-threshold": gray.nbytes * 2,
+                "inferrt-adaptive-threshold": gray.nbytes * 2,
+            }
+            bytes_touched = bytes_map[method]
+            bandwidth_gb_s = float(bytes_touched / (stats["mean_ms"] * 1e6)) if stats["mean_ms"] > 0 else 0.0
             compute_precision = "FP64" if method in ("opencv-integral", "inferrt-integral") else "U8"
             results[method] = {
                 **stats,
                 "max_abs_error": max_err,
-                "accuracy_verified": method == "inferrt-integral",
+                "accuracy_verified": method in ("inferrt-integral", "inferrt-adaptive-threshold"),
                 "throughput_mpix_s": float(megapixels * 1000.0 / stats["mean_ms"]) if stats["mean_ms"] > 0 else 0.0,
+                "bandwidth_gb_s": bandwidth_gb_s,
                 **_resource_fields("cpu", "U8", compute_precision, "host_e2e"),
             }
         except Exception as exc:
@@ -1361,6 +1437,7 @@ def run_image(argv: list[str]) -> int:
         "p95_ms",
         "p99_ms",
         "throughput_mpix_s",
+        "bandwidth_gb_s",
         "steady_allocations",
         "device",
         "requested_precision",
@@ -1719,6 +1796,9 @@ def run_runtime(argv: list[str]) -> int:
         "compute_precision",
         "workspace_bytes",
         "pinned_memory_mb",
+        "device_arena_mb",
+        "d2h_bytes",
+        "materialized_bytes",
         "timing_boundary",
     ]
     return write_report(args.output, "runtime", methods, results, failures, cols)

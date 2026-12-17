@@ -150,6 +150,10 @@ def test_repeat_targets_and_unlabeled_images(tmp_path):
     assert overall['effective_unjudged_top1_count'] == '0'
     assert overall['unjudged_queries'] == '0'
     assert float(label['effective_hit_at_1']) == 1
+    assert result['short_edge_lt32']['queries'] == 0
+    assert result['short_edge_lt32']['positive_pairs'] == 0
+    assert result['short_edge_lt32']['threshold_px'] == 32
+    assert 'below standard DINO validation range' in result['short_edge_lt32']['note']
     assert (tmp_path / 'match.md').is_file()
 
 
@@ -423,3 +427,51 @@ def test_retrieval_rejects_non_default_model_for_patch_methods_and_reports_short
     assert report["methods"]["roi"]["model"] == "dinov2_vits14"
     assert "patch-stretch" in report["failures"]
     assert "PatchGallery with fixed backbone" in report["failures"]["patch-stretch"]
+
+
+def test_match_summarize_reports_non_empty_short_edge_lt32_subset(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "tools"))
+    import benchmark_match
+
+    def _q(qid: str, roi: list[int], target_bbox: list[int]) -> tuple[None, dict]:
+        q = {
+            "request_id": qid,
+            "query_image_id": "img",
+            "roi": roi,
+            "tags": ["cap"],
+            "targets": [{"image_id": "img", "bbox": target_bbox, "source_path": "a.png"}],
+        }
+        return (None, q)
+
+    cases = [
+        _q("s0", [0, 0, 16, 16], [20, 0, 36, 16]),
+        _q("s1", [20, 0, 16, 16], [0, 0, 16, 16]),
+        _q("big", [40, 40, 48, 48], [100, 40, 148, 88]),
+    ]
+    responses = [
+        {
+            "request_id": "s0",
+            "status": "completed",
+            "results": [{"source_path": "a.png", "bbox": [20, 0, 36, 16], "score": 0.9}],
+            "effective_results": [{"source_path": "a.png", "bbox": [20, 0, 36, 16], "score": 0.9}],
+        },
+        {
+            "request_id": "s1",
+            "status": "completed",
+            "results": [{"source_path": "a.png", "bbox": [0, 0, 16, 16], "score": 0.9}],
+            "effective_results": [{"source_path": "a.png", "bbox": [0, 0, 16, 16], "score": 0.9}],
+        },
+        {
+            "request_id": "big",
+            "status": "completed",
+            "results": [],
+            "effective_results": [],
+        },
+    ]
+    report = benchmark_match.summarize(cases, responses, k=1)
+    short_sub = report["short_edge_lt32"]
+    assert short_sub["queries"] == 2
+    assert short_sub["positive_pairs"] == 2
+    assert short_sub["effective_recall_at_k"] == pytest.approx(1.0)
+    assert short_sub["threshold_px"] == 32
+    assert "below standard DINO validation range" in short_sub["note"]
