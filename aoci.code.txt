@@ -6,11 +6,11 @@
 .gitignore[FG4T]: F:排除构建目录、模型权重、引擎与分代特征缓存、临时文件和日志，同时放行基准启动器 | R:- | A:- | S:通过取反规则保留 tools/inferrt-benchmark 及其 Windows 包装脚本不被 inferrt-* 忽略
 .gitmodules[FV5T]: F:登记测试、基准、CLI、Python 绑定与 CPU 信息七个第三方 Git 子模块的地址和检出位置 | R:code:3rdparty/CMakeLists.txt | A:- | S:-
 AGENTS.md[SG7S]: F:界定项目开发、授权、交付验证、任务账本与 AOCI 维护规则 | R:code:WORKLOG.md,code:.codex/hooks/worklog_reminder.py | A:- | S:授权明确的可逆变更直接执行，接口迁移须核查下游及数据恢复路径，发布前验证适用矩阵
-CMakeLists.txt[FV9S]: F:选择模型、视觉与检索能力，校验工具链组合并组织依赖发现、编译和安装 | R:code:src/CMakeLists.txt,code:cmake/ConfigFaiss.cmake,code:cmake/ConfigCMakePackage.cmake | A:InferRT,INFERRT_BUILD_ONNX,INFERRT_BUILD_OPENVINO,INFERRT_BUILD_TENSORRT,INFERRT_BUILD_SEARCH | S:检索要求 OpenCV 和任一模型后端。外部图可独立于 CUDA 和 OpenCV 构建，TensorRT 需要 CUDA，CUDA 算子需要 OpenCV
+CMakeLists.txt[FV9S]: F:选择模型、视觉与检索能力，校验工具链组合并组织依赖发现、编译和安装（版本 0.5.0） | R:code:src/CMakeLists.txt,code:cmake/ConfigFaiss.cmake,code:cmake/ConfigCMakePackage.cmake | A:InferRT,INFERRT_BUILD_ONNX,INFERRT_BUILD_OPENVINO,INFERRT_BUILD_TENSORRT,INFERRT_BUILD_SEARCH | S:检索要求 OpenCV 和任一模型后端。外部图可独立于 CUDA 和 OpenCV 构建，TensorRT 需要 CUDA，CUDA 算子需要 OpenCV
 CMakePresets.json[FV7S]: F:为 core-only、CPU 视觉/ONNX/OpenVINO/检索、CUDA 与完整能力预设独立配置目录和 Release 构建 | R:code:CMakeLists.txt,code:.github/workflows/ci.yml | A:core-only,cpu-vision,cpu-ort,cpu-openvino,cpu-search,full | S:构建树按配置预设名隔离，cpu-vision 默认关闭 Python，cpu-ort/openvino/search 默认开启 Python
 LICENSE[SM3M]: F:项目 Apache License 2.0 开源许可证全文 | R:- | A:- | S:-
-README.md[SG5T]: F:索引项目组件、工程规范以及完整预设的构建、安装与部署验证命令 | R:code:docs/README.md,code:CMakePresets.json,code:tools/README.md | A:- | S:-
-WORKLOG.md[SG6L]: F:记录项目重构、WP1-WP6 闭环与 RF1-RF6 收口、冗余双检清理及 B1-B2/C1-C4、D1-D4 与 E1-E4 收口的唯一任务账本 | R:code:AGENTS.md,code:docs/neon-分析和方案.md,code:docs/0.4.0-基准修复与冗余IO清理方案.md,code:docs/0.4.0-M4验收收口与基准补齐方案.md,code:docs/0.4.0-M4基准报告完整收口方案.md | A:- | S:固定示例后按最新在前倒序登记，独立安装与下游验收分开记录，严禁删改示例与待裁决区
+README.md[SG5T]: F:索引项目组件、工程规范（当前版本 0.5.0）以及完整预设的构建、安装与部署验证命令 | R:code:docs/README.md,code:CMakePresets.json,code:tools/README.md | A:- | S:-
+WORKLOG.md[SG6L]: F:记录项目重构、WP1-WP6 闭环、RF1-RF6 与 B/C/D/E 收口及 0.5.0 版本升级的唯一任务账本 | R:code:AGENTS.md,code:docs/neon-分析和方案.md,code:docs/0.4.0-基准修复与冗余IO清理方案.md,code:docs/0.4.0-M4验收收口与基准补齐方案.md,code:docs/0.4.0-M4基准报告完整收口方案.md | A:- | S:固定示例后按最新在前倒序登记，独立安装与下游验收分开记录，严禁删改示例与待裁决区
 启动mcp.bat[XG3T]: F:调用外部 PowerShell 脚本为当前工程启动本地 MCP 并暂停窗口 | R:- | A:- | S:脚本和工程目录均硬编码为本机绝对路径
 
 ===/<repository>/.codex/===
@@ -105,7 +105,7 @@ VersionUtils.h.in[CV3T]: F:内部版本辅助头文件模板，注入仓库 Git 
 0.4.0-基准修复与冗余IO清理方案.md[SG6L]: F:规划 0.4.0 基准有效性修复（B1-B2）与冗余防御性写后重读和拷贝清理（C1-C4）的六步实施规格与验收门槛 | R:code:tools/benchmark_suites.py,code:src/engine/InferenceEngine.cpp,code:src/search/priv/FaissSearchCommon.hpp,code:WORKLOG.md | A:- | S:保持 0.4.0 零 ABI 破坏与双预设隔离；B1/B2 须先红后绿，流指标须在退出 with 块前采样
 0.4.0-收口修复方案.md[SG7L]: F:制定 InferRT 0.4.0 复审 8 项发现收敛后的 RF1-RF6 收口修复方案与 TDD 验证门槛（RF2 已撤销） | R:code:docs/architecture-review.md,code:docs/neon-分析和方案.md,code:docs/0.4.0-移除冗余摘要双检方案.md,code:WORKLOG.md | A:- | S:RF2 已按新方案撤销，暂不执行 Linux CI/多卡、下游迁移回滚与 M5 删类升版，维持 0.4.0
 0.4.0-移除冗余摘要双检方案.md[SG6L]: F:规范撤销 RF2 与清理历史 6 处加载期二次 fileChecksum 防替换校验的 CL1-CL3 执行边界与验证门槛 | R:code:docs/0.4.0-收口修复方案.md,code:docs/neon-分析和方案.md,code:WORKLOG.md | A:- | S:彻底清除 ImageSession 与 RoiFeatureEncoder 双检；严禁误删 BuildCache、signature、loadEncoder 与 IndexGeneration 保留项
-README.md[SG7T]: F:作为 InferRT 工程文档唯一真相索引，串联门禁、任务入口、十个组件、构建打包、基准与离线手册 | R:code:WORKLOG.md,code:AGENTS.md,code:tools/quality_gates.py,code:docs/manual/index.md | A:- | S:只保留指针表与边界引用，严禁复述源码或构建脚本实现逻辑
+README.md[SG7T]: F:作为 InferRT 工程文档唯一真相索引，串联门禁、任务入口、十个组件、构建打包（统一版本 0.5.0）、基准与离线手册 | R:code:WORKLOG.md,code:AGENTS.md,code:tools/quality_gates.py,code:docs/manual/index.md | A:- | S:只保留指针表与边界引用，严禁复述源码或构建脚本实现逻辑
 architecture-review.md[SG6L]: F:以量孔和运行时反例审计全库 95 项风险，汇总 §7 逐号闭环台账与 §7.1 放行总检（含 P2-14/门禁4 与 RF6/D4/E1-E4 口径） | R:code:src/vision/Metrology.cpp,code:src/model/priv/Weights.hpp,code:AGENTS.md,code:docs/neon-分析和方案.md,code:docs/0.4.0-M4基准报告完整收口方案.md | A:- | S:M0-M4 共 91 项已 Passed（Open=0），已完成 D1-D4 对比与 E1-E4 全部 8 组基准及门禁 4 收口；门禁 5-6 未过暂缓 1.0.0
 neon-分析和方案.md[SG7L]: F:汇总 InferRT 0.4.0 架构与前期 6.3 审查、13 项缺口总账及 WP1-WP6 与 RF1-RF6 收口（RF2 已按新方案撤销） | R:code:docs/重构方案.md,code:docs/architecture-review.md,code:docs/0.4.0-移除冗余摘要双检方案.md,code:WORKLOG.md | A:- | S:WP1-WP6 与补充收口在 Windows 单卡已闭环，Python faiss IVF/PQ 记 Skipped-Env；门禁 5-6 未满足暂缓 1.0.0
 requirements.txt[FS5T]: F:锁定离线 SDK HTML 手册构建所需的 Sphinx、myst-parser、furo 与 jieba 精确版本 | R:code:docs/manual/conf.py,code:tools/docs_runtime.py | A:Sphinx,myst-parser,furo,jieba | S:resolve_docs_python 通过导入四项依赖探测可用的文档 Python 解释器
@@ -853,7 +853,7 @@ tensor_and_execution.md[SG5T]: F:说明 Tensor.hpp 张量契约（含 RawBytes�
 
 ===/<repository>/docs/manual/===
 conf.py[FS6T]: F:配置 Sphinx + MyST + Furo 离线手册的 Teal 主题色（亮 #009688 / 暗 #26A69A）、系统字体栈、分词语言与静态资源 | R:code:tools/docs_runtime.py,code:docs/manual/_static/chinese_search.js,code:docs/manual/_static/custom.css | A:project,extensions,language,html_search_language,html_theme | S:不覆盖 font-stack 以继承系统无衬线字体；锁定 color-brand-visited 与品牌色一致并禁用 html_copy_source
-index.md[SG6T]: F:提供离线 SDK 手册门户、阅读路径与 10 个 C++ 组件及 4 个 Python 扩展的目录导航 | R:code:docs/manual/manifest.json,code:tools/build_docs.py | A:- | S:组件子页目录由构建阶段通过 AUTO_COMPONENT_TOCTREE 注入
+index.md[SG6T]: F:提供离线 SDK（v0.5.0）手册门户、阅读路径与 10 个 C++ 组件及 4 个 Python 扩展的目录导航 | R:code:docs/manual/manifest.json,code:tools/build_docs.py | A:- | S:组件子页目录由构建阶段通过 AUTO_COMPONENT_TOCTREE 注入
 manifest.json[FS7T]: F:登记离线手册受管组件（core 至 task 与 python）名称、层次、CMake 目标与启用条件 | R:code:tools/build_docs.py,code:cmake/InferRTConfig.cmake.in,code:src/CMakeLists.txt | A:schema_version,components | S:engine 与 task 已向支持 OpenCV 的 CPU 图后端构建开放；组件集合须与 CMake 导出完全一致
 
 ===/<repository>/docs/manual/getting_started/===

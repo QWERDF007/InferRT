@@ -1,7 +1,7 @@
 {
   "version": 1,
   "created_at": "2026-12-02T01:06:15Z",
-  "updated_at": "2026-12-17T14:14:17Z",
+  "updated_at": "2026-12-17T16:08:10Z",
   "files": {
     ".clang-format": {
       "role": "index",
@@ -311,9 +311,9 @@
     },
     "CMakeLists.txt": {
       "role": "index",
-      "sha256": "c2f6ef39bdc485ce73099fb788f43f5f9a3d87b8161d749a828cacc22d3911f6",
+      "sha256": "c7269c895ad65e115c6db8b8b80f512f791b57e540ccbbd4f237f9bff667aaef",
       "size": 5056,
-      "normalized_sha256": "c2f6ef39bdc485ce73099fb788f43f5f9a3d87b8161d749a828cacc22d3911f6"
+      "normalized_sha256": "c7269c895ad65e115c6db8b8b80f512f791b57e540ccbbd4f237f9bff667aaef"
     },
     "CMakePresets.json": {
       "role": "index",
@@ -329,21 +329,21 @@
     },
     "README.md": {
       "role": "index",
-      "sha256": "1b28afa63489762a92aa74a23412ee1066b9a61776dc7f91231e21910cd35ace",
+      "sha256": "77a4653510d8a3b9559391ce5c41364175e29b34377f5520cbce8ce75a3692fb",
       "size": 2151,
-      "normalized_sha256": "1b28afa63489762a92aa74a23412ee1066b9a61776dc7f91231e21910cd35ace"
+      "normalized_sha256": "77a4653510d8a3b9559391ce5c41364175e29b34377f5520cbce8ce75a3692fb"
     },
     "WORKLOG.md": {
       "role": "index",
-      "sha256": "370384d1978f5835d2dc113a9591460c5b97bd3b4149187e4b6ec8373bad4b84",
-      "size": 411885,
-      "normalized_sha256": "370384d1978f5835d2dc113a9591460c5b97bd3b4149187e4b6ec8373bad4b84"
+      "sha256": "dcbe7cfcf81c8e894f680202d4d9ea0b8f405d9b1b2c6595cefe011fe01138aa",
+      "size": 414156,
+      "normalized_sha256": "dcbe7cfcf81c8e894f680202d4d9ea0b8f405d9b1b2c6595cefe011fe01138aa"
     },
     "aoci.code.txt": {
       "role": "index",
-      "sha256": "9d7a9730c72e8474e8ea3adfb4ae28dc3baf67145639418a923f0c39c7ef2726",
-      "size": 265635,
-      "normalized_sha256": "9d7a9730c72e8474e8ea3adfb4ae28dc3baf67145639418a923f0c39c7ef2726"
+      "sha256": "b112ef1e30ea6ca4ac337359e8e40a383ae99a63a217067785ff5656d7c821ff",
+      "size": 265684,
+      "normalized_sha256": "b112ef1e30ea6ca4ac337359e8e40a383ae99a63a217067785ff5656d7c821ff"
     },
     "aoci.meta.txt": {
       "role": "index",
@@ -833,9 +833,9 @@
     },
     "docs/README.md": {
       "role": "index",
-      "sha256": "0be7792aef4e09235427491bf4775518237847868a3119d153fe0265e59e8821",
+      "sha256": "7a372c5f7ef89d8c30b135f31cb49e27cc89036a02d466c80ebbca0793173164",
       "size": 9049,
-      "normalized_sha256": "0be7792aef4e09235427491bf4775518237847868a3119d153fe0265e59e8821"
+      "normalized_sha256": "7a372c5f7ef89d8c30b135f31cb49e27cc89036a02d466c80ebbca0793173164"
     },
     "docs/architecture-review.md": {
       "role": "index",
@@ -1073,9 +1073,9 @@
     },
     "docs/manual/index.md": {
       "role": "index",
-      "sha256": "a2fa60f34f9663c3230294f65f8e4dbe490bad1b6f0859d85705c970e47a233a",
+      "sha256": "03abb71dce41cd08d523dd6007277edda5c71755efda57c98f37984be943e791",
       "size": 4221,
-      "normalized_sha256": "a2fa60f34f9663c3230294f65f8e4dbe490bad1b6f0859d85705c970e47a233a"
+      "normalized_sha256": "03abb71dce41cd08d523dd6007277edda5c71755efda57c98f37984be943e791"
     },
     "docs/manual/manifest.json": {
       "role": "index",
