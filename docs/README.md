@@ -48,7 +48,7 @@
 
 | 主题 | 权威文件 | 职责 |
 | --- | --- | --- |
-| 顶层构建与选项 | [../CMakeLists.txt](../CMakeLists.txt) | 统一版本 `0.4.0`、功能开关、子模块编排与可选 `inferrt_docs` 目标 |
+| 顶层构建与选项 | [../CMakeLists.txt](../CMakeLists.txt) | 统一版本 `0.5.0`、功能开关、子模块编排与可选 `inferrt_docs` 目标 |
 | 配置与构建预设 | [../CMakePresets.json](../CMakePresets.json) | `core-only` / `cpu-vision` / `cuda` / `full` 预设及配套构建器 |
 | 包导出与组件闭包 | [../cmake/ConfigCMakePackage.cmake](../cmake/ConfigCMakePackage.cmake) / [../cmake/InferRTConfig.cmake.in](../cmake/InferRTConfig.cmake.in) | 各组件独立导出 Targets 及下游 `find_package(InferRT)` 依赖解析 |
 | 第三方依赖清单 | [../tools/dependencies.json](../tools/dependencies.json) | OpenCV、CUDA、TensorRT、ONNX Runtime、OpenVINO、Faiss/MKL、Python 默认路径与运行库模式 |

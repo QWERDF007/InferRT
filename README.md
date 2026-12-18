@@ -1,6 +1,6 @@
 # InferRT
 
-InferRT（当前版本 `0.4.0`）是模块化 C++20 / Python 视觉推理、几何检测与特征检索运行时：通过统一执行契约封装 TensorRT、ONNX Runtime、OpenVINO 模型推理、CVCUDA GPU 预处理、CPU 几何测量匹配、DINO 区域检索、HDBSCAN/DBSCAN 聚类与 pybind11 绑定。
+InferRT（当前版本 `0.5.0`）是模块化 C++20 / Python 视觉推理、几何检测与特征检索运行时：通过统一执行契约封装 TensorRT、ONNX Runtime、OpenVINO 模型推理、CVCUDA GPU 预处理、CPU 几何测量匹配、DINO 区域检索、HDBSCAN/DBSCAN 聚类与 pybind11 绑定。
 
 工程规范、组件边界与验证入口唯一总索引见 [docs/README.md](docs/README.md)。
 

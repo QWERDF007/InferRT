@@ -1,6 +1,6 @@
 # InferRT 说明文档
 
-InferRT 是面向工业视觉检测、特征编码与向量检索的高性能模块化 C++20 / Python 推理 SDK（v0.4.0）。底层以 `core` 张量与执行契约为唯一真相源，向下按需封装 CPU 视觉测量与模板匹配、CPU 数值算子、CVCUDA 设备预处理以及 TensorRT / ONNX Runtime / OpenVINO 多后端推理，向上提供异步高吞吐 `InferenceEngine`、DINO 区域检索、驻显存 `RoiPatchLibrary`、Faiss 检索与 pybind11/DLPack 扩展。
+InferRT 是面向工业视觉检测、特征编码与向量检索的高性能模块化 C++20 / Python 推理 SDK（v0.5.0）。底层以 `core` 张量与执行契约为唯一真相源，向下按需封装 CPU 视觉测量与模板匹配、CPU 数值算子、CVCUDA 设备预处理以及 TensorRT / ONNX Runtime / OpenVINO 多后端推理，向上提供异步高吞吐 `InferenceEngine`、DINO 区域检索、驻显存 `RoiPatchLibrary`、Faiss 检索与 pybind11/DLPack 扩展。
 
 本手册随 SDK 离线安装，覆盖构建配置、安装布局、核心契约、全部 10 个 C++ 组件与 4 个 Python 扩展、156 个注册模型键、专题指南与故障诊断。
 

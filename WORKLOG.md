@@ -54,6 +54,21 @@
 
 **边界**：不动导出的字段结构；不顺手重构 handler。
 
+### 2026-12-18 — 版本号升级至 0.5.0
+
+1. **目标**　按用户指令将项目统一版本号由 `0.4.0` 升级至 `0.5.0`（同步 [CMakeLists.txt](CMakeLists.txt) 与 [README.md](README.md)、[docs/README.md](docs/README.md)、[docs/manual/index.md](docs/manual/index.md)，并保留历史 `0.4.0` 迁移章节原状），重新配置并构建预设树以核验版本头文件、安装文件、下游重定位与文档/质量门禁。
+2. **当前状态**
+   - **已完成**：
+     - [CMakeLists.txt](CMakeLists.txt)：`VERSION 0.4.0` 更新为 `VERSION 0.5.0`（派生 `VersionDef.h`、`InferRTConfigVersion.cmake` 与默认 `CMAKE_INSTALL_PREFIX`）。
+     - [README.md](README.md)、[docs/README.md](docs/README.md)、[docs/manual/index.md](docs/manual/index.md)：当前版本说明同步更新为 `0.5.0` / `v0.5.0`。
+     - `core-only`、`full` 与 `cpu-search` 三个预设完成重新配置与增量构建（临时安装测试目录已清理，工作区尚未提交）。
+   - **未完成**：工作区变更尚未提交。
+3. **验证证据**（2026-12-18，Windows x64 + `D:/Software/anaconda3/envs/py312/python.exe`）
+   - `core-only` 重配/构建/安装/集成测试：`cmake --preset core-only && cmake --build --preset core-only-release --parallel`、安装至临时目录生成 `InferRTConfigVersion.cmake`（`PACKAGE_VERSION "0.5.0"`），`ctest --test-dir build/core-only -C Release` → **`4/4 passed`**（含 `inferrt_package_relocation`）。
+   - `full` 与 `cpu-search` 构建与二进制验证：`cmake --build --preset full-release` 与 `cmake --build --preset cpu-search-release` 均退出码 `0`；`build/full/bin/inferrt_sample_version.exe` 与 `build/cpu-search/bin/inferrt_sample_version.exe` 均输出 `InferRT version: 0.5.0`；`inferrt_test_core.exe --gtest_filter="VersionTest.*"` 通过。
+   - 门禁与元数据测试：`tools/quality_gates.py --root . --install-dir ...`（`finding_count: 0`）、`tools/build_docs.py --check-sync`（`DOCS:0`）、`pytest tests/tools/test_docs_build.py tests/tools/test_cmake_metadata.py tests/tools/test_quality_gates.py tests/docs/test_docs_sphinx.py -v` → **`45 passed, 6 subtests passed in 48.41s`**。
+4. **下一步**　按用户指令提交版本升级与 AOCI 索引更新。
+
 ### 2026-12-17 — E4：补齐 `metrology` 选边/量具、`image` 自适应阈值与带宽、`runtime` CSV 复制量列与 `match` `<32 px` 子集
 
 1. **目标**　按 [docs/0.4.0-M4基准报告完整收口方案.md](docs/0.4.0-M4基准报告完整收口方案.md) **Step 4（E4）** 补齐 `metrology` 同心双环选边极性/圆弧/线距、`image` 自适应阈值（含与 OpenCV 精度核验）及 `bandwidth_gb_s`、`runtime` CSV/MD 复制量列（`device_arena_mb`/`d2h_bytes`/`materialized_bytes`）以及 `match` `summarize()` 的 `short_edge_lt32` 子集；至此 [docs/0.4.0-M4基准报告完整收口方案.md](docs/0.4.0-M4基准报告完整收口方案.md) **E1–E4** 在 Windows 单卡全部闭环。
